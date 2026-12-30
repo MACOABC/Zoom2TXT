@@ -1,5 +1,6 @@
 """Regression tests: synthetic data only; live HTTP forbidden."""
 
+import importlib
 import ipaddress
 import json
 import os
@@ -156,25 +157,18 @@ def _install_socket_guard() -> None:
 
 _install_socket_guard()
 
-with patch("socket.has_ipv6", False):
-    try:
-        import httpx
-    except ImportError:
-        httpx = None
-
-if httpx is not None:
-    if not _is_guard_wrapper(httpx.Client.send):
-        patch.object(
-            httpx.Client,
-            "send",
-            _forbid_http("httpx", "LIVE HTTP FORBIDDEN", NETWORK_ATTEMPTS),
-        ).start()
-    if not _is_guard_wrapper(httpx.AsyncClient.send):
-        patch.object(
-            httpx.AsyncClient,
-            "send",
-            _forbid_http("httpx", "LIVE HTTP FORBIDDEN", NETWORK_ATTEMPTS),
-        ).start()
+# google-genai usa httpx2; otras librerías, httpx. Se bloquean los que haya.
+for _name in ("httpx", "httpx2"):
+    with patch("socket.has_ipv6", False):
+        try:
+            _http = importlib.import_module(_name)
+        except ImportError:
+            continue
+    for _client in (_http.Client, _http.AsyncClient):
+        if not _is_guard_wrapper(_client.send):
+            patch.object(
+                _client, "send", _forbid_http(_name, "LIVE HTTP FORBIDDEN", NETWORK_ATTEMPTS)
+            ).start()
 
 
 def check_network_attempts() -> None:

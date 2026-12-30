@@ -1,5 +1,6 @@
 """T12 · Plazos del SDK y presupuesto total de la prueba de conexión."""
 
+import threading
 import time
 import unittest
 from contextlib import contextmanager
@@ -102,3 +103,42 @@ class GatewayTimeoutTests(unittest.TestCase):
         self.assertEqual([op for op, _ in service.requests[:2]], ["listar", "generar"])
         self.assertLessEqual(service.elapsed, 30.0)
         self.assertTrue(all(ms is not None and ms > 0 for _, ms in service.requests))
+
+    def test_a_connection_that_never_answers_is_cut(self):
+        release = threading.Event()
+        client = MagicMock()
+        client.models.list.side_effect = lambda **_: release.wait(30) and []
+        started = time.monotonic()
+        try:
+            with (
+                patch("google.genai.Client", return_value=client),
+                patch.object(gateway, "PROBE_TIMEOUT_MS", 300),
+            ):
+                ok, message = self.gateway().test_connection()
+        finally:
+            release.set()
+        self.assertFalse(ok)
+        self.assertIn("tiempo de espera", message)
+        self.assertLess(time.monotonic() - started, 5)
+
+    def answer(self, *outcomes):
+        client = MagicMock()
+        client.models.generate_content.side_effect = outcomes
+        with patch("google.genai.Client", return_value=client):
+            try:
+                return self.gateway().generate(system="s", contents="c"), client
+            except gateway.AIError as exc:
+                return exc, client
+
+    def test_without_internet_only_one_model_is_tried(self):
+        result, client = self.answer(ConnectionError("connection refused"), SimpleNamespace(text="no"))
+        self.assertIsInstance(result, gateway.AIUnavailableError)
+        self.assertIn("Internet", str(result))
+        self.assertEqual(client.models.generate_content.call_count, 1)
+
+    def test_an_overloaded_or_missing_model_gives_way_to_the_next(self):
+        result, client = self.answer(
+            RuntimeError("503 UNAVAILABLE"), RuntimeError("404 NOT_FOUND"), SimpleNamespace(text="listo")
+        )
+        self.assertEqual(result.text, "listo")
+        self.assertEqual(client.models.generate_content.call_count, 3)

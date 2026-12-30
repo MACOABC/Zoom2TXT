@@ -640,7 +640,12 @@ class SettingsDialog(QDialog):
             QMessageBox.information(
                 self,
                 "Historial restaurado",
-                f"Se incorporaron {count} registros. Zoom2TXT creó antes una copia de seguridad local:\n"
+                (
+                    f"Se añadieron o actualizaron {count} registros."
+                    if count
+                    else "Este equipo ya tenía todo lo del respaldo, igual o más reciente."
+                )
+                + " Zoom2TXT creó antes una copia de seguridad local:\n"
                 + str(safety_copy),
             )
         except Exception as exc:  # noqa: BLE001 — untrusted backup boundary

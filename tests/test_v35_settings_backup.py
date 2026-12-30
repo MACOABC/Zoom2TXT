@@ -1,0 +1,120 @@
+"""3.5: un ajuste dañado no borra los demás y restaurar un respaldo no pisa avances."""
+
+from __future__ import annotations
+
+import json
+import os
+import unittest
+from unittest.mock import patch
+
+import test_hardening as base
+
+from zoom2txt import backup, config
+from zoom2txt.storage import StateStore, atomic_write
+
+
+class SettingsTests(unittest.TestCase):
+    setUp = base.HardeningTests.setUp
+    tearDown = base.HardeningTests.tearDown
+
+    def test_one_bad_value_does_not_reset_the_rest(self):
+        videos = self.root / "mis videos"
+        good = {
+            "zoom_user": "20201234",
+            "videos_dir": str(videos),
+            "wizard_done": True,
+            "theme": "light",
+            "blackboard_url": "https://campus.example.edu",
+            "term_start": "2026-08-24",
+            "batch_size": 3,
+        }
+        bad = {
+            "blackboard_url": "ftp://campus",
+            "batch_size": "muchas",
+            "term_start": "24/08/2026",
+            "videos_dir": 7,
+            "gemini_model": ["x"],
+            "notebooklm_cli": None,
+        }
+        defaults = {
+            "blackboard_url": "",
+            "batch_size": 6,
+            "term_start": "",
+            "videos_dir": config.DEFAULT_VIDEOS_DIR,
+            "gemini_model": config.DEFAULT_GEMINI_MODEL,
+            "notebooklm_cli": "",
+        }
+        for name, value in bad.items():
+            with self.subTest(campo=name):
+                atomic_write(config.SETTINGS_FILE, json.dumps({**good, name: value}))
+                loaded = config.Settings.load()
+                self.assertEqual(getattr(loaded, name), defaults[name])
+                for other in good.keys() - {name}:
+                    expected = videos if other == "videos_dir" else good[other]
+                    self.assertEqual(getattr(loaded, other), expected, other)
+
+    def test_an_unreadable_file_is_kept_aside_without_the_key(self):
+        secret = "AIza" + "x" * 35  # gitleaks:allow (clave ficticia)
+        atomic_write(config.SETTINGS_FILE, '{"zoom_user": "ana", "gemini_api_key": "' + secret + '", ')
+        self.assertFalse(config.Settings.load().wizard_done)
+        copy = config.SETTINGS_FILE.with_name("settings-ilegible.json").read_text(encoding="utf-8")
+        self.assertIn('"ana"', copy)
+        self.assertNotIn(secret, copy)
+
+    def test_a_file_saved_by_notepad_with_bom_is_read(self):
+        config.SETTINGS_FILE.write_text(json.dumps({"zoom_user": "ana"}), encoding="utf-8-sig")
+        self.assertEqual(config.Settings.load().zoom_user, "ana")
+
+    def test_writing_waits_for_a_file_held_by_another_program(self):
+        real, calls = os.replace, []
+
+        def busy(source, target):
+            calls.append(target)
+            if len(calls) < 3:
+                raise PermissionError("en uso")
+            return real(source, target)
+
+        with patch("zoom2txt.storage.os.replace", side_effect=busy):
+            atomic_write(self.root / "clase.txt", "hola")
+        self.assertEqual((self.root / "clase.txt").read_text(encoding="utf-8"), "hola")
+        self.assertEqual(list(self.root.glob(".clase*")), [])
+
+
+class RestoreTests(unittest.TestCase):
+    setUp = base.HardeningTests.setUp
+    tearDown = base.HardeningTests.tearDown
+
+    def test_restore_never_undoes_newer_or_finished_work(self):
+        store = StateStore(self.s)
+        store.put("job", "vieja", status="failed", name="A", error="se cortó")
+        store.put("job", "pendiente", status="downloaded", name="B")
+        store.put("catalog", "vieja", name="Nombre anterior")
+        archive = backup.export_history(self.s, self.root / "respaldo.zip")
+
+        store.put("job", "vieja", status="done", txt="clase.txt", error="")
+        store.put("job", "pendiente", status="uploaded", video_url="https://example.com/privado")
+        store.put("catalog", "vieja", name="Nombre nuevo")
+        count, _ = backup.restore_history(self.s, archive)
+        self.assertEqual(count, 0)
+        self.assertEqual(store.get("job", "vieja")["status"], "done")
+        self.assertEqual(store.get("job", "pendiente")["status"], "uploaded")
+        self.assertEqual(store.get("catalog", "vieja")["name"], "Nombre nuevo")
+
+    def test_finished_work_from_another_computer_is_brought_in(self):
+        store = StateStore(self.s)
+        store.put("job", "una", status="done", name="A", txt="clase.txt")
+        store.put("job", "otra", status="done", name="B", txt="otra.txt")
+        archive = backup.export_history(self.s, self.root / "respaldo.zip")
+        with store.connect() as db:
+            db.execute("DELETE FROM records WHERE id='otra'")
+        store.put("job", "una", status="failed", error="sin cuota", video_url="https://example.com/x")
+        count, _ = backup.restore_history(self.s, archive)
+        self.assertEqual(count, 2)
+        merged = store.get("job", "una")
+        self.assertEqual((merged["status"], merged["error"]), ("done", ""))
+        self.assertEqual(merged["video_url"], "https://example.com/x")  # lo privado sigue aquí
+        self.assertEqual(store.get("job", "otra")["txt"], "otra.txt")
+
+
+if __name__ == "__main__":
+    unittest.main()

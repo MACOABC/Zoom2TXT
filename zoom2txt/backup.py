@@ -7,7 +7,6 @@ import os
 import re
 import sqlite3
 import tempfile
-import time
 import zipfile
 from contextlib import closing
 from datetime import UTC, datetime
@@ -361,8 +360,26 @@ def _inspect(source: Path) -> tuple[dict, bytes]:
     return manifest, database
 
 
+# Lo terminado nunca retrocede, aunque la otra copia sea más reciente.
+_FINISHED = {"done": 2, "omitted": 1}
+
+
+def _merge_records(local: dict, local_updated: float, incoming: dict, updated: float) -> dict | None:
+    """Combina un registro local con el del respaldo; None si el local ya es el mejor."""
+    ours = _FINISHED.get(str(local.get("status")), 0)
+    theirs = _FINISHED.get(str(incoming.get("status")), 0)
+    if theirs < ours or (theirs == ours and updated <= local_updated):
+        return None
+    # El respaldo no lleva enlaces ni otros campos privados: se conservan los locales.
+    merged = {**local, **incoming}
+    if theirs > ours and "error" in merged:
+        merged["error"] = ""
+    return merged
+
+
 def restore_history(settings, source: Path) -> tuple[int, Path]:
-    """Merge a backup profile into the currently configured local profile."""
+    """Combina un respaldo con el perfil actual sin pisar lo que aquí esté más avanzado.
+    Devuelve cuántos registros se añadieron o actualizaron y la copia de seguridad."""
 
     manifest, database = _inspect(Path(source))
     current = StateStore(settings)
@@ -392,14 +409,24 @@ def restore_history(settings, source: Path) -> tuple[int, Path]:
                 validated.append((kind, key, json.dumps(filtered, ensure_ascii=False), timestamp))
     except (TypeError, ValueError, json.JSONDecodeError) as exc:
         raise ValueError("El historial del respaldo contiene datos inválidos.") from exc
+    changed = 0
     try:
         with current.connect() as target:
             target.execute("BEGIN IMMEDIATE")
             for kind, key, payload, updated in validated:
+                where = (current.namespace, kind, key)
+                row = target.execute(
+                    "SELECT payload, updated FROM records WHERE namespace=? AND kind=? AND id=?", where
+                ).fetchone()
+                if row is not None:
+                    merged = _merge_records(json.loads(row[0]), row[1], json.loads(payload), updated)
+                    if merged is None:
+                        continue
+                    payload = json.dumps(merged, ensure_ascii=False)
                 target.execute(
-                    "INSERT OR REPLACE INTO records VALUES(?,?,?,?,?)",
-                    (current.namespace, kind, key, payload, max(updated, time.time())),
+                    "INSERT OR REPLACE INTO records VALUES(?,?,?,?,?)", (*where, payload, updated)
                 )
-    except sqlite3.DatabaseError as exc:
+                changed += 1
+    except (sqlite3.DatabaseError, ValueError) as exc:
         raise ValueError("El historial del respaldo contiene datos inválidos.") from exc
-    return len(validated), safety_copy
+    return changed, safety_copy

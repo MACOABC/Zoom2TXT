@@ -3,6 +3,7 @@ registrados. Todo con transportes simulados: ninguna prueba abre un socket ni un
 
 from __future__ import annotations
 
+import importlib
 import importlib.util
 import os
 import shutil
@@ -115,21 +116,34 @@ class NetworkGuardTests(unittest.TestCase):
             with self.subTest(function=getattr(function, "__name__", function)):
                 self.assertTrue(getattr(function, "_zoom2txt_guard", False))
 
-    @unittest.skipUnless(
-        importlib.util.find_spec("httpx"), "httpx no está instalado en este entorno"
-    )
-    def test_httpx_is_blocked_and_recorded(self):
-        import httpx
-
-        reached = Mock(return_value=httpx.Response(200))
+    def test_httpx_clients_are_blocked_and_recorded(self):
+        names = [n for n in ("httpx", "httpx2") if importlib.util.find_spec(n)]
+        self.assertTrue(names, "google-genai necesita al menos uno")
         record = base.NETWORK_ATTEMPTS
-        self.assertFalse(record)
+        for name in names:
+            http = importlib.import_module(name)
+            reached = Mock(return_value=http.Response(200))
+            with self.subTest(cliente=name):
+                self.assertFalse(record)
+                try:
+                    transport = http.MockTransport(reached)
+                    with http.Client(transport=transport, trust_env=False) as client:
+                        with self.assertRaises(AssertionError):
+                            client.get("https://example.invalid/")
+                    reached.assert_not_called()
+                    self.assertEqual(record, [name])
+                finally:
+                    record.clear()
+
+    def test_the_real_gemini_client_cannot_reach_the_network(self):
+        from google import genai
+
+        record = base.NETWORK_ATTEMPTS
         try:
-            with httpx.Client(transport=httpx.MockTransport(reached), trust_env=False) as client:
-                with self.assertRaises(AssertionError):
-                    client.get("https://example.invalid/")
-            reached.assert_not_called()
-            self.assertEqual(len(record), 1)
+            client = genai.Client(api_key="clave-ficticia-123")
+            with self.assertRaises(AssertionError):
+                client.models.generate_content(model="gemini-3.5-flash-lite", contents="hola")
+            self.assertTrue(record)
         finally:
             record.clear()
 

@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -339,95 +341,121 @@ class Settings:
 
     @classmethod
     def load(cls) -> Settings:
-        """Carga settings.json; ante cualquier archivo ausente o corrupto
-        devuelve defaults (lo que dispara el wizard, nunca un traceback)."""
+        """Carga settings.json campo por campo: un valor inválido vuelve a su valor
+        por defecto sin arrastrar a los demás. Nunca lanza una excepción."""
+        raw = _read_settings_file()
+
+        def flag(key, default=False):
+            value = raw.get(key, default)
+            return value if isinstance(value, bool) else default
+
+        def text(key, default=""):
+            value = raw.get(key, default)
+            return value if isinstance(value, str) else default
+
+        def folder(key, default):
+            value = text(key).strip()
+            try:
+                return Path(value).expanduser().resolve() if Path(value).is_absolute() else default
+            except (OSError, ValueError, RuntimeError):
+                return default
+
+        campus = text("blackboard_url", DEFAULT_BLACKBOARD_URL).strip().rstrip("/")
+        model = text("gemini_model", DEFAULT_GEMINI_MODEL).strip()
+        # Los modelos retirados por Google vuelven a Automático sin intervención.
+        if not is_valid_model_id(model) or model in RETIRED_MODELS:
+            model = DEFAULT_GEMINI_MODEL
+        grounding = text("ai_grounding", "strict")
         try:
-            raw = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
-            if not isinstance(raw, dict):
-                raise ValueError("La configuración debe ser un objeto.")
+            batch_size = max(1, min(12, int(raw.get("batch_size", 6))))
+        except (TypeError, ValueError, OverflowError):
+            batch_size = 6
+        term_start = text("term_start").strip()
+        try:
+            date.fromisoformat(term_start)
+        except ValueError:
+            term_start = ""
+        return cls(
+            zoom_user=text("zoom_user"),
+            videos_dir=folder("videos_dir", DEFAULT_VIDEOS_DIR),
+            transcripts_dir=folder("transcripts_dir", DEFAULT_TRANSCRIPTS_DIR),
+            materials_dir=folder("materials_dir", DEFAULT_MATERIALS_DIR),
+            sub_lang=text("sub_lang", "es") or "es",
+            wizard_done=flag("wizard_done"),
+            blackboard_url=campus if validate_blackboard_url(campus)[0] else DEFAULT_BLACKBOARD_URL,
+            auto_delete_youtube=True,
+            term_start=term_start,
+            theme="light" if raw.get("theme") == "light" else "dark",
+            drive_dir=str(folder("drive_dir", "")),
+            delete_local_video=flag("delete_local_video") and raw.get("schema_version") == 2,
+            batch_size=batch_size,
+            longest_per_day=flag("longest_per_day", True),
+            youtube_private=False,
+            gemini_api_key=_migrate_legacy_key(raw),
+            gemini_model=model,
+            use_semantic_embeddings=flag("use_semantic_embeddings", True),
+            ai_grounding=grounding if grounding in AI_GROUNDING_MODES else "strict",
+            activity_collapsed=flag("activity_collapsed"),
+            scan_on_start=flag("scan_on_start"),
+            transcribe_fallback=flag("transcribe_fallback", True),
+            auto_resume_quota=flag("auto_resume_quota", True),
+            txt_time_marks=flag("txt_time_marks", True),
+            notebooklm_compendium=flag("notebooklm_compendium"),
+            notebooklm_upload=flag("notebooklm_upload"),
+            notebooklm_cli=text("notebooklm_cli").strip(),
+            notebooklm_home=text("notebooklm_home").strip(),
+        )
 
-            def flag(key, default=False):
-                value = raw.get(key, default)
-                return value if isinstance(value, bool) else default
 
-            def folder(key, default):
-                value = raw.get(key)
-                return (
-                    Path(value).expanduser().resolve()
-                    if isinstance(value, str) and value.strip() and Path(value).is_absolute()
-                    else default
-                )
+def _read_settings_file() -> dict:
+    """Contenido de settings.json; {} si no existe. Si está dañado, guarda una copia
+    antes de que el próximo guardado lo reemplace."""
+    data = b""
+    for attempt in range(4):
+        try:
+            data = SETTINGS_FILE.read_bytes()
+            break
+        except FileNotFoundError:
+            return {}
+        except OSError:  # otro programa (antivirus, copia de seguridad) lo tiene abierto
+            time.sleep(0.05 * (attempt + 1))
+    try:
+        raw = json.loads(data.decode("utf-8-sig"))
+        if isinstance(raw, dict):
+            return raw
+    except ValueError:
+        pass
+    if data.strip():
+        from zoom2txt.security import redact
 
-            base = str(raw.get("blackboard_url", DEFAULT_BLACKBOARD_URL)).rstrip("/")
-            if not validate_blackboard_url(base)[0]:
-                raise ValueError("Blackboard debe usar una dirección HTTPS válida.")
-            raw_model = str(raw.get("gemini_model", DEFAULT_GEMINI_MODEL)).strip()
-            # Los modelos retirados por Google vuelven a Automático sin intervención.
-            model = (
-                raw_model
-                if is_valid_model_id(raw_model) and raw_model not in RETIRED_MODELS
-                else DEFAULT_GEMINI_MODEL
-            )
-            grounding = str(raw.get("ai_grounding", "strict"))
-            raw_legacy = raw.get("gemini_api_key")
-            legacy_key = raw_legacy.strip() if isinstance(raw_legacy, str) else ""
-            if legacy_key:
-                existing_stored = stored_gemini_api_key()
-                if not existing_stored:
-                    try:
-                        save_gemini_api_key(legacy_key)
-                    except (RuntimeError, OSError):
-                        pass
-                verified_encrypted = _encrypted_gemini_api_key()
-                if verified_encrypted and (existing_stored or verified_encrypted == legacy_key):
-                    cleaned_raw = dict(raw)
-                    cleaned_raw.pop("gemini_api_key", None)
-                    try:
-                        atomic_write(
-                            SETTINGS_FILE,
-                            json.dumps(cleaned_raw, indent=2, ensure_ascii=False),
-                        )
-                    except OSError:
-                        pass
-            api_key = load_gemini_api_key() or legacy_key
-            return cls(
-                zoom_user=str(raw.get("zoom_user", "")),
-                videos_dir=folder("videos_dir", DEFAULT_VIDEOS_DIR),
-                transcripts_dir=folder("transcripts_dir", DEFAULT_TRANSCRIPTS_DIR),
-                materials_dir=folder("materials_dir", DEFAULT_MATERIALS_DIR),
-                sub_lang=str(raw.get("sub_lang", "es")),
-                wizard_done=flag("wizard_done"),
-                blackboard_url=base,
-                auto_delete_youtube=True,
-                term_start=str(raw.get("term_start", "")),
-                theme="light" if raw.get("theme") == "light" else "dark",
-                drive_dir=str(folder("drive_dir", "")),
-                delete_local_video=flag("delete_local_video")
-                if raw.get("schema_version") == 2
-                else False,
-                batch_size=max(1, min(12, int(raw.get("batch_size", 6)))),
-                longest_per_day=flag("longest_per_day", True),
-                youtube_private=False,
-                gemini_api_key=api_key,
-                gemini_model=model,
-                use_semantic_embeddings=flag("use_semantic_embeddings", True),
-                ai_grounding=grounding if grounding in AI_GROUNDING_MODES else "strict",
-                activity_collapsed=flag("activity_collapsed"),
-                scan_on_start=flag("scan_on_start"),
-                transcribe_fallback=flag("transcribe_fallback", True),
-                auto_resume_quota=flag("auto_resume_quota", True),
-                txt_time_marks=flag("txt_time_marks", True),
-                notebooklm_compendium=flag("notebooklm_compendium", False),
-                notebooklm_upload=flag("notebooklm_upload", False),
-                notebooklm_cli=raw.get("notebooklm_cli").strip()
-                if isinstance(raw.get("notebooklm_cli"), str)
-                else "",
-                notebooklm_home=raw.get("notebooklm_home").strip()
-                if isinstance(raw.get("notebooklm_home"), str)
-                else "",
-            )
-        except (OSError, ValueError, TypeError):
-            return cls(gemini_api_key=load_gemini_api_key())
+        try:
+            copy = redact(data.decode("utf-8", "replace"))
+            atomic_write(SETTINGS_FILE.with_name("settings-ilegible.json"), copy)
+        except OSError:
+            pass
+    return {}
+
+
+def _migrate_legacy_key(raw: dict) -> str:
+    """Clave de Gemini en uso. Si una versión antigua la dejó en settings.json, la pasa
+    al archivo cifrado y solo entonces la quita de ahí."""
+    legacy = raw.get("gemini_api_key")
+    legacy = legacy.strip() if isinstance(legacy, str) else ""
+    if legacy:
+        stored = stored_gemini_api_key()
+        if not stored:
+            try:
+                save_gemini_api_key(legacy)
+            except (RuntimeError, OSError):
+                pass
+        encrypted = _encrypted_gemini_api_key()
+        if encrypted and (stored or encrypted == legacy):
+            cleaned = {k: v for k, v in raw.items() if k != "gemini_api_key"}
+            try:
+                atomic_write(SETTINGS_FILE, json.dumps(cleaned, indent=2, ensure_ascii=False))
+            except OSError:
+                pass
+    return load_gemini_api_key() or legacy
 
 
 def validate_client_secrets(path: Path) -> tuple[bool, str]:
