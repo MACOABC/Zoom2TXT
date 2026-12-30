@@ -77,7 +77,7 @@ STRICT_SYSTEM_PROMPT = _BASE_RULES + (
     "3. Si las fuentes no contienen la respuesta, dilo sin rodeos: «No encontré esto en las "
     "fuentes seleccionadas», indica qué sí aparece relacionado y qué clase o material podría "
     "faltar. No rellenes con suposiciones.\n"
-    "4. Las transcripciones vienen de subtítulos automáticos: puede haber palabras mal "
+    "4. Las transcripciones vienen de transcripción automática: puede haber palabras mal "
     "reconocidas. Interpreta con criterio y, si un término es dudoso, señálalo.\n"
     "5. Sé concreto y útil para estudiar: pasos, fórmulas, ejemplos y énfasis del profesor "
     "cuando existan. Sin introducciones ni despedidas."
@@ -92,7 +92,7 @@ TUTOR_SYSTEM_PROMPT = _BASE_RULES + (
     "claro qué no proviene de tus clases.\n"
     "3. Nunca atribuyas a las fuentes algo que no dicen, ni inventes fechas o condiciones del "
     "curso.\n"
-    "4. Las transcripciones vienen de subtítulos automáticos: interpreta con criterio.\n"
+    "4. Las transcripciones vienen de transcripción automática: interpreta con criterio.\n"
     "5. Sé concreto: pasos, fórmulas y ejemplos. Sin introducciones ni despedidas."
 )
 
@@ -391,7 +391,7 @@ def chunk_sections(
                         current_words = []
                         break
                     idx += step
-                current_meta = dict(section.metadata)
+                current_meta = {}
                 continue
 
             if current_words and (len(current_words) + len(para_words) > max_words):
@@ -411,7 +411,7 @@ def chunk_sections(
 
             if len(current_words) >= target_words:
                 flush_chunk()
-                current_meta = dict(section.metadata)
+                current_meta = {}
 
     # Emitir remanente si no es meramente el solapamiento del bloque previo
     if current_paragraphs:
@@ -431,6 +431,35 @@ def chunk_sections(
     return chunks
 
 
+_TIME_MARK_HEAD = re.compile(r"^\s*\[~?(\d{1,2}):(\d{2})(?::\d{2})?\]")
+
+
+def _transcript_minutes(paragraphs: list[str]) -> list[int]:
+    """Calcula el minuto aproximado de cada párrafo de una transcripción.
+
+    Una marca inicial ``[~H:MM]`` (``~`` y ``:SS`` opcionales) fija el ancla en
+    ``H * 60 + MM`` y los párrafos siguientes estiman el avance desde ese punto
+    a ~140 palabras por minuto. Sin ninguna marca se mantiene la fórmula
+    ``max(1, round(palabras / 140) + 1)``.
+    """
+    minutes: list[int] = []
+    running_words = 0
+    anchor: int | None = None
+    anchor_words = 0
+    for para in paragraphs:
+        match = _TIME_MARK_HEAD.match(para)
+        if match:
+            anchor = int(match.group(1)) * 60 + int(match.group(2))
+            anchor_words = running_words
+            minutes.append(max(1, anchor))
+        elif anchor is not None:
+            minutes.append(max(1, anchor + round((running_words - anchor_words) / 140)))
+        else:
+            minutes.append(max(1, round(running_words / 140) + 1))
+        running_words += len(para.split())
+    return minutes
+
+
 def chunk_text(
     text: str,
     base_metadata: dict | None = None,
@@ -448,16 +477,12 @@ def chunk_text(
 
     base_meta = dict(base_metadata or {})
     if is_transcript:
-        # Estimar minuto aproximado (~140 palabras por minuto en clases habladas)
+        # Estimar minuto aproximado (~140 palabras por minuto o anclado a marcas [~H:MM])
         paragraphs = [p.strip() for p in re.split(r"\n\s*\n", cleaned) if p.strip()]
-        sections: list[SectionData] = []
-        running_words = 0
-        for p in paragraphs:
-            approx_min = max(1, round(running_words / 140) + 1)
-            meta = dict(base_meta)
-            meta["approx_minute"] = approx_min
-            sections.append(SectionData(text=p, metadata=meta))
-            running_words += len(p.split())
+        sections = [
+            SectionData(text=p, metadata={**base_meta, "approx_minute": approx_min})
+            for p, approx_min in zip(paragraphs, _transcript_minutes(paragraphs), strict=True)
+        ]
         return chunk_sections(
             sections,
             target_words=target_words,
@@ -493,15 +518,12 @@ def extract_sections_from_file(
         if raw.lstrip().startswith("WEBVTT"):
             raw = vtt_a_texto(raw)
         paragraphs = [p.strip() for p in re.split(r"\n\s*\n", raw) if p.strip()]
-        sections: list[SectionData] = []
-        running_words = 0
-        for p in paragraphs:
-            meta = {}
-            if stype == "transcript":
-                meta["approx_minute"] = max(1, round(running_words / 140) + 1)
-            sections.append(SectionData(text=p, metadata=meta))
-            running_words += len(p.split())
-        return sections
+        if stype == "transcript":
+            return [
+                SectionData(text=p, metadata={"approx_minute": approx_min})
+                for p, approx_min in zip(paragraphs, _transcript_minutes(paragraphs), strict=True)
+            ]
+        return [SectionData(text=p, metadata={}) for p in paragraphs]
 
     if stype == "pdf" or ext == ".pdf":
         import logging
@@ -711,6 +733,62 @@ def clean_source_title(file_path: Path, title: str = "") -> str:
     return file_path.stem
 
 
+_NAMESPACE_DIR_RE = re.compile(r"^[0-9a-f]{20}$")
+
+
+def _known_foreign_namespaces(store: StateStore) -> set[str]:
+    """Devuelve namespaces no vacíos de otros perfiles presentes en la base local."""
+    namespaces: set[str] = set()
+    with store.connect() as db:
+        for table in ("records", "courses", "knowledge_sources", "chat_sessions"):
+            rows = db.execute(
+                f"SELECT DISTINCT namespace FROM {table} WHERE namespace != '' AND namespace != ?",  # noqa: S608
+                (store.namespace,),
+            ).fetchall()
+            for (ns,) in rows:
+                if isinstance(ns, str) and ns and ns != "__system__":
+                    namespaces.add(ns)
+    return namespaces
+
+
+def _is_foreign_namespace_dir(
+    dirname: str, own_namespace: str, foreign_namespaces: set[str]
+) -> bool:
+    if not dirname or dirname == own_namespace:
+        return False
+    return dirname in foreign_namespaces or bool(_NAMESPACE_DIR_RE.fullmatch(dirname))
+
+
+def _is_foreign_profile_path(
+    settings: Settings,
+    store: StateStore,
+    path: Path,
+    foreign_namespaces: set[str] | None = None,
+) -> bool:
+    """True si ``path`` cuelga de una subcarpeta de otro perfil bajo transcripciones o materiales."""
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return False
+    known: set[str] | None = foreign_namespaces
+    for base_dir in (settings.transcripts_dir, settings.materials_dir):
+        try:
+            base = base_dir.resolve()
+        except OSError:
+            continue
+        if not resolved.is_relative_to(base):
+            continue
+        rel = resolved.relative_to(base)
+        if len(rel.parts) < 2:
+            continue
+        top = rel.parts[0]
+        if known is None:
+            known = _known_foreign_namespaces(store)
+        if _is_foreign_namespace_dir(top, store.namespace, known):
+            return True
+    return False
+
+
 def ingest_file(
     settings: Settings,
     file_path: Path | str,
@@ -729,7 +807,21 @@ def ingest_file(
         return None
 
     store = store or StateStore(settings)
+    if _is_foreign_profile_path(settings, store, path):
+        return None
     resolved_path = str(path.resolve())
+
+    # Comprobar dueño y si ya está indexado antes de abrir o leer el archivo en disco
+    with store.connect() as db:
+        existing = db.execute(
+            "SELECT id, file_hash, course_id, course_name, namespace FROM knowledge_sources WHERE file_path = ?",
+            (resolved_path,),
+        ).fetchone()
+        if existing:
+            existing_ns = str(existing[4] or "")
+            if existing_ns and existing_ns != store.namespace:
+                return None
+
     try:
         current_hash = digest_cached(path)
     except OSError:
@@ -750,11 +842,13 @@ def ingest_file(
     # Comprobar si ya está indexado con el mismo SHA-256
     with store.connect() as db:
         existing = db.execute(
-            "SELECT id, file_hash, course_id, course_name FROM knowledge_sources WHERE file_path = ?",
+            "SELECT id, file_hash, course_id, course_name, namespace FROM knowledge_sources WHERE file_path = ?",
             (resolved_path,),
         ).fetchone()
         if existing:
-            source_id, saved_hash, saved_cid, saved_cname = existing
+            source_id, saved_hash, saved_cid, saved_cname, saved_ns = existing
+            if str(saved_ns or "") not in ("", store.namespace):
+                return None
             if not str(course_id or "").strip() and saved_cid and saved_cid != "general":
                 # Sin curso explícito (p. ej. la sincronización de carpetas) se respeta
                 # el curso ya asignado: una suposición por nombre de archivo nunca
@@ -768,6 +862,12 @@ def ingest_file(
                 changed = (cid and cid != saved_cid) or (cname and cname != saved_cname)
                 if changed:
                     db.execute("BEGIN IMMEDIATE")
+                    owner_row = db.execute(
+                        "SELECT namespace FROM knowledge_sources WHERE id = ?",
+                        (source_id,),
+                    ).fetchone()
+                    if not owner_row or str(owner_row[0] or "") not in ("", store.namespace):
+                        return None
                     db.execute(
                         "UPDATE knowledge_sources SET course_id = ?, course_name = ?, namespace = ? WHERE id = ?",
                         (cid, cname, store.namespace, source_id),
@@ -793,10 +893,12 @@ def ingest_file(
     with store.connect() as db:
         db.execute("BEGIN IMMEDIATE")
         row = db.execute(
-            "SELECT id FROM knowledge_sources WHERE file_path = ?",
+            "SELECT id, namespace FROM knowledge_sources WHERE file_path = ?",
             (resolved_path,),
         ).fetchone()
         if row:
+            if str(row[1] or "") not in ("", store.namespace):
+                return None
             source_id = int(row[0])
             db.execute(
                 """
@@ -899,12 +1001,15 @@ def sync_existing_transcripts(
     y las incorpora automáticamente a knowledge_sources y knowledge_chunks."""
     store = StateStore(settings)
     registry = Registry(settings)
+    foreign_namespaces = _known_foreign_namespaces(store)
 
     candidates: list[tuple[Path, str, str, str]] = []
     seen_paths: set[str] = set()
 
     def add_candidate(p: Path, cid: str = "", cname: str = "", title: str = "") -> None:
         try:
+            if _is_foreign_profile_path(settings, store, p, foreign_namespaces):
+                return
             if not file_ok(p):
                 return
             resolved = str(p.resolve())
@@ -935,12 +1040,28 @@ def sync_existing_transcripts(
                 str(job.get("display_name") or job.get("name") or ""),
             )
 
-    # 3. Escaneo de la carpeta de transcripciones en disco
+    # 3. Escaneo de la carpeta de transcripciones en disco (sin carpetas de otros perfiles)
     if settings.transcripts_dir.exists():
-        for txt_path in sorted(settings.transcripts_dir.rglob(f"*{TXT_SUFFIX}")):
-            add_candidate(txt_path)
-        for txt_path in sorted(settings.transcripts_dir.rglob("*.txt")):
-            add_candidate(txt_path)
+        scan_roots: list[Path] = []
+        top_files: list[Path] = []
+        for entry in sorted(settings.transcripts_dir.iterdir()):
+            if entry.is_dir():
+                if not _is_foreign_namespace_dir(entry.name, store.namespace, foreign_namespaces):
+                    scan_roots.append(entry)
+            elif entry.is_file():
+                top_files.append(entry)
+        for txt_path in top_files:
+            if txt_path.name.endswith(TXT_SUFFIX):
+                add_candidate(txt_path)
+        for root_dir in scan_roots:
+            for txt_path in sorted(root_dir.rglob(f"*{TXT_SUFFIX}")):
+                add_candidate(txt_path)
+        for txt_path in top_files:
+            if txt_path.suffix.lower() == ".txt":
+                add_candidate(txt_path)
+        for root_dir in scan_roots:
+            for txt_path in sorted(root_dir.rglob("*.txt")):
+                add_candidate(txt_path)
 
     indexed = 0
     skipped = 0
@@ -982,6 +1103,7 @@ def sync_existing_materials(
 ) -> dict[str, int]:
     """Escanea los materiales descargados (.pdf, .pptx, .docx, .txt, .md) y los indexa por curso."""
     store = StateStore(settings)
+    foreign_namespaces = _known_foreign_namespaces(store)
     candidates: list[tuple[Path, str, str]] = []
     seen_paths: set[str] = set()
 
@@ -999,7 +1121,11 @@ def sync_existing_materials(
             continue
         if p_str:
             p = Path(p_str)
-            if p.suffix.lower() in SUPPORTED_EXTENSIONS and file_ok(p):
+            if (
+                not _is_foreign_profile_path(settings, store, p, foreign_namespaces)
+                and p.suffix.lower() in SUPPORTED_EXTENSIONS
+                and file_ok(p)
+            ):
                 resolved = str(p.resolve())
                 if resolved not in seen_paths:
                     seen_paths.add(resolved)
@@ -1010,8 +1136,20 @@ def sync_existing_materials(
             f"{short_name_for(kcname)}_{kcid.strip('_')}": (kcid, kcname)
             for kcid, kcname in known_courses.items()
         }
-        for p in sorted(settings.materials_dir.rglob("*")):
+        scan_roots: list[Path] = []
+        disk_paths: list[Path] = []
+        for entry in sorted(settings.materials_dir.iterdir()):
+            if entry.is_dir():
+                if not _is_foreign_namespace_dir(entry.name, store.namespace, foreign_namespaces):
+                    scan_roots.append(entry)
+            elif entry.is_file():
+                disk_paths.append(entry)
+        for root_dir in scan_roots:
+            disk_paths.extend(sorted(root_dir.rglob("*")))
+        for p in disk_paths:
             if not p.is_file() or p.suffix.lower() not in SUPPORTED_EXTENSIONS:
+                continue
+            if _is_foreign_profile_path(settings, store, p, foreign_namespaces):
                 continue
             if not file_ok(p):
                 continue
@@ -1895,8 +2033,14 @@ class RAGEngine:
         """Texto íntegro de una fuente indexada (para el visor de citas)."""
         with self.store.connect() as db:
             rows = db.execute(
-                "SELECT content FROM knowledge_chunks WHERE source_id = ? ORDER BY chunk_index",
-                (int(source_id),),
+                """
+                SELECT kc.content
+                FROM knowledge_chunks kc
+                JOIN knowledge_sources ks ON ks.id = kc.source_id
+                WHERE kc.source_id = ? AND (ks.namespace = ? OR ks.namespace = '')
+                ORDER BY kc.chunk_index
+                """,
+                (int(source_id), self.store.namespace),
             ).fetchall()
         return stitch_chunks([str(r[0]) for r in rows])
 

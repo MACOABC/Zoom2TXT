@@ -1,12 +1,12 @@
 """Wizard de configuración inicial.
 
 Se dispara automáticamente cuando faltan credenciales del usuario
-actual. Guía: sesión de Blackboard → proyecto de Google Cloud →
-client_secrets.json validado → autorización OAuth → carpetas.
+actual. Guía: sesión de Blackboard → clave de Gemini → carpetas.
 """
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QUrl
@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
 
 from zoom2txt.auth.credentials import get_blackboard_password, set_blackboard_password
 from zoom2txt.config import (
+    AI_STUDIO_APIKEY_URL,
     BB_COOKIES_FILE,
     CLIENT_SECRETS_FILE,
     DATA_DIR,
@@ -35,11 +36,14 @@ from zoom2txt.config import (
     Settings,
     clean_blackboard_url,
     find_downloaded_client_secrets,
+    load_gemini_api_key,
+    save_gemini_api_key,
+    stored_gemini_api_key,
     validate_blackboard_url,
     validate_client_secrets,
 )
 from zoom2txt.gui import style
-from zoom2txt.gui.workers import OAuthWorker
+from zoom2txt.gui.workers import GeminiConnectionTestWorker, OAuthWorker
 from zoom2txt.storage import atomic_write
 
 
@@ -64,19 +68,17 @@ class WelcomePage(QWizardPage):
         lay = QVBoxLayout(self)
         lay.addLayout(
             _header(
-                "Bienvenido a Zoom2TXT",
-                "Configuremos el acceso a tu campus y a tu cuenta de transcripción. "
+                "Bienvenido a Zoom2TXT Gemini",
+                "Configuremos el acceso a tu campus y tu clave de Gemini. "
                 "Tus credenciales y sesiones se guardan protegidas en esta PC.",
             )
         )
         pasos = QLabel(
-            "1.  Acceso a Blackboard y sesión reutilizable\n"
-            "2.  Tu propio proyecto de Google Cloud con la API de YouTube\n"
-            "3.  Autorización de tu cuenta de YouTube\n"
-            "4.  Carpetas para videos y transcripciones\n\n"
-            "Las grabaciones se procesan temporalmente en tu cuenta de YouTube. "
-            "El video remoto se elimina automáticamente tras verificar el TXT. "
-            "Si no hay conexión, el borrado queda pendiente y se reintenta al abrir la app."
+            "1. Acceso a Blackboard y sesión reutilizable\n"
+            "2. Tu clave gratuita de Gemini (Google AI Studio)\n"
+            "3. Carpetas para videos y transcripciones\n\n"
+            "El audio de cada clase se envía a Gemini en tramos de unos 45 minutos "
+            "y la app pide a Google borrarlo al terminar cada tramo."
         )
         pasos.setWordWrap(True)
         pasos.setStyleSheet(f"color: {style.MUTED};")
@@ -499,6 +501,98 @@ class OAuthPage(QWizardPage):
         )
 
 
+class GeminiKeyPage(QWizardPage):
+    """Clave gratuita de Google AI Studio: transcribe las clases y alimenta el asistente."""
+
+    def __init__(self, settings: Settings):
+        super().__init__()
+        self._settings = settings
+        self._test_worker: GeminiConnectionTestWorker | None = None
+        lay = QVBoxLayout(self)
+        lay.addLayout(
+            _header(
+                "Tu clave de Gemini",
+                "Zoom2TXT Gemini transcribe cada clase con Gemini Transcribe 1 usando tu propia "
+                "clave gratuita de Google AI Studio. La clave se guarda cifrada en esta PC.",
+            )
+        )
+        form = QFormLayout()
+        form.setVerticalSpacing(12)
+        stored = stored_gemini_api_key()
+        env_key = os.environ.get("GEMINI_API_KEY", "").strip()
+        self.key_edit = QLineEdit(stored)
+        self.key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.key_edit.setPlaceholderText(
+            "Se usará GEMINI_API_KEY de este equipo (no se copia a disco)"
+            if not stored and env_key
+            else "Pega aquí tu clave (empieza con AIza…)"
+        )
+        form.addRow("GEMINI_API_KEY", self.key_edit)
+        lay.addLayout(form)
+        row = QHBoxLayout()
+        get_key = QPushButton("Obtener una clave gratuita")
+        get_key.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(AI_STUDIO_APIKEY_URL)))
+        self.test_btn = QPushButton("Probar clave")
+        self.test_btn.clicked.connect(self._test)
+        row.addWidget(get_key)
+        row.addWidget(self.test_btn)
+        row.addStretch()
+        lay.addLayout(row)
+        self.status = QLabel(
+            "La capa gratuita alcanza para varias clases al día. La app pide a Google borrar "
+            "el audio al terminar cada tramo (si falla, Google lo elimina a las 48 h). En la "
+            "capa gratuita, Google puede usar lo enviado según sus términos."
+        )
+        self.status.setWordWrap(True)
+        self.status.setObjectName("muted")
+        lay.addWidget(self.status)
+        lay.addStretch()
+        self.key_edit.textChanged.connect(self.completeChanged)
+
+    def isComplete(self) -> bool:
+        texto = self.key_edit.text().strip()
+        if len(texto) >= 20:
+            return True
+        return not texto and bool(os.environ.get("GEMINI_API_KEY", "").strip())
+
+    def _test(self) -> None:
+        if self._test_worker and self._test_worker.isRunning():
+            return
+        key = self.key_edit.text().strip() or load_gemini_api_key()
+        self.status.setText("Probando la clave…")
+        self.test_btn.setEnabled(False)
+        self._test_worker = GeminiConnectionTestWorker(key, parent=self)
+        self._test_worker.finished_test.connect(self._on_test_finished)
+        self._test_worker.start()
+
+    def _on_test_finished(self, ok: bool, message: str) -> None:
+        self.test_btn.setEnabled(True)
+        self.status.setText(("Clave válida. " if ok else "") + message)
+
+    def validatePage(self) -> bool:
+        texto = self.key_edit.text().strip()
+        anterior_efectiva = load_gemini_api_key()
+        if texto and texto != stored_gemini_api_key():
+            try:
+                save_gemini_api_key(texto)
+            except RuntimeError as exc:
+                from PySide6.QtWidgets import QMessageBox
+
+                QMessageBox.warning(self, "No se pudo guardar la clave", str(exc))
+                return False
+        nueva_efectiva = texto or load_gemini_api_key()
+        self._settings.gemini_api_key = nueva_efectiva
+        if nueva_efectiva and nueva_efectiva != anterior_efectiva:
+            try:
+                from zoom2txt.storage import StateStore
+                from zoom2txt.transcription import gemini_engine
+
+                gemini_engine.clear_exhausted(StateStore(self._settings))
+            except Exception:  # noqa: BLE001, S110 — limpiar cuota no debe impedir continuar
+                pass
+        return True
+
+
 class FoldersPage(QWizardPage):
     def __init__(self, settings: Settings):
         super().__init__()
@@ -561,7 +655,9 @@ class SetupWizard(QWizard):
     def __init__(self, settings: Settings, parent=None):
         super().__init__(parent)
         self._settings = settings
-        self.setWindowTitle("Zoom2TXT — Configuración inicial")
+        self._pending_done_result: int | None = None
+        self._connected_workers: set[int] = set()
+        self.setWindowTitle("Zoom2TXT Gemini — Configuración inicial")
         self.setWizardStyle(QWizard.WizardStyle.ModernStyle)
         self.setOption(QWizard.WizardOption.NoBackButtonOnStartPage, True)
         self.setMinimumSize(720, 620)
@@ -572,8 +668,7 @@ class SetupWizard(QWizard):
 
         self.addPage(WelcomePage())
         self.addPage(ZoomPage(settings))
-        self.addPage(GoogleCloudPage())
-        self.addPage(OAuthPage(settings))
+        self.addPage(GeminiKeyPage(settings))
         self.addPage(FoldersPage(settings))
 
     def skip_to_explore(self) -> None:
@@ -598,3 +693,43 @@ class SetupWizard(QWizard):
         (DATA_DIR / "client_secrets.pending.json").unlink(missing_ok=True)
         (DATA_DIR / "token.pending.json").unlink(missing_ok=True)
         super().reject()
+
+    def _running_key_tests(self) -> list[GeminiConnectionTestWorker]:
+        return [w for w in self.findChildren(GeminiConnectionTestWorker) if w.isRunning()]
+
+    def done(self, result: int) -> None:
+        running = self._running_key_tests()
+        if running:
+            if self._pending_done_result is None:
+                self._pending_done_result = result
+            for btn_id in (
+                QWizard.WizardButton.BackButton,
+                QWizard.WizardButton.NextButton,
+                QWizard.WizardButton.FinishButton,
+                QWizard.WizardButton.CancelButton,
+            ):
+                btn = self.button(btn_id)
+                if btn is not None:
+                    btn.setEnabled(False)
+            for page in self.findChildren(GeminiKeyPage):
+                page.test_btn.setEnabled(False)
+                page.status.setText("Terminando la prueba de la clave…")
+            for worker in running:
+                if id(worker) not in self._connected_workers:
+                    self._connected_workers.add(id(worker))
+                    worker.finished.connect(self._finish_pending_done)
+            if not self._running_key_tests():
+                self._finish_pending_done()
+            return
+        self._pending_done_result = None
+        QWizard.done(self, result)
+
+    def _finish_pending_done(self) -> None:
+        if self._pending_done_result is None:
+            return
+        if self._running_key_tests():
+            return
+        result = self._pending_done_result
+        self._pending_done_result = None
+        self._connected_workers.clear()
+        QWizard.done(self, result)

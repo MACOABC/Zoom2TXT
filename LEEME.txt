@@ -1,85 +1,139 @@
-ZOOM2TXT 3.0.1 — INSTALACIÓN EN WINDOWS
-========================================
+ZOOM2TXT GEMINI 3.4.0 — INSTALACIÓN EN WINDOWS
+==============================================
+
+Edición alternativa de Zoom2TXT. El flujo de Blackboard y Zoom es el mismo,
+pero el texto lo escribe Gemini Transcribe 1 a partir del audio de la clase:
+no se sube nada a YouTube ni se esperan subtítulos.
 
 1. Extrae el ZIP completo en una carpeta propia.
-2. Conserva juntos estos tres archivos:
-   - Zoom2TXT.exe
-   - yt-dlp.exe
-   - LEEME.txt
-3. Abre Zoom2TXT.exe.
-4. Completa el asistente con la dirección HTTPS de tu Blackboard, tu propia
-   cuenta institucional y tu credencial OAuth de escritorio de Google.
+2. Conserva juntos estos archivos:
+   - Zoom2TXT-Gemini.exe
+   - ffmpeg.exe   (prepara y corta el audio; obligatorio)
+   - yt-dlp.exe   (solo para grabaciones con el reproductor antiguo de Zoom)
+   - LEEME.txt y LICENSE.ffmpeg.txt
+3. Abre Zoom2TXT-Gemini.exe.
 
-La aplicación no incluye cuentas, contraseñas, cookies, tokens, clases ni
-transcripciones del autor. La contraseña se guarda en el almacén seguro de
-Windows y la configuración vive en la carpeta de datos del usuario.
+PRIMER ARRANQUE
+---------------
+Si en esta PC ya usas Zoom2TXT (la edición con YouTube), la edición Gemini
+copia una sola vez tus ajustes, la sesión de Blackboard, tu clave de Gemini
+(siempre cifrada, nunca en claro), el historial de clases y la biblioteca del
+asistente. No copia nada de YouTube. Desde ahí cada edición sigue por su
+cuenta y pueden estar abiertas a la vez. Los videos que descargue esta edición
+van a su propia carpeta.
 
-REQUISITOS
+Si no tienes Zoom2TXT, el asistente inicial pide la dirección de Blackboard,
+tu usuario y una clave gratuita de Gemini (https://aistudio.google.com/apikey).
+
+CÓMO TRANSCRIBE
+---------------
+- El audio se corta en tramos de unos 45 minutos, dentro de un silencio para
+  no partir palabras, y cada tramo se envía a Gemini Transcribe 1.
+- A Gemini se le da el vocabulario del curso (siglas y términos en inglés
+  como «lasso», «IQR» u «overfitting»), sacado del material que la app ya
+  descargó de Blackboard. Si un silencio inicial hace que el modelo repita
+  ese vocabulario al comienzo de un tramo, la app lo detecta y reintenta ese
+  tramo sin vocabulario para no perder frases.
+- Cada tramo se revisa: si vuelve vacío, en bucle o demasiado corto para la
+  voz que tiene, se repite y, si hace falta, se divide en dos.
+- Regla de tramos con poca voz: si un tramo corto contiene poca voz clara
+  (medida localmente con ffmpeg en banda vocal, sin gastar pedidos), no se
+  repite el pedido para no desperdiciar cuota; queda el aviso con su intervalo
+  en Historial y se conserva el video para que puedas revisarlo.
+- Tope de 15 minutos en el respaldo: Flash-Lite nunca recibe más de 15 minutos,
+  tampoco cuando Transcribe se agota a mitad de un tramo más largo (en esa
+  transición el tramo se divide en mitades automáticamente antes de enviarse).
+- División persistente y reanudación sin repetir: los tramos terminados, las
+  divisiones ya empezadas y sus mitades finalizadas se guardan en caché. Una
+  pausa, un corte de internet o el fin de la cuota continúan donde quedaron
+  sin volver a pedir lo ya transcrito.
+- TXT editado protegido: si editaste el archivo TXT de una clase, la app no la
+  retranscribe ni gasta cuota; conserva tus cambios tal cual. Si quieres
+  rehacer la transcripción desde cero, borra o mueve ese TXT y vuelve a
+  procesar la clase.
+- Cierre sin red desde caché: si una clase ya tiene todos sus tramos guardados
+  en esta PC, se completa sin descargar el video ni pedir nada a Gemini (sin
+  necesidad de clave ni enlace), tanto desde «Continuar pendientes» como desde
+  Historial.
+- Cuándo se conserva el video local (incluso con la limpieza automática activa):
+  la app NO borra el MP4 si algún tramo dejó avisos para revisar, si editaste
+  el TXT, si la calidad de los tramos es desconocida (por ejemplo, una clase en
+  curso de una versión anterior) o si el archivo de video en disco es distinto
+  del que se descargó y transcribió.
+
+CUOTA GRATUITA (actualizada en diciembre de 2026)
+-------------------------------------------------
+- Gemini Transcribe 1: soporta audio en lote de hasta 8 horas (1 M de tokens
+  de entrada y 256 K de salida). La app trabaja con tramos de unos 45 min
+  (~3 pedidos por clase de 2 horas) para conservar caché recuperable, omitir
+  silencios largos y dividir limpiamente hasta ≤15 min si entra el respaldo.
+  No requiere pausa de 1 minuto entre tramos (un margen breve de 3 s y espera
+  automática si Google devuelve límite por minuto o alta demanda 503).
+- Al agotarse Gemini Transcribe 1 (o si no responde), la app pasa primero a
+  la siguiente mejor IA de transcripción: Gemini 3.5 Transcribe (con su propia
+  cuota y tramos de hasta 23 min), y si también se agota, continúa con
+  Gemini 3.1 Flash-Lite (con su propia cuota y tramos de 15 min o menos, que
+  en las pruebas coincidió en un 96 % con Transcribe en clases expositivas).
+  Puedes desactivar el respaldo en Ajustes → Transcripción.
+- Reanudación automática: si se agota toda la cuota, la clase queda pendiente
+  con lo ya transcrito y la tanda continúa sola cuando Google la renueva,
+  siempre que la app permanezca abierta. Google renueva la cuota a medianoche
+  del Pacífico: alrededor de las ~03:00 de Lima en el horario estándar de
+  EE. UU. (noviembre a marzo) y alrededor de las ~02:00 de Lima en horario de
+  verano de EE. UU. (marzo a noviembre). Puedes desactivar la reanudación
+  automática en Ajustes o detener una espera activa con el botón «Cancelar
+  espera» en la pantalla Clases.
+- La app además no inicia más de 12 clases nuevas por día (se renueva a las
+  00:00 de Lima).
+
+MARCAS DE TIEMPO
+----------------
+- De forma predeterminada, el TXT incluye marcas aproximadas cada 5 minutos
+  con el formato [~H:MM] (por ejemplo [~0:05], [~1:05]), calculadas a partir
+  de la voz acumulada de cada tramo.
+- Son orientativas (el símbolo «~» indica que son aproximadas) y el Asistente
+  de estudio las usa para citar minutos más precisos sin contarlas como
+  palabras.
+- Puedes activarlas o desactivarlas en Ajustes → Procesamiento y privacidad.
+
+PRIVACIDAD
 ----------
+- Audio en servidores de Google: al terminar cada tramo, la app pide a Google
+  borrar el archivo de audio subido; si esa solicitud falla por un corte de
+  red, Google lo elimina automáticamente a las 48 horas.
+- Uso de datos en la capa gratuita: en la capa gratuita de Gemini API, los
+  términos de Google le permiten usar lo enviado para mejorar sus productos y
+  servicios. Revisa siempre los términos vigentes de Google AI Studio antes
+  de subir material sensible.
+- Clave de Gemini: tu clave nunca se guarda en texto plano en disco (se cifra
+  con la protección de Windows / DPAPI). Si usas la variable de entorno
+  GEMINI_API_KEY, la app la lee solo en memoria y nunca la copia a disco ni la
+  precarga en los formularios.
+- Respaldo ZIP del historial: al exportar un respaldo desde Historial, el ZIP
+  incluye solo el catálogo e historial portátil del perfil activo y excluye
+  conversaciones del asistente, fragmentos de fuentes, mazos de estudio,
+  contadores de uso/cuota y enlaces o secretos privados.
 
-- Windows 10 u 11 de 64 bits.
-- Conexión a Internet.
-- Acceso legítimo a Blackboard y a las grabaciones de tus cursos.
-- Un proyecto propio de Google Cloud con YouTube Data API v3 habilitada.
+NOTEBOOKLM (OPCIONAL)
+---------------------
+- Compendio por curso (desactivado por defecto): en Ajustes puedes activar un
+  compendio local por curso en <carpeta de copia>/NotebookLM (un solo archivo
+  por curso o partes de hasta 450 000 palabras) para que Google Drive para
+  Escritorio lo suba solo y en NotebookLM baste una fuente por curso. Más
+  detalles y opciones futuras en docs/PROPUESTA_NOTEBOOKLM.md.
+- Subida automática experimental con notebooklm-py (desactivada por defecto):
+  opción experimental en Ajustes → NotebookLM que invoca una CLI comunitaria
+  externa (notebooklm-py) instalada aparte para crear un cuaderno por curso y
+  subir cada clase automáticamente. AVISO: notebooklm-py NO es una herramienta
+  oficial de Google, puede dejar de funcionar o verse afectada por cambios o
+  políticas de Google, y guarda la sesión de tu cuenta de Google en una
+  carpeta local aparte en tu equipo. Zoom2TXT no incluye esa librería ni lee
+  sus cookies; cualquier fallo de subida nunca afecta tu transcripción local.
 
-Si Windows SmartScreen advierte que el editor es desconocido, se debe a que
-esta versión de portafolio no está firmada con un certificado comercial.
-Descarga el paquete únicamente desde la sección Releases del repositorio
-oficial: https://github.com/MACOABC/Zoom2TXT/releases
-
-MODO DEMO PARA DESARROLLADORES
------------------------------
-
-Desde el código fuente ejecuta: python main.py --demo
-El demo es local, usa datos ficticios y no se conecta a servicios externos.
+CALIDAD
+-------
+En clases expositivas Gemini acierta más términos técnicos que los
+subtítulos de YouTube (por ejemplo «overfitting», «lasso», «IQR»). En
+laboratorios con mucho ruido ningún motor es fiable: revisa esos textos.
 
 Más documentación: https://github.com/MACOABC/Zoom2TXT
-
-NOVEDADES DE 3.0.1
------------------
-- Compatible con el reproductor nuevo de Zoom: las clases se descargan
-  directamente, con reanudación. Si algo falla, el aviso dice el motivo real.
-
-NOVEDADES DE 3.0.0
------------------
-El flujo es el mismo de siempre (Blackboard, Zoom, YouTube, TXT y limpieza).
-Lo nuevo:
-
-- Interfaz rediseñada, en claro y oscuro, con pantalla de Inicio: qué falta,
-  avance por semana del ciclo y cupo del día.
-- Progreso real: porcentaje, velocidad y tiempo restante de la descarga y de
-  la subida, y cuenta atrás hasta la próxima consulta de subtítulos.
-- Ctrl+K abre un buscador de acciones que también busca texto dentro de todas
-  tus clases. Ctrl+1 a Ctrl+8 cambian de sección; F5 busca clases nuevas.
-- Biblioteca con búsqueda por contenido y lector integrado.
-- Asistente de estudio renovado: recuerda la conversación, cita cada
-  afirmación con un número que abre el pasaje original, escribe la respuesta
-  mientras se genera y lee las clases completas cuando marcas pocas fuentes.
-- Tarjetas de repaso y simulacros con nota; quedan guardados para repetirlos.
-- El modelo de IA se elige solo (Automático) y se adapta a los cambios de
-  Google y a las cuotas gratuitas. Puedes fijar uno si lo prefieres.
-
-Al abrir esta versión por primera vez, la app guarda una copia de tu
-historial (state-backup-…) en su carpeta de datos antes de actualizarlo.
-
-SOBRE EL ASISTENTE
-------------------
-Usa tu propia clave gratuita de Google AI Studio (aistudio.google.com/apikey).
-Al preguntar, los pasajes necesarios se envían a Google para generar la
-respuesta. La capa gratuita tiene cuotas diarias reducidas que Google cambia
-con el tiempo; si se agotan, la app lo indica y puedes seguir con tus
-tarjetas y simulacros guardados.
-
-MEJORAS ANTERIORES
------------------
-- Configuración de Google Cloud guiada en seis pasos. Agrega tu correo como
-  usuario de prueba aunque seas el autor del proyecto.
-- Conecta Blackboard una vez; se reutiliza la sesión mientras sea válida.
-  La contraseña opcional del campus es distinta de la clave de una grabación.
-  Los accesos SSO o con MFA pueden necesitar una comprobación institucional.
-- Se prepara la tanda completa y luego se revisan las transcripciones por
-  turnos. Una clase lenta no impide preparar las demás.
-- Tras verificar el TXT se elimina obligatoriamente el video remoto.
-  Si falla la conexión, la eliminación queda pendiente y se reintenta al
-  abrir la app y periódicamente mientras no haya otro trabajo activo.
-- Puedes pausar y continuar sin repetir las subidas confirmadas.

@@ -11,8 +11,11 @@ from pathlib import Path
 
 BLOCKED_NAMES = {
     ".env",
+    "actividad.log",
     "bb_cookies.json",
     "client_secrets.json",
+    "gemini_key.json",
+    "importado_de_zoom2txt.json",
     "processed.json",
     "settings.json",
     "state.sqlite3",

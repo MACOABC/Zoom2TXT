@@ -9,7 +9,9 @@ inesperada, se guarda un volcado en DATA_DIR/debug para diagnóstico.
 
 from __future__ import annotations
 
+import ipaddress
 import json
+import math
 import os
 import re
 import tempfile
@@ -17,9 +19,10 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
+from http.cookiejar import Cookie, CookieJar, DefaultCookiePolicy, http2time, request_host
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, urlsplit
 
 import requests
 
@@ -107,18 +110,452 @@ class BlackboardError(RuntimeError):
     """Error con mensaje pensado para mostrarse al usuario."""
 
 
+class _StrictHostCookiePolicy(DefaultCookiePolicy):
+    """Mantiene las cookies solo de host restringidas al host exacto
+    (sin enviarlas a subdominios ni confundir hosts con '.local')."""
+
+    def __init__(self) -> None:
+        super().__init__(strict_ns_domain=self.DomainStrictNonDomain)
+
+    @staticmethod
+    def _bare_host(host: str) -> str:
+        if host.startswith("[") and host.endswith("]"):
+            return host[1:-1]
+        return host
+
+    @staticmethod
+    def _is_ip_host(host: str) -> bool:
+        try:
+            ipaddress.ip_address(host)
+            return True
+        except ValueError:
+            return False
+
+    @classmethod
+    def _request_host(cls, request) -> str:
+        url = request.get_full_url()
+        parsed_host = urlparse(url).hostname if url else None
+        raw_host = parsed_host if parsed_host else cls._bare_host(request_host(request))
+        if not raw_host:
+            return ""
+        try:
+            return BlackboardClient._normalize_host(raw_host)
+        except ValueError:
+            return raw_host.lower()
+
+    @classmethod
+    def _normalize_domain(cls, domain: str) -> str:
+        bare = cls._bare_host(domain.lstrip("."))
+        if not bare:
+            return ""
+        try:
+            return BlackboardClient._normalize_host(bare)
+        except ValueError:
+            return bare.lower()
+
+    @classmethod
+    def _synthetic_local_domain(cls, req_host: str, domain: str) -> bool:
+        if not req_host or "." in req_host:
+            return False
+        raw = (domain or "").lower()
+        if raw.startswith(".") or not raw.endswith(".local"):
+            return False
+        stem = cls._bare_host(raw[:-6])
+        if not stem:
+            return False
+        try:
+            return BlackboardClient._normalize_host(stem) == req_host
+        except ValueError:
+            return stem == req_host
+
+    @classmethod
+    def _domain_matches(cls, req_host: str, bare_domain: str) -> bool:
+        if not req_host or not bare_domain:
+            return False
+        if req_host == bare_domain:
+            return True
+        if cls._is_ip_host(req_host) or cls._is_ip_host(bare_domain):
+            return False
+        return req_host.endswith("." + bare_domain)
+
+    def set_ok_domain(self, cookie, request):
+        req_host = self._request_host(request)
+        if not cookie.domain_specified:
+            raw_domain = (cookie.domain or "").lower()
+            if self._synthetic_local_domain(req_host, raw_domain):
+                cookie.domain = req_host
+            elif req_host and self._bare_host(raw_domain) == req_host and cookie.domain != req_host:
+                cookie.domain = req_host
+            return not (self.is_blocked(cookie.domain) or self.is_not_allowed(cookie.domain))
+        if self.is_blocked(cookie.domain) or self.is_not_allowed(cookie.domain):
+            return False
+        raw_domain = (cookie.domain or "").lower()
+        bare_domain = self._normalize_domain(raw_domain)
+        if "." not in bare_domain:
+            if bare_domain == req_host and not self._is_ip_host(req_host):
+                cookie.domain = req_host
+                cookie.domain_specified = False
+                cookie.domain_initial_dot = False
+                return not (self.is_blocked(cookie.domain) or self.is_not_allowed(cookie.domain))
+            return False
+        if not self._domain_matches(req_host, bare_domain):
+            return False
+        return super().set_ok_domain(cookie, request)
+
+    def domain_return_ok(self, domain, request):
+        if self.is_blocked(domain) or self.is_not_allowed(domain):
+            return False
+        if not domain:
+            return True
+        req_host = self._request_host(request)
+        bare_domain = self._normalize_domain(domain)
+        return self._domain_matches(req_host, bare_domain)
+
+    def return_ok_domain(self, cookie, request):
+        raw_domain = (cookie.domain or "").lower()
+        if not raw_domain:
+            return not cookie.domain_specified
+        req_host = self._request_host(request)
+        bare_domain = self._normalize_domain(raw_domain)
+        if not cookie.domain_specified:
+            return not raw_domain.startswith(".") and req_host == bare_domain
+        return self._domain_matches(req_host, bare_domain)
+
+
+class _BlackboardCookieJar(requests.cookies.RequestsCookieJar):
+    """CookieJar que evita el sufijo sintético '.local' de http.cookiejar
+    para cookies sin Domain en hosts de una sola etiqueta o IPv6."""
+
+    def __init__(self, policy=None) -> None:
+        super().__init__(policy=policy)
+        self._extract_request_host: str | None = None
+
+    def copy(self) -> _BlackboardCookieJar:
+        new_jar = _BlackboardCookieJar(policy=self.get_policy())
+        new_jar.update(self)
+        return new_jar
+
+    def extract_cookies(self, response, request) -> None:
+        req_host = _StrictHostCookiePolicy._request_host(request)
+        with self._cookies_lock:
+            previous = getattr(self, "_extract_request_host", None)
+            self._extract_request_host = req_host if req_host and "." not in req_host else None
+            try:
+                super().extract_cookies(response, request)
+            finally:
+                self._extract_request_host = previous
+
+    def clear(self, domain=None, path=None, name=None) -> None:
+        extract_host = getattr(self, "_extract_request_host", None)
+        if domain is not None and extract_host:
+            if _StrictHostCookiePolicy._synthetic_local_domain(extract_host, domain):
+                domain = extract_host
+            elif domain.lower() == f".{extract_host}" and domain not in self._cookies:
+                domain = extract_host
+        super().clear(domain, path, name)
+
+
+class _BlackboardSession(requests.Session):
+    """Sesión Requests que conserva la política estricta de cookies al
+    preparar peticiones y seguir redirecciones."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.cookies = _BlackboardCookieJar(policy=_StrictHostCookiePolicy())
+
+    def prepare_request(self, request: requests.Request) -> requests.PreparedRequest:
+        has_explicit_cookie = any(
+            str(key).lower() == "cookie"
+            for mapping in (self.headers, request.headers)
+            if mapping
+            for key in mapping
+        )
+        prepared = super().prepare_request(request)
+        cookies = getattr(prepared, "_cookies", None)
+        if isinstance(cookies, CookieJar):
+            policy = (
+                self.cookies.get_policy()
+                if hasattr(self.cookies, "get_policy")
+                else getattr(self.cookies, "_policy", _StrictHostCookiePolicy())
+            )
+            if not isinstance(cookies, _BlackboardCookieJar):
+                jar = _BlackboardCookieJar(policy=policy)
+                jar.update(cookies)
+                prepared._cookies = jar
+                cookies = jar
+            else:
+                cookies.set_policy(policy)
+            if not has_explicit_cookie:
+                prepared.headers.pop("Cookie", None)
+                prepared.prepare_cookies(cookies)
+        return prepared
+
+
 class BlackboardClient:
     def __init__(self, base_url: str, log: Log = print):
-        self.base = base_url.rstrip("/")
-        if urlparse(self.base).scheme != "https" or not urlparse(self.base).hostname:
+        if not isinstance(base_url, str):
             raise BlackboardError("Blackboard requiere una dirección HTTPS válida.")
+        self.base = base_url.rstrip("/")
+        self._campus_origin()
         self.log = log
         self.coverage = []
         self.material_issues = []
         self._course_modes = {}
-        self.session = requests.Session()
+        self.session = _BlackboardSession()
         self.session.headers.update({"User-Agent": _UA, "Accept-Language": "es-PE,es;q=0.9"})
         self._load_cookies()
+
+    @staticmethod
+    def _has_forbidden_url_chars(value: str) -> bool:
+        return (
+            not value
+            or value != value.strip()
+            or "\\" in value
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+        )
+
+    @staticmethod
+    def _normalize_host(host: str) -> str:
+        if (
+            not isinstance(host, str)
+            or not host
+            or any(ch in host for ch in " \t\r\n/@\\")
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in host)
+        ):
+            raise ValueError("Host no válido.")
+        if host.isascii():
+            return host.lower()
+        try:
+            import idna
+
+            normalized = idna.encode(host, uts46=True).decode("ascii").lower()
+        except ImportError:
+            normalized = host.encode("idna").decode("ascii").lower()
+        if (
+            not normalized
+            or any(ch in normalized for ch in " \t\r\n/@\\")
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in normalized)
+        ):
+            raise ValueError("Host no válido.")
+        return normalized
+
+    def _campus_origin(self) -> tuple[str, int]:
+        if not isinstance(self.base, str) or self._has_forbidden_url_chars(self.base):
+            raise BlackboardError("Blackboard requiere una dirección HTTPS válida.")
+        try:
+            parsed = urlparse(self.base)
+            port = 443 if parsed.port is None else parsed.port
+            raw_host = parsed.hostname or ""
+            host = self._normalize_host(raw_host)
+        except ValueError as exc:
+            raise BlackboardError("Blackboard requiere una dirección HTTPS válida.") from exc
+        if (
+            parsed.scheme != "https"
+            or not parsed.netloc
+            or not host
+            or not (1 <= port <= 65535)
+            or host.startswith(("*", "."))
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            raise BlackboardError("Blackboard requiere una dirección HTTPS válida.")
+        return host, port
+
+    def _validate_campus_url(self, url: str) -> None:
+        if not isinstance(url, str) or self._has_forbidden_url_chars(url):
+            raise BlackboardError(
+                "Blackboard devolvió un enlace no válido fuera del campus configurado. Se detuvo por seguridad."
+            )
+        base_host, base_port = self._campus_origin()
+        try:
+            parsed = urlparse(url)
+            port = 443 if parsed.port is None else parsed.port
+            raw_host = parsed.hostname or ""
+            host = self._normalize_host(raw_host) if raw_host else ""
+        except ValueError as exc:
+            raise BlackboardError(
+                "Blackboard devolvió un enlace con formato no válido. Se detuvo por seguridad."
+            ) from exc
+        if (
+            parsed.scheme != "https"
+            or not parsed.netloc
+            or host != base_host
+            or port != base_port
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            raise BlackboardError(
+                "Blackboard devolvió un enlace fuera del campus configurado. Se detuvo por seguridad."
+            )
+
+    def _resolve_campus_url(self, base: str, reference: Any) -> str:
+        if not isinstance(reference, str) or self._has_forbidden_url_chars(reference):
+            raise BlackboardError(
+                "Blackboard devolvió un enlace no válido fuera del campus configurado. Se detuvo por seguridad."
+            )
+        try:
+            ref_parsed = urlsplit(reference)
+        except ValueError as exc:
+            raise BlackboardError(
+                "Blackboard devolvió un enlace con formato no válido. Se detuvo por seguridad."
+            ) from exc
+        if ref_parsed.scheme:
+            if not ref_parsed.netloc:
+                raise BlackboardError(
+                    "Blackboard devolvió un enlace con formato no válido. Se detuvo por seguridad."
+                )
+            resolved = reference
+        elif reference.startswith("//") and not ref_parsed.netloc:
+            raise BlackboardError(
+                "Blackboard devolvió un enlace con formato no válido. Se detuvo por seguridad."
+            )
+        else:
+            try:
+                resolved = urljoin(base, reference)
+            except ValueError as exc:
+                raise BlackboardError(
+                    "Blackboard devolvió un enlace con formato no válido. Se detuvo por seguridad."
+                ) from exc
+        self._validate_campus_url(resolved)
+        return resolved
+
+    @classmethod
+    def _canonical_campus_url(cls, url: str) -> str:
+        try:
+            parsed = urlparse(url)
+            host = cls._normalize_host(parsed.hostname or "")
+            port = 443 if parsed.port is None else parsed.port
+        except ValueError as exc:
+            raise BlackboardError(
+                "Blackboard devolvió un enlace con formato no válido. Se detuvo por seguridad."
+            ) from exc
+        netloc_host = f"[{host}]" if ":" in host else host
+        path = parsed.path or "/"
+        params = f";{parsed.params}" if parsed.params else ""
+        query = f"?{parsed.query}" if parsed.query else ""
+        return f"https://{netloc_host}:{port}{path}{params}{query}"
+
+    def _campus_get(
+        self,
+        url: str,
+        *,
+        params: dict[str, Any] | None = None,
+        timeout: int = 30,
+    ):
+        self._validate_campus_url(url)
+        current = url
+        request_params = params
+        hops: set[tuple[str, bool]] = {
+            (self._canonical_campus_url(current), bool(request_params))
+        }
+        for _ in range(6):
+            if request_params:
+                response = self.session.get(
+                    current,
+                    params=request_params,
+                    timeout=timeout,
+                    allow_redirects=False,
+                )
+            else:
+                response = self.session.get(
+                    current,
+                    timeout=timeout,
+                    allow_redirects=False,
+                )
+            if response.status_code not in (301, 302, 303, 307, 308):
+                return response
+            headers = getattr(response, "headers", None)
+            location = ""
+            if isinstance(headers, dict) or hasattr(headers, "get"):
+                raw_location = headers.get("Location")
+                if raw_location is None and isinstance(headers, dict):
+                    for key, value in headers.items():
+                        if str(key).lower() == "location":
+                            raw_location = value
+                            break
+                if isinstance(raw_location, str):
+                    location = raw_location
+            if not location:
+                raise BlackboardError(
+                    f"Blackboard respondió una redirección incompleta (HTTP {response.status_code})."
+                )
+            destination = self._resolve_campus_url(current, location)
+            hop_key = (self._canonical_campus_url(destination), False)
+            if hop_key in hops:
+                raise BlackboardError(
+                    "Blackboard devolvió una redirección en bucle. Se detuvo por seguridad."
+                )
+            hops.add(hop_key)
+            current = destination
+            request_params = None
+        raise BlackboardError(
+            "Blackboard devolvió demasiadas redirecciones. Se detuvo por seguridad."
+        )
+
+    @classmethod
+    def _cookie_domain_for_campus(
+        cls, host: str, raw_domain: Any
+    ) -> tuple[str, bool, tuple[int, int]] | None:
+        if raw_domain is None:
+            return host, False, (1, 0)
+        if not isinstance(raw_domain, str):
+            return None
+        cleaned = raw_domain.strip()
+        if not cleaned:
+            return host, False, (1, 0)
+        has_leading_dot = cleaned.startswith(".")
+        raw_host = cleaned[1:] if has_leading_dot else cleaned
+        if not raw_host or any(ch in raw_host for ch in " \t\r\n/@:\\"):
+            return None
+        try:
+            domain = cls._normalize_host(raw_host)
+        except ValueError:
+            return None
+        if domain.startswith(("*", ".")) or any(not label for label in domain.split(".")):
+            return None
+        if domain == host:
+            if has_leading_dot:
+                if "." not in domain or _StrictHostCookiePolicy._is_ip_host(host):
+                    return None
+                return "." + domain, True, (1, 0)
+            return host, False, (1, 0)
+        if "." not in domain or _StrictHostCookiePolicy._is_ip_host(host):
+            return None
+        if host.endswith("." + domain):
+            # Restringir las cookies de dominio padre al host exacto del campus (solo de host).
+            return host, False, (0, len(domain))
+        if domain.endswith("." + host):
+            if has_leading_dot:
+                return "." + domain, True, (1, 0)
+            return domain, False, (1, 0)
+        return None
+
+    @staticmethod
+    def _parse_cookie_expires(raw_expires: Any) -> tuple[bool, int | None]:
+        if raw_expires is None:
+            return True, None
+        if isinstance(raw_expires, bool):
+            return False, None
+        if isinstance(raw_expires, int | float):
+            if not math.isfinite(raw_expires):
+                return False, None
+            return True, int(raw_expires)
+        if isinstance(raw_expires, str):
+            text = raw_expires.strip()
+            if not text:
+                return False, None
+            try:
+                numeric = float(text)
+            except ValueError:
+                numeric = None
+            if numeric is not None:
+                if not math.isfinite(numeric):
+                    return False, None
+                return True, int(numeric)
+            parsed_time = http2time(text)
+            if parsed_time is not None:
+                return True, int(parsed_time)
+        return False, None
 
     # ── Sesión / cookies ──────────────────────────────────────────
     def _load_cookies(self) -> None:
@@ -130,19 +567,54 @@ class BlackboardClient:
                 raw = raw.get("cookies", [])
             if not isinstance(raw, list):
                 return
+            host, _ = self._campus_origin()
+            if isinstance(self.session.cookies, CookieJar) and not isinstance(
+                self.session.cookies.get_policy(), _StrictHostCookiePolicy
+            ):
+                self.session.cookies.set_policy(_StrictHostCookiePolicy())
+            now = time.time()
+            pending: list[tuple[tuple[int, int], dict[str, Any], str, bool, int | None]] = []
             for c in raw:
                 if not isinstance(c, dict):
                     continue
-                self.session.cookies.set(
-                    c["name"],
-                    c["value"],
-                    domain=c.get("domain", ""),
-                    path=c.get("path", "/"),
-                    secure=c.get("secure", True),
-                    expires=c.get("expires"),
-                    rest={"HttpOnly": c.get("httponly", True)},
+                if not isinstance(c.get("name"), str) or not c["name"]:
+                    continue
+                if not isinstance(c.get("value"), str):
+                    continue
+                resolved = self._cookie_domain_for_campus(host, c.get("domain"))
+                if resolved is None:
+                    continue
+                valid_expires, expires = self._parse_cookie_expires(c.get("expires"))
+                if not valid_expires or (expires is not None and expires <= now):
+                    continue
+                cookie_domain, domain_specified, priority = resolved
+                pending.append((priority, c, cookie_domain, domain_specified, expires))
+            pending.sort(key=lambda item: item[0])
+            for _priority, c, cookie_domain, domain_specified, expires in pending:
+                raw_path = c.get("path")
+                path = raw_path if isinstance(raw_path, str) and raw_path.startswith("/") else "/"
+                self.session.cookies.set_cookie(
+                    Cookie(
+                        version=0,
+                        name=c["name"],
+                        value=c["value"],
+                        port=None,
+                        port_specified=False,
+                        domain=cookie_domain,
+                        domain_specified=domain_specified,
+                        domain_initial_dot=cookie_domain.startswith("."),
+                        path=path,
+                        path_specified=True,
+                        secure=bool(c.get("secure", True)),
+                        expires=expires,
+                        discard=expires is None,
+                        comment=None,
+                        comment_url=None,
+                        rest={"HttpOnly": bool(c.get("httponly", True))},
+                        rfc2109=False,
+                    )
                 )
-        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, BlackboardError):
             pass
 
     def store_cookies(self, cookies: list[dict]) -> None:
@@ -181,7 +653,7 @@ class BlackboardClient:
     def get_current_courses(self) -> list[dict]:
         """Cursos del ciclo actual: [{'id', 'name'}]. Se queda con el
         término (termId) más reciente entre las matrículas activas."""
-        r = self.session.get(
+        r = self._campus_get(
             f"{self.base}/learn/api/public/v1/users/me/courses",
             params={"expand": "course"},
             timeout=30,
@@ -191,22 +663,38 @@ class BlackboardClient:
                 f"Blackboard respondió {r.status_code} al pedir tus cursos. "
                 "Vuelve a iniciar sesión."
             )
-        data = r.json()
+        try:
+            data = r.json()
+        except ValueError as exc:
+            raise BlackboardError(
+                "Blackboard no devolvió una lista de cursos válida. Vuelve a iniciar sesión."
+            ) from exc
         memberships = list(data.get("results", []))
-        seen = set()
+        seen: set[str] = set()
         while (data.get("paging") or {}).get("nextPage"):
-            link = urljoin(self.base, data["paging"]["nextPage"])
-            if link in seen or urlparse(link).netloc != urlparse(self.base).netloc:
+            next_page = data["paging"]["nextPage"]
+            if not isinstance(next_page, str) or len(seen) >= 1000:
                 raise BlackboardError(
                     "La paginación de cursos es inconsistente; la búsqueda está incompleta."
                 )
-            seen.add(link)
-            page = self.session.get(link, timeout=30)
+            link = self._resolve_campus_url(self.base, next_page)
+            key = self._canonical_campus_url(link)
+            if key in seen:
+                raise BlackboardError(
+                    "La paginación de cursos es inconsistente; la búsqueda está incompleta."
+                )
+            seen.add(key)
+            page = self._campus_get(link, timeout=30)
             if page.status_code != 200:
                 raise BlackboardError(
                     "No se pudieron consultar todos los cursos. Vuelve a intentar."
                 )
-            data = page.json()
+            try:
+                data = page.json()
+            except ValueError as exc:
+                raise BlackboardError(
+                    "No se pudieron consultar todos los cursos. Vuelve a iniciar sesión."
+                ) from exc
             memberships.extend(data.get("results", []))
         rows = []
         for m in memberships:
@@ -551,27 +1039,38 @@ class BlackboardClient:
     def _all_contents(self, course_id: str) -> list[dict]:
         """Todos los elementos de contenido del curso (paginado)."""
         url = f"{self.base}/learn/api/public/v1/courses/{course_id}/contents"
-        params: dict[str, Any] = {"recursive": "true", "limit": 100}
+        params: dict[str, Any] | None = {"recursive": "true", "limit": 100}
         items: list[dict] = []
-        visited = set()
+        visited: set[str] = set()
         for _ in range(1000):
-            if url in visited or urlparse(url).netloc != urlparse(self.base).netloc:
+            self._validate_campus_url(url)
+            key = self._canonical_campus_url(url)
+            if key in visited:
                 raise BlackboardError(
                     "Paginación de material inconsistente. No se puede confirmar que esté completo."
                 )
-            visited.add(url)
-            r = self.session.get(url, params=params, timeout=30)
+            visited.add(key)
+            r = self._campus_get(url, params=params, timeout=30)
             if r.status_code != 200:
                 raise BlackboardError(
                     f"No se pudo revisar todo el material (HTTP {r.status_code}). Vuelve a iniciar sesión o reintenta."
                 )
-            data = r.json()
+            try:
+                data = r.json()
+            except ValueError as exc:
+                raise BlackboardError(
+                    "Blackboard devolvió una respuesta de material no válida. Vuelve a iniciar sesión."
+                ) from exc
             items.extend(data.get("results", []))
             next_page = (data.get("paging") or {}).get("nextPage")
             if not next_page:
                 return items
-            url = urljoin(self.base, next_page)
-            params = {}
+            if not isinstance(next_page, str):
+                raise BlackboardError(
+                    "Paginación de material inconsistente. No se puede confirmar que esté completo."
+                )
+            url = self._resolve_campus_url(self.base, next_page)
+            params = None
         raise BlackboardError(
             "El curso supera el límite de seguridad de paginación. Resultado incompleto."
         )
@@ -580,23 +1079,26 @@ class BlackboardClient:
         url = (
             f"{self.base}/learn/api/public/v1/courses/{course_id}/contents/{item['id']}/attachments"
         )
-        params = {"limit": 100}
-        visited = set()
+        params: dict[str, Any] | None = {"limit": 100}
+        visited: set[str] = set()
         attachments = []
         for _ in range(1000):
-            if (
-                url in visited
-                or urlparse(url).scheme != "https"
-                or urlparse(url).netloc != urlparse(self.base).netloc
-            ):
+            self._validate_campus_url(url)
+            key = self._canonical_campus_url(url)
+            if key in visited:
                 raise BlackboardError("Paginación de adjuntos inconsistente.")
-            visited.add(url)
-            response = self.session.get(url, params=params, timeout=30)
+            visited.add(key)
+            response = self._campus_get(url, params=params, timeout=30)
             if response.status_code != 200:
                 raise BlackboardError(
                     f"No se pudieron revisar los adjuntos (HTTP {response.status_code})."
                 )
-            data = response.json()
+            try:
+                data = response.json()
+            except ValueError as exc:
+                raise BlackboardError(
+                    "Blackboard devolvió una lista de adjuntos no válida."
+                ) from exc
             if not isinstance(data, dict) or not isinstance(data.get("results"), list):
                 raise BlackboardError("Blackboard devolvió una lista de adjuntos no válida.")
             for entry in data["results"]:
@@ -608,8 +1110,10 @@ class BlackboardClient:
             next_page = (data.get("paging") or {}).get("nextPage")
             if not next_page:
                 return attachments
-            url = urljoin(self.base, next_page)
-            params = {}
+            if not isinstance(next_page, str):
+                raise BlackboardError("Paginación de adjuntos inconsistente.")
+            url = self._resolve_campus_url(self.base, next_page)
+            params = None
         raise BlackboardError("La lista de adjuntos está incompleta.")
 
     def _document_body(self, course_id, item):

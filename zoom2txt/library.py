@@ -19,6 +19,7 @@ from zoom2txt.config import Settings
 
 TXT_SUFFIX = "_Para_NotebookLM.txt"
 _METRICS_CACHE = {}
+_TIME_MARK = re.compile(r"\[~?\d{1,2}:\d{2}(?::\d{2})?\]")
 
 
 def text_metrics(path):
@@ -36,7 +37,8 @@ def text_metrics(path):
                 or line.startswith(("WEBVTT", "Kind:", "Language:", "NOTE"))
             ):
                 continue
-            words += len(re.sub(r"<[^>]*>", "", line).split())
+            cleaned = _TIME_MARK.sub(" ", re.sub(r"<[^>]*>", "", line))
+            words += len(cleaned.split())
     if len(_METRICS_CACHE) > 10000:
         _METRICS_CACHE.clear()
     _METRICS_CACHE[key] = (words, chars)

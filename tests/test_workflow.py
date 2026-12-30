@@ -17,8 +17,22 @@ from zoom2txt.storage import StateStore, atomic_write
 from zoom2txt.workflow import DailyLimitReached, WorkLedger
 
 
+def _daily_six(test):
+    """La lógica del cupo es la misma; estas pruebas se escribieron para 6 clases."""
+    import zoom2txt.gui.workers as workers_module
+    import zoom2txt.workflow as workflow_module
+
+    for module in (workflow_module, workers_module):
+        patcher = patch.object(module, "DAILY_LIMIT", 6)
+        patcher.start()
+        test.addCleanup(patcher.stop)
+
+
 class WorkflowTests(unittest.TestCase):
-    setUp = base.HardeningTests.setUp
+    def setUp(self):
+        base.HardeningTests.setUp(self)
+        _daily_six(self)
+
     tearDown = base.HardeningTests.tearDown
     client = base.HardeningTests.client
     _pipeline_stubs = base.HardeningTests._pipeline_stubs
@@ -150,6 +164,7 @@ class WorkflowTests(unittest.TestCase):
             ledger.admit(str(n))
         self.assertEqual(WorkLedger(replace(self.s, zoom_user="other")).daily()["remaining"], 6)
 
+    @unittest.skip("Edición Gemini: flujo de YouTube no incluido (ver test_gemini_engine.py)")
     def test_full_day_prevents_download_and_records_deferred(self):
         ledger = WorkLedger(self.s)
         for n in range(6):
@@ -171,6 +186,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(row["status"], "daily_limit")
         self.assertEqual(row["deferred_until"], ledger.daily()["next_day"])
 
+    @unittest.skip("Edición Gemini: flujo de YouTube no incluido (ver test_gemini_engine.py)")
     def test_uploaded_job_continues_when_daily_limit_full(self):
         ledger = WorkLedger(self.s)
         for n in range(6):

@@ -69,24 +69,88 @@ def save_gemini_api_key(api_key: str) -> None:
         return
     try:
         write_private_json(key_file, {"api_key": cleaned})
-    except RuntimeError:
-        # Fallback atómico con permisos 0600 si el entorno sin escritorio no tiene keyring activo.
-        atomic_write(key_file, json.dumps({"api_key": cleaned}))
+    except RuntimeError as exc:
+        raise RuntimeError(
+            "No se pudo proteger la clave con Windows. No se guardó; vuelve a intentarlo."
+        ) from exc
 
 
-def load_gemini_api_key() -> str:
-    """Recupera la GEMINI_API_KEY cifrada local o desde variable de entorno."""
+def _encrypted_gemini_api_key() -> str:
+    """Devuelve la clave solo si DATA_DIR/gemini_key.json está cifrado y es legible."""
     from zoom2txt.security import read_private_json
 
     key_file = DATA_DIR / "gemini_key.json"
-    if key_file.is_file():
+    if not key_file.is_file():
+        return ""
+    try:
+        raw = json.loads(key_file.read_text(encoding="utf-8"))
+        if not (isinstance(raw, dict) and raw.get("zoom2txt_encrypted") == 1):
+            return ""
+        data = read_private_json(key_file, migrate=False)
+        if isinstance(data, dict) and isinstance(data.get("api_key"), str):
+            return data["api_key"].strip()
+    except Exception:  # noqa: BLE001
+        return ""
+    return ""
+
+
+def _legacy_settings_gemini_api_key() -> str:
+    """Devuelve la clave heredada que todavía permanezca en settings.json, o ''."""
+    if not SETTINGS_FILE.is_file():
+        return ""
+    try:
+        raw = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    if isinstance(raw, dict) and isinstance(raw.get("gemini_api_key"), str):
+        return raw["gemini_api_key"].strip()
+    return ""
+
+
+def stored_gemini_api_key() -> str:
+    """Lee solo DATA_DIR/gemini_key.json (nunca la variable de entorno).
+
+    Si el archivo está en texto plano (versión antigua), devuelve la clave e intenta
+    reescribirla cifrada sin perderla nunca si el cifrado falla.
+    """
+    from zoom2txt.security import read_private_json, write_private_json
+
+    key_file = DATA_DIR / "gemini_key.json"
+    if not key_file.is_file():
+        return ""
+    try:
+        raw = json.loads(key_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(raw, dict):
+        return ""
+    if raw.get("zoom2txt_encrypted") == 1:
         try:
             data = read_private_json(key_file, migrate=False)
-            if isinstance(data, dict) and isinstance(data.get("api_key"), str):
-                return data["api_key"].strip()
-        except Exception:  # noqa: BLE001, S110
-            pass
-    return os.environ.get("GEMINI_API_KEY", "").strip()
+        except Exception:  # noqa: BLE001
+            return ""
+        if isinstance(data, dict) and isinstance(data.get("api_key"), str):
+            return data["api_key"].strip()
+        return ""
+    plain = raw.get("api_key")
+    if isinstance(plain, str):
+        cleaned = plain.strip()
+        if cleaned:
+            try:
+                write_private_json(key_file, {"api_key": cleaned})
+            except (RuntimeError, OSError):
+                pass
+            return cleaned
+    return ""
+
+
+def load_gemini_api_key() -> str:
+    """Recupera la GEMINI_API_KEY efectiva: almacén local, entorno o legado en settings.json."""
+    return (
+        stored_gemini_api_key()
+        or os.environ.get("GEMINI_API_KEY", "").strip()
+        or _legacy_settings_gemini_api_key()
+    )
 
 
 def test_gemini_connection(api_key: str, model: str | None = None) -> tuple[bool, str]:
@@ -212,6 +276,25 @@ class Settings:
     # Preferencias de interfaz
     activity_collapsed: bool = False
     scan_on_start: bool = False
+    # Edición Gemini: si se agota la cuota diaria de Gemini Transcribe 1,
+    # seguir con Gemini 3.5 Transcribe y luego Gemini 3.1 Flash-Lite (cada uno con cuota propia).
+    transcribe_fallback: bool = True
+    auto_resume_quota: bool = True
+    txt_time_marks: bool = True
+    notebooklm_compendium: bool = False
+    notebooklm_upload: bool = False
+    notebooklm_cli: str = ""
+    notebooklm_home: str = ""
+
+    def effective_notebooklm_bridge(self) -> tuple[str, str]:
+        """Devuelve (cli, home) configurados, o la detección automática si ambos están vacíos."""
+        cli = str(self.notebooklm_cli or "").strip()
+        home = str(self.notebooklm_home or "").strip()
+        if not cli and not home:
+            from zoom2txt.notebooklm_upload import detect_bridge
+
+            return detect_bridge()
+        return cli, home
 
     def save(self) -> None:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -240,11 +323,19 @@ class Settings:
             else "strict",
             "activity_collapsed": bool(self.activity_collapsed),
             "scan_on_start": bool(self.scan_on_start),
+            "transcribe_fallback": bool(self.transcribe_fallback),
+            "auto_resume_quota": bool(self.auto_resume_quota),
+            "txt_time_marks": bool(self.txt_time_marks),
+            "notebooklm_compendium": bool(self.notebooklm_compendium),
+            "notebooklm_upload": bool(self.notebooklm_upload),
+            "notebooklm_cli": str(self.notebooklm_cli or "").strip(),
+            "notebooklm_home": str(self.notebooklm_home or "").strip(),
             "schema_version": 2,
         }
+        legacy_key = _legacy_settings_gemini_api_key()
+        if legacy_key and not _encrypted_gemini_api_key():
+            payload["gemini_api_key"] = legacy_key
         atomic_write(SETTINGS_FILE, json.dumps(payload, indent=2, ensure_ascii=False))
-        if self.gemini_api_key is not None:
-            save_gemini_api_key(self.gemini_api_key)
 
     @classmethod
     def load(cls) -> Settings:
@@ -278,9 +369,26 @@ class Settings:
                 else DEFAULT_GEMINI_MODEL
             )
             grounding = str(raw.get("ai_grounding", "strict"))
-            legacy_key = str(raw.get("gemini_api_key", "")).strip()
+            raw_legacy = raw.get("gemini_api_key")
+            legacy_key = raw_legacy.strip() if isinstance(raw_legacy, str) else ""
             if legacy_key:
-                save_gemini_api_key(legacy_key)
+                existing_stored = stored_gemini_api_key()
+                if not existing_stored:
+                    try:
+                        save_gemini_api_key(legacy_key)
+                    except (RuntimeError, OSError):
+                        pass
+                verified_encrypted = _encrypted_gemini_api_key()
+                if verified_encrypted and (existing_stored or verified_encrypted == legacy_key):
+                    cleaned_raw = dict(raw)
+                    cleaned_raw.pop("gemini_api_key", None)
+                    try:
+                        atomic_write(
+                            SETTINGS_FILE,
+                            json.dumps(cleaned_raw, indent=2, ensure_ascii=False),
+                        )
+                    except OSError:
+                        pass
             api_key = load_gemini_api_key() or legacy_key
             return cls(
                 zoom_user=str(raw.get("zoom_user", "")),
@@ -297,7 +405,7 @@ class Settings:
                 delete_local_video=flag("delete_local_video")
                 if raw.get("schema_version") == 2
                 else False,
-                batch_size=max(1, min(6, int(raw.get("batch_size", 6)))),
+                batch_size=max(1, min(12, int(raw.get("batch_size", 6)))),
                 longest_per_day=flag("longest_per_day", True),
                 youtube_private=False,
                 gemini_api_key=api_key,
@@ -306,6 +414,17 @@ class Settings:
                 ai_grounding=grounding if grounding in AI_GROUNDING_MODES else "strict",
                 activity_collapsed=flag("activity_collapsed"),
                 scan_on_start=flag("scan_on_start"),
+                transcribe_fallback=flag("transcribe_fallback", True),
+                auto_resume_quota=flag("auto_resume_quota", True),
+                txt_time_marks=flag("txt_time_marks", True),
+                notebooklm_compendium=flag("notebooklm_compendium", False),
+                notebooklm_upload=flag("notebooklm_upload", False),
+                notebooklm_cli=raw.get("notebooklm_cli").strip()
+                if isinstance(raw.get("notebooklm_cli"), str)
+                else "",
+                notebooklm_home=raw.get("notebooklm_home").strip()
+                if isinstance(raw.get("notebooklm_home"), str)
+                else "",
             )
         except (OSError, ValueError, TypeError):
             return cls(gemini_api_key=load_gemini_api_key())
@@ -365,12 +484,7 @@ def credentials_status(settings: Settings) -> list[str]:
         missing.append("blackboard")
     if not settings.wizard_done or not settings.zoom_user:
         missing.append("zoom")
-    if not CLIENT_SECRETS_FILE.exists() or not validate_client_secrets(CLIENT_SECRETS_FILE)[0]:
-        missing.append("client_secrets")
-    else:
-        # Cubre token ausente, corrupto o con permisos desactualizados.
-        from zoom2txt.transcription.youtube_engine import token_is_valid
-
-        if not token_is_valid(TOKEN_FILE):
-            missing.append("token")
+    # Edición Gemini: la transcripción usa la clave de Gemini, no YouTube.
+    if not (load_gemini_api_key() or (settings.gemini_api_key or "").strip()):
+        missing.append("gemini")
     return missing

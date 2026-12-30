@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlparse
 
-from PySide6.QtCore import Qt, QUrl
+from PySide6.QtCore import Qt, QThread, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -21,15 +22,38 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QScrollArea,
-    QSizePolicy,
     QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 
 from zoom2txt.auth.credentials import set_blackboard_password, set_zoom_password
-from zoom2txt.config import BB_COOKIES_FILE, DATA_DIR
+from zoom2txt.config import (
+    BB_COOKIES_FILE,
+    DATA_DIR,
+    load_gemini_api_key,
+    save_gemini_api_key,
+    stored_gemini_api_key,
+)
 from zoom2txt.gui.setup_wizard import SetupWizard
+from zoom2txt.workflow import DAILY_LIMIT
+
+
+class NotebookLMConnectionTestWorker(QThread):
+    """Prueba la conexión con la CLI de notebooklm-py en segundo plano."""
+
+    finished_test = Signal(bool, str)
+
+    def __init__(self, cli: str, home: str, parent=None):
+        super().__init__(parent)
+        self._cli = cli
+        self._home = home
+
+    def run(self) -> None:
+        from zoom2txt.notebooklm_upload import test_notebooklm_connection
+
+        ok, msg = test_notebooklm_connection(self._cli, self._home)
+        self.finished_test.emit(ok, msg)
 
 
 class SettingsDialog(QDialog):
@@ -89,6 +113,19 @@ class SettingsDialog(QDialog):
             ("Carpeta de copia", self.drive_edit),
         ):
             form.addRow(label, self._with_browse(edit))
+        self.notebooklm_compendium_chk = QCheckBox(
+            "Mantener un compendio por curso para NotebookLM en la carpeta de copia"
+        )
+        self.notebooklm_compendium_chk.setChecked(
+            bool(getattr(settings, "notebooklm_compendium", False))
+        )
+        form.addRow("", self.notebooklm_compendium_chk)
+        notebooklm_note = QLabel(
+            "Google Drive para Escritorio lo sube solo y en NotebookLM basta una fuente por curso."
+        )
+        notebooklm_note.setWordWrap(True)
+        notebooklm_note.setObjectName("muted")
+        form.addRow("", notebooklm_note)
         note = QLabel(
             "Una carpeta de Drive es una copia local: esta app no confirma la llegada a la nube. Puedes reintentar copias pendientes desde Historial."
         )
@@ -98,7 +135,7 @@ class SettingsDialog(QDialog):
         form = section("Procesamiento y privacidad")
         self.batch = QSpinBox()
         self.batch.setMaximumWidth(120)
-        self.batch.setRange(1, 6)
+        self.batch.setRange(1, 12)
         self.batch.setValue(settings.batch_size)
         form.addRow("Clases por tanda", self.batch)
         self.longest = QCheckBox("Proponer la grabación más larga de cada día")
@@ -114,21 +151,30 @@ class SettingsDialog(QDialog):
             "hasta que pulses Procesar."
         )
         form.addRow("", self.scan_on_start)
-        self.visibility = QComboBox()
-        self.visibility.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.visibility.setSizeAdjustPolicy(
-            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        self.fallback_chk = QCheckBox(
+            "Si se agota la cuota diaria de Gemini Transcribe 1, seguir con Gemini 3.5 Transcribe y luego Gemini 3.1 Flash-Lite"
         )
-        self.visibility.setMinimumContentsLength(24)
-        self.visibility.addItem("No listado (obligatorio)", False)
-        self.visibility.setEnabled(False)
-        self.visibility.setToolTip(
-            "Configuración fija: los videos se suben siempre como No listados y se eliminan automáticamente tras verificar el texto."
+        self.fallback_chk.setChecked(getattr(settings, "transcribe_fallback", True))
+        self.fallback_chk.setToolTip(
+            "Gemini Transcribe 1 procesa tramos de unos 45 min (~3 pedidos por clase de 2 horas). "
+            "Si agota su cuota o no responde, la app baja primero a Gemini 3.5 Transcribe (≤23 min) "
+            "y luego a Gemini 3.1 Flash-Lite (≤15 min), cada uno con su propia cuota gratuita."
         )
-        form.addRow("Video en YouTube", self.visibility)
+        form.addRow("Transcripción", self.fallback_chk)
+        self.auto_resume_chk = QCheckBox(
+            "Si se agota la cuota de Gemini, retomar sola la tanda cuando Google la renueve "
+            "(con la app abierta)"
+        )
+        self.auto_resume_chk.setChecked(getattr(settings, "auto_resume_quota", True))
+        form.addRow("", self.auto_resume_chk)
+        self.time_marks_chk = QCheckBox(
+            "Marcas de tiempo aproximadas cada 5 minutos en el TXT (por ejemplo [~0:05])"
+        )
+        self.time_marks_chk.setChecked(getattr(settings, "txt_time_marks", True))
+        form.addRow("", self.time_marks_chk)
         privacy_note = QLabel(
-            "Política estricta de privacidad: los videos se suben siempre como «No listado» "
-            "y se eliminan de YouTube de inmediato al obtener el texto verificado."
+            "El audio de cada clase se envía a Gemini en tramos de unos 45 minutos y la app pide "
+            "a Google borrar el audio al terminar cada tramo (si falla, Google lo elimina a las 48 h)."
         )
         privacy_note.setWordWrap(True)
         privacy_note.setObjectName("muted")
@@ -136,17 +182,11 @@ class SettingsDialog(QDialog):
         self.del_video_chk = QCheckBox("Eliminar video local tras verificar TXT y copia solicitada")
         self.del_video_chk.setChecked(settings.delete_local_video)
         form.addRow("", self.del_video_chk)
-        self.delete_youtube = QCheckBox(
-            "Eliminar automáticamente el video remoto tras verificar su TXT"
-        )
-        self.delete_youtube.setChecked(True)
-        self.delete_youtube.setEnabled(False)
-        self.delete_youtube.setToolTip(
-            "Obligatorio tras guardar y verificar el TXT. Los fallos de conexión quedan pendientes con reintentos."
-        )
-        form.addRow("", self.delete_youtube)
         note = QLabel(
-            "Máximo de 6 clases nuevas por día en esta app, sumando todas las tandas. Se renueva a las 00:00 de Lima, aunque cierres la app. Reintentar la misma clase ese día no consume otra plaza. Este límite no es la cuota de Google; las consultas de subtítulos privados sí usan cuota API."
+            f"Máximo de {DAILY_LIMIT} clases nuevas por día en esta app, sumando todas las tandas. "
+            "Se renueva a las 00:00 de Lima. Además, la app se detiene sola si Gemini agota su cuota "
+            "gratuita diaria y la tanda continúa sola cuando Google renueva la cuota si la app está "
+            "abierta (se puede desactivar arriba); lo ya transcrito nunca se repite."
         )
         note.setObjectName("muted")
         note.setWordWrap(True)
@@ -197,9 +237,15 @@ class SettingsDialog(QDialog):
         ai_help.setWordWrap(True)
         ai_form.addRow(ai_help)
 
-        self.gemini_key_edit = QLineEdit(settings.gemini_api_key)
+        stored_key = stored_gemini_api_key()
+        env_key = os.environ.get("GEMINI_API_KEY", "").strip()
+        self.gemini_key_edit = QLineEdit(stored_key)
         self.gemini_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.gemini_key_edit.setPlaceholderText("Clave gratuita de Google AI Studio")
+        self.gemini_key_edit.setPlaceholderText(
+            "Se usará GEMINI_API_KEY de este equipo (no se copia a disco)"
+            if not stored_key and env_key
+            else "Clave gratuita de Google AI Studio"
+        )
         ai_form.addRow("GEMINI_API_KEY", self.gemini_key_edit)
 
         self.gemini_model_combo = QComboBox()
@@ -260,6 +306,50 @@ class SettingsDialog(QDialog):
         self.gemini_test_status.hide()
         ai_form.addRow(self.gemini_test_status)
         self._gemini_test_worker = None
+        self._notebooklm_test_worker = None
+        self._pending_done_result: int | None = None
+        self._connected_workers: set[int] = set()
+
+        nlm_form = section("NotebookLM (experimental, no oficial)")
+        self.notebooklm_upload_chk = QCheckBox("Subir cada clase a NotebookLM automáticamente")
+        self.notebooklm_upload_chk.setChecked(bool(getattr(settings, "notebooklm_upload", False)))
+        nlm_form.addRow("", self.notebooklm_upload_chk)
+        self.notebooklm_cli_edit = QLineEdit(str(getattr(settings, "notebooklm_cli", "") or ""))
+        self.notebooklm_cli_edit.setPlaceholderText("Detección automática (notebooklm.exe)")
+        self.notebooklm_home_edit = QLineEdit(str(getattr(settings, "notebooklm_home", "") or ""))
+        self.notebooklm_home_edit.setPlaceholderText("Detección automática (carpeta de sesión)")
+        nlm_form.addRow(
+            "CLI de notebooklm-py",
+            self._with_examinar(self.notebooklm_cli_edit, file_mode=True),
+        )
+        nlm_form.addRow(
+            "Carpeta de sesión (NOTEBOOKLM_HOME)",
+            self._with_examinar(self.notebooklm_home_edit, file_mode=False),
+        )
+        nlm_actions = QWidget()
+        nlm_row = QHBoxLayout(nlm_actions)
+        nlm_row.setContentsMargins(0, 0, 0, 0)
+        nlm_row.setSpacing(8)
+        self.test_notebooklm_btn = QPushButton("Probar conexión")
+        self.test_notebooklm_btn.clicked.connect(self._test_notebooklm_connection)
+        nlm_row.addWidget(self.test_notebooklm_btn)
+        nlm_row.addStretch()
+        nlm_form.addRow(nlm_actions)
+        self.notebooklm_test_status = QLabel("")
+        self.notebooklm_test_status.setObjectName("muted")
+        self.notebooklm_test_status.setWordWrap(True)
+        self.notebooklm_test_status.hide()
+        nlm_form.addRow(self.notebooklm_test_status)
+        self.notebooklm_warning_lbl = QLabel(
+            "Aviso: usa una herramienta comunitaria no oficial (notebooklm-py). "
+            "Google puede cambiarla o bloquearla sin aviso. La sesión de Google queda "
+            "guardada en esa carpeta en este equipo (Zoom2TXT nunca lee ni registra las "
+            "cookies). Para iniciar sesión, ejecuta una vez «notebooklm login --browser "
+            "msedge» con NOTEBOOKLM_HOME apuntando a esa carpeta."
+        )
+        self.notebooklm_warning_lbl.setWordWrap(True)
+        self.notebooklm_warning_lbl.setObjectName("muted")
+        nlm_form.addRow(self.notebooklm_warning_lbl)
 
         backup_form = section("Respaldo y recuperación")
         backup_note = QLabel(
@@ -311,9 +401,46 @@ class SettingsDialog(QDialog):
         if chosen:
             edit.setText(chosen)
 
+    def _with_examinar(self, edit: QLineEdit, *, file_mode: bool = False) -> QWidget:
+        wrap = QWidget()
+        row = QHBoxLayout(wrap)
+        row.setContentsMargins(0, 0, 0, 0)
+        btn = QPushButton("Examinar…")
+        if file_mode:
+            btn.clicked.connect(lambda: self._browse_file(edit))
+        else:
+            btn.clicked.connect(lambda: self._browse(edit))
+        row.addWidget(edit, 1)
+        row.addWidget(btn)
+        return wrap
+
+    def _browse_file(self, edit: QLineEdit) -> None:
+        start = edit.text().strip() or str(Path.home())
+        chosen, _ = QFileDialog.getOpenFileName(
+            self, "Selecciona el ejecutable de notebooklm-py", start
+        )
+        if chosen:
+            edit.setText(chosen)
+
     def _reopen_wizard(self):
+        anterior_efectiva = load_gemini_api_key()
         SetupWizard(self.settings, self).exec()
         self.user_edit.setText(self.settings.zoom_user)
+        self.gemini_key_edit.setText(stored_gemini_api_key())
+        self._clear_quota_if_key_changed(
+            self.settings, anterior_efectiva, load_gemini_api_key()
+        )
+
+    @staticmethod
+    def _clear_quota_if_key_changed(settings, before: str, after: str) -> None:
+        if after and after != before:
+            try:
+                from zoom2txt.storage import StateStore
+                from zoom2txt.transcription import gemini_engine
+
+                gemini_engine.clear_exhausted(StateStore(settings))
+            except Exception:  # noqa: BLE001, S110 — limpiar cuota no debe impedir guardar
+                pass
 
     def _reset_blackboard(self):
         if (
@@ -352,9 +479,11 @@ class SettingsDialog(QDialog):
     def _test_gemini_api(self):
         from zoom2txt.gui.workers import GeminiConnectionTestWorker
 
+        if self._pending_done_result is not None:
+            return
         if self._gemini_test_worker and self._gemini_test_worker.isRunning():
             return
-        key = self.gemini_key_edit.text().strip()
+        key = self.gemini_key_edit.text().strip() or load_gemini_api_key()
         model = self.gemini_model_combo.currentData()
         self.test_gemini_btn.setEnabled(False)
         self.test_gemini_btn.setText("Probando…")
@@ -365,6 +494,8 @@ class SettingsDialog(QDialog):
         self._gemini_test_worker.start()
 
     def _on_gemini_test_finished(self, ok: bool, message: str):
+        if self._pending_done_result is not None:
+            return
         from zoom2txt.gui import style
 
         self.test_gemini_btn.setEnabled(True)
@@ -373,6 +504,83 @@ class SettingsDialog(QDialog):
         self.gemini_test_status.setStyleSheet(f"color: {color}; font-weight: 600;")
         self.gemini_test_status.setText(message)
         self.gemini_test_status.show()
+
+    def _test_notebooklm_connection(self):
+        if self._pending_done_result is not None:
+            return
+        if self._notebooklm_test_worker and self._notebooklm_test_worker.isRunning():
+            return
+        cli = self.notebooklm_cli_edit.text().strip()
+        home = self.notebooklm_home_edit.text().strip()
+        self.test_notebooklm_btn.setEnabled(False)
+        self.test_notebooklm_btn.setText("Probando…")
+        self.notebooklm_test_status.setStyleSheet("")
+        self.notebooklm_test_status.setText("Probando conexión con NotebookLM…")
+        self.notebooklm_test_status.show()
+        self._notebooklm_test_worker = NotebookLMConnectionTestWorker(cli, home, self)
+        self._notebooklm_test_worker.finished_test.connect(self._on_notebooklm_test_finished)
+        self._notebooklm_test_worker.start()
+
+    def _on_notebooklm_test_finished(self, ok: bool, message: str):
+        if self._pending_done_result is not None:
+            return
+        from zoom2txt.gui import style
+
+        self.test_notebooklm_btn.setEnabled(True)
+        self.test_notebooklm_btn.setText("Probar conexión")
+        color = style.SUCCESS if ok else style.ERROR
+        self.notebooklm_test_status.setStyleSheet(f"color: {color}; font-weight: 600;")
+        self.notebooklm_test_status.setText(message)
+        self.notebooklm_test_status.show()
+
+    def _running_test_workers(self) -> list[QThread]:
+        running: list[QThread] = []
+        seen: set[int] = set()
+        for worker in (self._gemini_test_worker, self._notebooklm_test_worker):
+            if worker is not None and worker.isRunning():
+                running.append(worker)
+                seen.add(id(worker))
+        for child in self.findChildren(QThread):
+            if child.isRunning() and id(child) not in seen:
+                running.append(child)
+                seen.add(id(child))
+        return running
+
+    def done(self, result: int) -> None:
+        running = self._running_test_workers()
+        if running:
+            if self._pending_done_result is None:
+                self._pending_done_result = result
+            for btn in self.findChildren(QPushButton):
+                btn.setEnabled(False)
+            if self._gemini_test_worker is not None and self._gemini_test_worker.isRunning():
+                self.gemini_test_status.setText("Terminando la prueba de conexión…")
+                self.gemini_test_status.show()
+            if (
+                self._notebooklm_test_worker is not None
+                and self._notebooklm_test_worker.isRunning()
+            ):
+                self.notebooklm_test_status.setText("Terminando la prueba de conexión…")
+                self.notebooklm_test_status.show()
+            for worker in running:
+                if id(worker) not in self._connected_workers:
+                    self._connected_workers.add(id(worker))
+                    worker.finished.connect(self._finish_pending_done)
+            if not self._running_test_workers():
+                self._finish_pending_done()
+            return
+        self._pending_done_result = None
+        QDialog.done(self, result)
+
+    def _finish_pending_done(self) -> None:
+        if self._pending_done_result is None:
+            return
+        if self._running_test_workers():
+            return
+        result = self._pending_done_result
+        self._pending_done_result = None
+        self._connected_workers.clear()
+        QDialog.done(self, result)
 
     def _export_history(self):
         from zoom2txt.backup import export_history
@@ -482,6 +690,16 @@ class SettingsDialog(QDialog):
                 != QMessageBox.StandardButton.Yes
             ):
                 return
+            tecleada = self.gemini_key_edit.text().strip()
+            anterior = stored_gemini_api_key()
+            anterior_efectiva = load_gemini_api_key()
+            if tecleada != anterior:
+                try:
+                    save_gemini_api_key(tecleada)
+                except RuntimeError as exc:
+                    QMessageBox.warning(self, "No se pudo guardar la clave", str(exc))
+                    return
+            nueva_efectiva = tecleada or load_gemini_api_key()
             updated = replace(
                 self.settings,
                 videos_dir=Path(edits[0].text().strip()).resolve(),
@@ -490,13 +708,18 @@ class SettingsDialog(QDialog):
                 zoom_user=user,
                 blackboard_url=base,
                 drive_dir=drive,
+                notebooklm_compendium=self.notebooklm_compendium_chk.isChecked(),
+                notebooklm_upload=self.notebooklm_upload_chk.isChecked(),
+                notebooklm_cli=self.notebooklm_cli_edit.text().strip(),
+                notebooklm_home=self.notebooklm_home_edit.text().strip(),
                 theme=self.theme_combo.currentData(),
                 batch_size=self.batch.value(),
                 longest_per_day=self.longest.isChecked(),
-                youtube_private=self.visibility.currentData(),
-                auto_delete_youtube=True,
+                transcribe_fallback=self.fallback_chk.isChecked(),
+                auto_resume_quota=self.auto_resume_chk.isChecked(),
+                txt_time_marks=self.time_marks_chk.isChecked(),
                 delete_local_video=self.del_video_chk.isChecked(),
-                gemini_api_key=self.gemini_key_edit.text().strip(),
+                gemini_api_key=nueva_efectiva,
                 gemini_model=self.gemini_model_combo.currentData(),
                 use_semantic_embeddings=self.semantic_chk.isChecked(),
                 ai_grounding=self.grounding_combo.currentData(),
@@ -510,6 +733,7 @@ class SettingsDialog(QDialog):
             if changed:
                 BB_COOKIES_FILE.unlink(missing_ok=True)
             self.settings.__dict__.update(updated.__dict__)
+            self._clear_quota_if_key_changed(updated, anterior_efectiva, nueva_efectiva)
             self.accept()
         except Exception as exc:  # noqa: BLE001 — GUI validation boundary
             from zoom2txt.security import redact

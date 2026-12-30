@@ -1,7 +1,7 @@
 """Inicio: el estado del ciclo de un vistazo y el siguiente paso recomendado.
 
 Solo lee el inventario local (lo que la última búsqueda guardó); no se conecta
-a Blackboard, Zoom ni YouTube por sí mismo.
+a Blackboard, Zoom ni Gemini por sí mismo.
 """
 
 from __future__ import annotations
@@ -212,13 +212,23 @@ class HomeView(QWidget):
         self.eyebrow.setText(
             f"SEMANA {current} DE {weeks.WEEKS_IN_TERM}" if current else "TU CICLO"
         )
+        from zoom2txt.core.pipeline import has_partial_transcription
+
         waiting = sum(
             1 for job in jobs.values() if job.get("status") == "waiting_captions" and not job.get("txt")
         )
+        saved_pieces = {
+            row["id"]
+            for row in pending
+            if jobs.get(row["id"], {}).get("status") == "transcribing"
+            or has_partial_transcription(self.settings, row["id"])
+        }
         resumable = sum(
             1
             for row in pending
-            if jobs.get(row["id"], {}).get("video_id") or jobs.get(row["id"], {}).get("video")
+            if row["id"] in saved_pieces
+            or jobs.get(row["id"], {}).get("video_id")
+            or jobs.get(row["id"], {}).get("video")
         )
         self.continue_button.setVisible(bool(resumable))
         if not has_inventory:
@@ -238,7 +248,7 @@ class HomeView(QWidget):
                 )
             if waiting:
                 parts.append(
-                    f"{waiting} {'espera' if waiting == 1 else 'esperan'} subtítulos de YouTube"
+                    f"{waiting} {'tiene' if waiting == 1 else 'tienen'} tramos ya transcritos"
                 )
             parts.append(
                 f"hoy puedes iniciar {daily['remaining']} más"
@@ -291,7 +301,9 @@ class HomeView(QWidget):
                 widget.deleteLater()
         for index, row in enumerate(pending[:6]):
             job = jobs.get(row["id"], {})
-            if job.get("status") == "waiting_captions":
+            if row["id"] in saved_pieces:
+                status = "Tramos guardados"
+            elif job.get("status") == "waiting_captions":
                 status = "Texto en proceso"
             elif job.get("video_id"):
                 status = "Continuar"
@@ -331,8 +343,7 @@ class HomeView(QWidget):
             labels = {
                 "blackboard": "la dirección de tu Blackboard",
                 "zoom": "tu usuario del campus",
-                "client_secrets": "la credencial de Google",
-                "token": "la autorización de YouTube",
+                "gemini": "tu clave de Gemini",
             }
             self.setup_banner.show_message(
                 "Falta completar la configuración: "

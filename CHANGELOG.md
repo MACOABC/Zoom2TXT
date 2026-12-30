@@ -1,5 +1,110 @@
 # Changelog
 
+## 3.4.0 — Migración a Gemini Transcribe 1 (Edición Gemini)
+
+Actualización del motor de transcripción al modelo `gemini-transcribe-1` (lanzado el 10 de diciembre de 2026):
+
+- **Nuevo motor principal (`gemini-transcribe-1`):** reemplaza a `gemini-3.5-transcribe` en `v1beta` (`input_token_limit = 1 048 576`, `output_token_limit = 262 144`, `25` tokens de audio/s). Se conserva la etiqueta de `gemini-3.5-transcribe` en `MODEL_LABELS` para mostrar correctamente el historial previo.
+- **Escalera de 3 niveles con respaldo inteligente:** `gemini-transcribe-1` (tramos de 45 min) → `gemini-3.5-transcribe` (siguiente mejor IA de transcripción, cuota propia y división automática a ≤23 min con pausa de 62 s) → `gemini-3.1-flash-lite` (cuota propia y división automática a ≤15 min).
+- **Tramos de 45 min (+5 min de cola):** reduce una clase típica de 2 horas de 6 a 3 pedidos manteniendo cortes en silencio, omisión de silencios largos, caché recuperable con SHA-256, verificación de calidad y división automática si entra cualquiera de los respaldos.
+- **Sin pausa forzada de 62 s:** `MIN_GAP_SECONDS` baja a `3 s` para `gemini-transcribe-1` (conservando `62 s` si se invoca `gemini-3.5-transcribe`), manteniendo la espera automática ante cualquier `retryDelay` o alta demanda `503`.
+- **Protección contra eco de vocabulario en silencio inicial (`strip_vocabulary_echo`):** si `gemini-transcribe-1` recita `custom_vocabulary` al comienzo de un tramo con silencio inicial, la app lo detecta y reintenta automáticamente ese tramo sin vocabulario para recuperar todas las frases iniciales.
+- **Tope de salida por modelo (`MODEL_OUTPUT_LIMITS`):** asegura que `max_output_tokens` nunca exceda el límite real del modelo activo.
+
+## 3.3.0 — Cuota mejor aprovechada, reanudación automática y marcas de tiempo (Edición Gemini)
+
+Versión centrada en no perder datos, cuota ni claves, cerrar fugas entre perfiles, cumplir la reanudación automática, añadir marcas de tiempo aproximadas y abrir un puente opcional hacia NotebookLM. El flujo central (Blackboard → Zoom → Gemini → TXT verificado → limpieza) y los valores medidos (tramos de 20 min, respaldo ≤15 min, 62 s entre pedidos, 25 pedidos diarios y `DAILY_LIMIT = 12`) se mantienen intactos.
+
+### Motor de transcripción, caché y cuota
+
+- **Tramos con poca voz clara (H4):** cuando Gemini 3.5 Transcribe devuelve un tramo «escaso» (≥15 palabras, fin `STOP`, sin otros problemas) y la medición local con ffmpeg en banda vocal (300–3000 Hz, −25 dB) detecta poca voz clara o buena densidad sobre la voz real, no se repite el pedido; queda el aviso con su intervalo, se conservan el video y las mediciones diagnósticas en el registro, y la regla puede apagarse con `SPARSE_SKIP_RETRY`.
+- **Mejor intento sin degradar calidad (H5):** `pick_better_attempt` elige siempre el mejor resultado emparejado con su diagnóstico, evitando que un reintento «inventado» o en «bucle» más largo sustituya un «escaso» válido.
+- **Tope de 15 min también en la transición al respaldo (H6):** si Transcribe se agota a mitad de un tramo de 20–23 min, el motor lanza `FallbackNeedsSplit` (`max_generic_seconds = 900`) y divide el tramo en mitades antes de enviarlo a Flash-Lite.
+- **Subida de audio robusta (H7):** reintentos con espera progresiva ante fallos transitorios de subida (503, 429, cortes de conexión), corte inmediato ante clave inválida (401/403) y detección del estado remoto `FAILED` sin llamar a `generate_content`.
+- **Cuota recordada con criterio real (H8):** los `retryDelay` menores de 600 s ya no provocan bucles nocturnos (se calcula medianoche del Pacífico + 120 s); `quota_resume_time` ignora filas vencidas o modelos ajenos a la escalera activa y la cuota recordada se limpia al cambiar la clave efectiva.
+- **Turno compartido de 62 s entre clases (H9):** el espaciado entre pedidos se comparte a nivel de módulo con reloj monotónico real para evitar rechazos 429 al pasar de una clase a la siguiente.
+- **Cierre común y caché protegida (H2):** la caché de tramos solo se borra después de escribir el TXT no vacío y confirmar en SQLite la ruta, huella SHA-256, estadísticas y avisos; el borrado queda confinado estrictamente a la carpeta de caché del perfil activo.
+- **Avisos de calidad persistentes por tramo (H29):** el manifiesto 3.3 guarda huella SHA-256, intervalo, envío a Google y avisos por cada tramo, de modo que una pausa o reinicio nunca pierde las advertencias ni borra el video de una clase dudosa.
+- **División persistente y caché de mitades (H30):** la decisión de dividir un tramo se guarda en el manifiesto antes de procesar la primera mitad y cada parte terminada queda en caché (`spans`), evitando reenviar el tramo padre o repetir partes ya hechas al reanudar.
+- **Respeto a TXT editados (H3):** si el estudiante modificó el TXT registrado del propio trabajo, la app lo conserva sin gastar cuota, marca `txt_edited`, guarda la huella original y exige borrar o mover el archivo para retranscribir.
+- **Conservación conservadora del video (H22, D6):** el MP4 local se conserva automáticamente cuando hay avisos de calidad, cuando el TXT fue editado, cuando la calidad de los tramos es desconocida (por ejemplo trabajos 3.2) o cuando la huella del MP4 no coincide con `video_hash` (cuando existe).
+- **Clase sin voz diferenciada (H24):** si ningún tramo tuvo voz ni se envió audio a Google, la app informa que no se detectó voz (sin gasto de cuota) en lugar de decir que Gemini no devolvió texto, y nunca escribe un TXT vacío.
+
+### Marcas de tiempo y Asistente de estudio
+
+- **Marcas `[~H:MM]` en el TXT (H23):** insertadas aproximadamente cada 5 minutos por frase según la voz acumulada (activas por defecto y desactivables en Ajustes); los tramos en caché se guardan sin marcas y las métricas de palabras las ignoran. El asistente y la biblioteca leen estas anclas para calcular minutos reales en sus citas.
+- **Timeout del cliente del asistente (H21):** `GeminiGateway.client()` aplica un timeout de 300 s por defecto y 30 s en `refresh_models` y `test_connection`.
+
+### Cola, reanudación automática y cierre sin red
+
+- **Cola más limpia ante pausas y errores (H10):** pausar o cancelar ya no cuenta como fallo; una clave inválida o Gemini caído detienen la tanda para no descargar videos innecesariamente.
+- **Admisión de cola sin carreras (H32):** cerrar la admisión y recoger los trabajos pendientes ocurre bajo el mismo bloqueo; `enqueue` informa cuántas clases aceptó y la ventana solo amplía la tabla si fueron admitidas.
+- **Reanudación automática real (H11):** al agotarse la cuota, la ventana guarda en memoria la tanda pendiente del perfil activo, la revisa cada 30 s frente al reloj real (resiste suspensión) y la retoma una sola vez al renovarse la cuota si la app sigue abierta y sin bloqueos; se desactiva en Ajustes e incluye el botón **«Cancelar espera»**.
+- **Cierre local sin red ni credenciales (H31):** una clase con todos sus tramos guardados (o TXT ya presente) se completa sin pedir clave, cuota, cupo diario, enlace ni archivo privado, tanto desde **«Continuar pendientes»** como desde **Historial** (y permite abrir la ventana incluso sin clave si hay trabajo local recuperable).
+
+### Clave de Gemini, privacidad y aislamiento entre perfiles
+
+- **Almacén explícito de la clave (H1, H34):** `Settings.save()` ya no borra ni copia la clave de Gemini; la variable de entorno `GEMINI_API_KEY` se usa en memoria sin precargarse en los campos ni guardarse a disco.
+- **Sin secretos en texto plano y migración segura (H14):** si el cifrado de Windows (DPAPI) falla, la app informa el error sin escribir texto plano y conserva la clave previa o heredada hasta verificar la migración cifrada; la importación clásica nunca copia claves en claro ni pisa una clave vigente.
+- **Redacción ampliada de registros y auditoría (H15):** `redact()` oculta cabeceras `Cookie`/`Set-Cookie`, cookies conocidas (`BbRouter`, `JSESSIONID`, `_zm_*`, etc.), `Authorization` (incluido el esquema `Bearer`/`Basic`/`Token`), tokens de ruta `/rec/play|share|download/` y parámetros firmados de URL; `scripts/privacy_audit.py` bloquea además `gemini_key.json`, `importado_de_zoom2txt.json` y `actividad.log`.
+- **Cookies de descarga fuera de carpetas compartidas y validación 206 (H16, H19):** las cookies de `_zoom_session` se cargan en memoria sin archivos temporales; yt-dlp usa `DATA_DIR/tmp` en lugar de la carpeta de videos; `housekeeping.sweep_stale_secrets` barre restos antiguos al iniciar; y la reanudación HTTP 206 valida `Content-Range` antes de anexar.
+- **Validación de paginación y dominio en Blackboard (H20):** `nextPage` exige el mismo origen HTTPS (esquema, host y puerto) sin redirecciones a otros orígenes ni credenciales incrustadas, y las cookies restauradas se restringen al alcance del campus.
+- **ZIP de respaldo con lista blanca (H17, H35):** exportar y restaurar filtran estrictamente tipos y campos portátiles, excluyendo conversaciones, fragmentos de fuentes, mazos de estudio con citas, contadores locales de uso/cuota y cualquier campo sensible.
+- **Control de dueño por perfil en base de datos y visor (H18, H36):** todas las operaciones por identificador en `storage.py`, el vocabulario del curso, `RAGEngine.source_text`, la ingesta y el lector verifican el perfil activo antes de leer, modificar o borrar.
+
+### Interfaz, estabilidad y textos
+
+- **Reconstrucción y cierre seguros con hilos activos (H12, H33):** aceptar Ajustes espera de forma asíncrona a que terminen el asistente, el cargador de biblioteca y Estado antes de reconstruir la interfaz; cerrar la app espera también al cargador de biblioteca; y los diálogos con «Probar conexión» difieren `done()` hasta `finished` sin destruir hilos vivos.
+- **Estado con cuota de Gemini (H25):** `full_health` muestra el estado local de la cuota diaria de Gemini (disponible o agotada con hora estimada de renovación en Lima) y normaliza las rutas de usuario sin distinguir mayúsculas.
+- **Textos coherentes, honestidad de privacidad y menos código muerto (H26, H27, H28):** avisos y etiquetas alineados con `DAILY_LIMIT = 12` y la edición Gemini (incluida la demo); eliminados el temporizador de limpieza de YouTube, el combo oculto de visibilidad y los botones de YouTube en Historial; los textos aclaran que el borrado remoto se solicita a Google (con eliminación a las 48 h si falla) y que en la capa gratuita Google puede usar los envíos según sus términos vigentes.
+
+### Puente a NotebookLM y preparación futura
+
+- **Compendio opcional por curso para NotebookLM (T22):** desactivado por defecto y 100 % sin red; genera un archivo consolidado por curso (o partes de hasta 450 000 palabras) en `<carpeta de copia>/NotebookLM` para que Google Drive para Escritorio lo suba automáticamente. Incluye el documento de diseño [docs/PROPUESTA_NOTEBOOKLM.md](docs/PROPUESTA_NOTEBOOKLM.md).
+- **Subida automática experimental a NotebookLM con `notebooklm-py` (T23):** desactivada por defecto; opción experimental que invoca la CLI externa de `notebooklm-py` (herramienta comunitaria **no oficial**, instalada en un entorno aparte sin añadir dependencias ni importar la librería) para crear un cuaderno por curso y subir cada clase con título legible, reintentando pendientes sin afectar nunca el flujo principal.
+- **Preparación de sincronización móvil (T19, T20):** contrato puro sin red en `zoom2txt/sync_contract.py` (`class_uid`, `portable_class_record`), registro de tramos `piece_spans` y propuesta del consejo en [docs/PROPUESTA_MOVIL_Y_SINCRONIZACION.md](docs/PROPUESTA_MOVIL_Y_SINCRONIZACION.md).
+
+### Pruebas y verificación (H13)
+
+- **Guardia de red ampliada y ayudante `run_expected.py`:** la suite limpia `GEMINI_API_KEY`/`GOOGLE_API_KEY`, bloquea sockets, DNS (en cualquier familia) y `httpx` registrando intentos en `NETWORK_ATTEMPTS` y verificándolos en `tearDown` y al cierre de la suite.
+- **Ejecución integrada:** **497 pruebas** ejecutadas con `python -m unittest discover -s tests -q` (**26 omitidas**: 25 del flujo de YouTube no incluido en la Edición Gemini y 1 en `test_v33_guard` porque `httpx` no está instalado en el entorno), incluyendo **191 pruebas** en los 25 módulos de `python tests/run_expected.py --all` (**1 omitida** por ausencia de `httpx`) y **14 pruebas** adicionales de T23 en `tests/test_v33_notebooklm_upload.py`. Auditoría completa en [docs/AUDITORIA_3.3.0.md](docs/AUDITORIA_3.3.0.md).
+
+## 3.2.0 — Tramos de 20 min y vocabulario del curso (Edición Gemini)
+
+Basado en la prueba real del 18-nov-2026 (clase de 112 min contra YouTube):
+
+- Tramos de 20 min para Gemini 3.5 Transcribe: 6 de 6 salieron bien, sin vacíos,
+  bucles ni divisiones, y la diferencia con YouTube quedó igual (7,6 %). Una
+  clase de 2 h usa 6 pedidos en vez de 8: unas 4 clases al día en vez de 3.
+- El respaldo general (Flash-Lite) nunca recibe más de 15 min: los tramos
+  largos se parten antes de enviarse.
+- Vocabulario del curso: siglas y términos en inglés extraídos del material
+  indexado de Blackboard (no de transcripciones). En la prueba, «lasso» pasó
+  de 0 a 14 aciertos (antes «lazo») sin empeorar la diferencia general.
+- Nivel de razonamiento por modelo: Flash-Lite usa MINIMAL; los Flash nuevos
+  rechazan ese valor y usan LOW.
+
+## 3.1.0 — Edición Gemini
+
+Edición alternativa: mismo flujo de Blackboard y Zoom, transcripción con
+Gemini 3.5 Transcribe en lugar de YouTube.
+
+- Motor nuevo (`zoom2txt/transcription/gemini_engine.py`): análisis de silencios
+  con ffmpeg, tramos de ~15 min cortados en silencios, transcripción literal en
+  `es-419`, verificación de cada tramo (vacío, bucle, escaso) con reintento y
+  división en mitades, caché por tramo y unión en el TXT de siempre.
+- Escalera de modelos: `gemini-3.5-transcribe` y, al agotar su cuota diaria (25
+  pedidos), `gemini-3.1-flash-lite` con su propia cuota. La cuota agotada se
+  recuerda entre clases y la cola se detiene sin descargar de más.
+- Pedidos a Transcribe espaciados un minuto (límite gratuito de 10 000 tokens
+  por minuto) para que los rechazos no consuman la cuota diaria.
+- Primer arranque: importa ajustes, sesión de Blackboard, clave de Gemini,
+  historial y biblioteca de la edición clásica; datos y videos propios desde ahí.
+- Asistente inicial, Ajustes, Estado y textos sin YouTube; Estado comprueba
+  ffmpeg y la clave de Gemini.
+- Pruebas: 32 nuevas del motor, la escalera, la cuota, el flujo y la
+  importación; las 25 del flujo de YouTube quedan omitidas con su motivo.
+
 ## 3.0.1 — Reproductor nuevo de Zoom
 
 - Zoom cambió su página de grabaciones (`/rec/play/…`) a un reproductor nuevo

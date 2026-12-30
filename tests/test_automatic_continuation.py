@@ -83,6 +83,7 @@ class AutomaticContinuationTests(unittest.TestCase):
                 auto_recover=True,
             )
 
+    @unittest.skip("Edición Gemini: flujo de YouTube no incluido (ver test_gemini_engine.py)")
     def test_absent_old_attempt_reuses_local_video_and_uploads_once(self):
         self.run_job(self.prepare())
         self.download.assert_not_called()
@@ -91,6 +92,7 @@ class AutomaticContinuationTests(unittest.TestCase):
         self.captions.assert_called_once()
         self.assertEqual(self.store.get("job", KEY)["youtube_channel_id"], "OWN_CHANNEL")
 
+    @unittest.skip("Edición Gemini: flujo de YouTube no incluido (ver test_gemini_engine.py)")
     def test_existing_video_gets_captions_without_new_daily_admission(self):
         api = self.prepare()
         api.playlistItems.return_value.list.return_value.execute.return_value = {
@@ -107,6 +109,7 @@ class AutomaticContinuationTests(unittest.TestCase):
         self.captions.assert_called_once()
         self.assertEqual(WorkLedger(self.s).daily()["used"], 0)
 
+    @unittest.skip("Edición Gemini: flujo de YouTube no incluido (ver test_gemini_engine.py)")
     def test_deleted_saved_id_restarts_from_local_video(self):
         api = self.prepare(status="waiting_captions", video_id=VIDEO)
         api.videos.return_value.list.return_value.execute.side_effect = [
@@ -117,6 +120,7 @@ class AutomaticContinuationTests(unittest.TestCase):
         self.upload.assert_called_once()
         self.download.assert_not_called()
 
+    @unittest.skip("Edición Gemini: flujo de YouTube no incluido (ver test_gemini_engine.py)")
     def test_processing_saved_video_never_uploads(self):
         api = self.prepare(status="waiting_captions", video_id=VIDEO)
         self.remote["processingDetails"]["processingStatus"] = "processing"
@@ -124,6 +128,7 @@ class AutomaticContinuationTests(unittest.TestCase):
         self.upload.assert_not_called()
         self.captions.assert_called_once()
 
+    @unittest.skip("Edición Gemini: flujo de YouTube no incluido (ver test_gemini_engine.py)")
     def test_incomplete_response_does_not_authorize_upload(self):
         api = self.prepare()
         api.playlistItems.return_value.list.return_value.execute.return_value = {}
@@ -132,6 +137,7 @@ class AutomaticContinuationTests(unittest.TestCase):
         self.upload.assert_not_called()
         self.download.assert_not_called()
 
+    @unittest.skip("Edición Gemini: flujo de YouTube no incluido (ver test_gemini_engine.py)")
     def test_wrong_channel_preserves_upload_and_daily_budget(self):
         api = self.prepare(youtube_channel_id="OTHER_CHANNEL")
         with self.assertRaisesRegex(RuntimeError, "otro canal"):
@@ -139,12 +145,14 @@ class AutomaticContinuationTests(unittest.TestCase):
         self.upload.assert_not_called()
         self.assertEqual(WorkLedger(self.s).daily()["used"], 0)
 
+    @unittest.skip("Edición Gemini: flujo de YouTube no incluido (ver test_gemini_engine.py)")
     def test_recent_unknown_attempt_waits_instead_of_duplicating(self):
         api = self.prepare(upload_attempt_at=time.time())
         with self.assertRaisesRegex(RuntimeError, "reciente"):
             self.run_job(api)
         self.upload.assert_not_called()
 
+    @unittest.skip("Edición Gemini: flujo de YouTube no incluido (ver test_gemini_engine.py)")
     def test_full_day_keeps_absent_class_pending_without_upload(self):
         api = self.prepare()
         for i in range(6):
@@ -154,6 +162,7 @@ class AutomaticContinuationTests(unittest.TestCase):
         self.upload.assert_not_called()
         self.download.assert_not_called()
 
+    @unittest.skip("Edición Gemini: flujo de YouTube no incluido (ver test_gemini_engine.py)")
     def test_expired_session_is_reconciled_then_replaced_once(self):
         api = self.prepare(status="uploading")
         write_private_json(
@@ -168,6 +177,7 @@ class AutomaticContinuationTests(unittest.TestCase):
         self.assertFalse(self.upload.call_args_list[1].kwargs["checkpoint"]["upload_uri"])
         self.download.assert_not_called()
 
+    @unittest.skip("Edición Gemini: flujo de YouTube no incluido (ver test_gemini_engine.py)")
     def test_truncated_inventory_does_not_authorize_new_upload(self):
         api = self.prepare()
         api.playlistItems.return_value.list.return_value.execute.return_value = {

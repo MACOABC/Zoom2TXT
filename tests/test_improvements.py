@@ -50,6 +50,7 @@ class ImprovementsTests(unittest.TestCase):
             for i in range(3)
         ]
 
+    @unittest.skip("Edición Gemini: flujo de YouTube no incluido (ver test_gemini_engine.py)")
     def test_upload_pass_never_queries_or_waits_for_captions(self):
         video, api = self._pipeline_stubs()
         with (
@@ -139,6 +140,7 @@ class ImprovementsTests(unittest.TestCase):
         self.assertTrue(all(row["status"] == "waiting_captions" for row in state.list("job")))
         self.assertFalse(Registry(self.s).records())
 
+    @unittest.skip("Edición Gemini: flujo de YouTube no incluido (ver test_gemini_engine.py)")
     def test_compulsory_deletion_retries_without_uploading_or_transcribing_again(self):
         video, api = self._pipeline_stubs()
         txt = self.s.transcripts_dir / "synthetic.txt"
@@ -170,6 +172,7 @@ class ImprovementsTests(unittest.TestCase):
         self.assertEqual(captions.call_count, 1)
         self.assertEqual(delete.call_count, 2)
 
+    @unittest.skip("Edición Gemini: flujo de YouTube no incluido (ver test_gemini_engine.py)")
     def test_missing_optional_copy_does_not_delay_remote_deletion(self):
         _, api = self._pipeline_stubs()
         txt = self.s.transcripts_dir / "synthetic.txt"
@@ -195,6 +198,7 @@ class ImprovementsTests(unittest.TestCase):
         self.assertTrue(job["youtube_deleted"])
         self.assertEqual(job["status"], "sync_pending")
 
+    @unittest.skip("Edición Gemini: flujo de YouTube no incluido (ver test_gemini_engine.py)")
     def test_empty_transcript_never_triggers_remote_deletion(self):
         video, api = self._pipeline_stubs()
         txt = self.s.transcripts_dir / "empty.txt"
@@ -239,6 +243,7 @@ class ImprovementsTests(unittest.TestCase):
             workers.QueueWorker([item], "", self.s).run()
         self.assertFalse(Registry(self.s).is_processed(item["course_id"], item["meeting_id"]))
 
+    @unittest.skip("Edición Gemini: flujo de YouTube no incluido (ver test_gemini_engine.py)")
     def test_cleanup_after_restart_updates_recording_registry(self):
         _, api = self._pipeline_stubs()
         txt = self.s.transcripts_dir / "synthetic.txt"

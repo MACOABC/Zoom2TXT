@@ -1,40 +1,138 @@
-"""Recoverable desktop pipeline with faithful consolidated captions."""
+"""Flujo recuperable de la edición Gemini.
+
+Igual que Zoom2TXT en todo lo que rodea a la transcripción —Blackboard,
+descarga de Zoom, registro, copias, biblioteca y asistente—, pero el texto lo
+produce Gemini Transcribe 1 a partir del audio del video, sin subirlo a
+YouTube ni esperar subtítulos.
+"""
 
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import shutil
 import tempfile
 import threading
-import time
 from collections.abc import Callable
 from pathlib import Path
 
-from zoom2txt.config import CLIENT_SECRETS_FILE, DATA_DIR, TOKEN_FILE, Settings
+from zoom2txt.config import DATA_DIR, Settings, load_gemini_api_key
 from zoom2txt.download.zoom_downloader import descargar_zoom
 from zoom2txt.security import read_private_json, redact, write_private_json
-from zoom2txt.storage import StateStore, digest, file_ok, safe_name
-from zoom2txt.transcription.youtube_engine import (
-    descargar_subtitulos,
-    eliminar_video,
-    get_authenticated_service,
-    subir_a_youtube,
-)
-from zoom2txt.transcription.youtube_recovery import (
-    find_existing_upload,
-    owned_channel,
-    video_details,
+from zoom2txt.storage import StateStore, digest, file_ok, resolve_course_name, safe_name
+from zoom2txt.transcription.gemini_engine import (
+    GeminiAuthError,
+    GeminiDailyQuota,
+    assemble_cached,
+    cleanup_workspace,
+    finish_class,
+    transcribir_con_gemini,
 )
 
 Log = Callable[[str], None]
 Stage = Callable[[int], None]
 STAGES = [
     "Descarga de Zoom",
-    "Preparando transcripción",
-    "Procesando transcripción",
+    "Preparando el audio",
+    "Transcribiendo con Gemini",
     "Verificando texto y limpieza",
 ]
+
+
+def _validate_job_key(key: str) -> str:
+    """Exige un identificador de un solo componente de ruta, sin saltos de carpeta."""
+    if not isinstance(key, str) or not key:
+        raise ValueError("Identificador de trabajo inválido.")
+    if key in (".", "..") or "/" in key or "\\" in key or "\x00" in key:
+        raise ValueError("Identificador de trabajo inválido.")
+    part = Path(key)
+    if part.is_absolute() or part.drive or part.parts != (key,) or part.name != key:
+        raise ValueError("Identificador de trabajo inválido.")
+    return key
+
+
+def _cache_root(store: StateStore) -> Path:
+    return (DATA_DIR / "cache" / "gemini" / store.namespace).resolve()
+
+
+def gemini_workspace(store: StateStore, key: str) -> Path:
+    valid_key = _validate_job_key(key)
+    base = DATA_DIR / "cache" / "gemini" / store.namespace
+    root = base.resolve()
+    workspace = base / valid_key
+    resolved = workspace.resolve()
+    if resolved == root or not resolved.is_relative_to(root) or resolved.parent != root:
+        raise ValueError("La carpeta de trabajo está fuera de la caché permitida.")
+    return workspace
+
+
+def _cleanup_job_workspace(store: StateStore, workspace: Path) -> None:
+    """Limpia solo carpetas estrictamente contenidas en la caché Gemini del perfil activo."""
+    root = _cache_root(store)
+    resolved = Path(workspace).resolve()
+    if resolved == root or not resolved.is_relative_to(root):
+        raise ValueError("La carpeta de trabajo está fuera de la caché permitida.")
+    cleanup_workspace(workspace)
+
+
+def _read_private_state(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    try:
+        data = read_private_json(path)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, RuntimeError):
+        return {}
+
+
+def _should_keep_video(job: dict) -> bool:
+    """Exige evidencia positiva de calidad antes de permitir el borrado automático del MP4."""
+    return bool(
+        job.get("gemini_warnings")
+        or job.get("txt_edited")
+        or job.get("quality_known") is not True
+    )
+
+
+def _confirm_transcript(
+    store: StateStore,
+    key: str,
+    txt: Path,
+    stats: dict,
+    workspace: Path,
+    *,
+    has_time_marks: bool | None = None,
+) -> None:
+    """Confirma TXT, huella y avisos en SQLite; solo entonces borra la caché."""
+    stats_dict = stats if isinstance(stats, dict) else {}
+    gemini_stats = {k: v for k, v in stats_dict.items() if k != "warnings"}
+    if "has_time_marks" in gemini_stats:
+        gemini_stats["has_time_marks"] = bool(gemini_stats["has_time_marks"])
+    elif "time_marks" in gemini_stats:
+        gemini_stats["has_time_marks"] = bool(gemini_stats["time_marks"])
+    elif has_time_marks is not None:
+        gemini_stats["has_time_marks"] = bool(has_time_marks)
+    txt_hash = digest(txt)
+    store.put(
+        "job",
+        key,
+        status="verifying",
+        txt=str(txt),
+        txt_hash=txt_hash,
+        engine="gemini",
+        gemini_stats=gemini_stats,
+        gemini_warnings=list(stats_dict.get("warnings", [])),
+        quality_known=bool(stats_dict.get("quality_known", True)),
+        txt_edited=False,
+        paused=False,
+        error="",
+    )
+    saved = store.get("job", key)
+    saved_hash = saved.get("txt_hash", "")
+    if not saved_hash or saved.get("txt") != str(txt) or not file_ok(txt, saved_hash):
+        raise ValueError("No hay un TXT íntegro verificado. Se conserva el video.")
+    _cleanup_job_workspace(store, workspace)
 
 
 def run_pipeline(
@@ -52,374 +150,369 @@ def run_pipeline(
     defer_captions=False,
     caption_attempts=105,
 ):
+    """Descarga (si hace falta), transcribe con Gemini y entrega el TXT.
+
+    Devuelve (txt, None). Los argumentos de YouTube se aceptan por
+    compatibilidad con la cola y se ignoran."""
+    del auto_recover, _restarted, defer_captions, caption_attempts
     store = StateStore(settings)
-    key = job_key or hashlib.sha256(zoom_url.encode()).hexdigest()[:24]
+    key = _validate_job_key(job_key or hashlib.sha256(zoom_url.encode()).hexdigest()[:24])
     row = store.get("job", key)
     name = row.get("name") or safe_name(nombre_clase, 105) + (
         "" if nombre_clase.endswith(key[:8]) else "_" + key[:8]
     )
-    private_state = DATA_DIR / "jobs" / store.namespace / (key + ".json")
-    private = read_private_json(private_state) if private_state.exists() else {}
-    private["zoom_url"] = zoom_url
-    write_private_json(private_state, private)
-    store.put(
-        "job",
+    job_updates: dict = {
+        "name": name,
+        "display_name": nombre_clase,
+        "status": row.get("status", "pending"),
+        "paused": False,
+    }
+    course_id = str(row.get("course_id") or "").strip()
+    if not course_id:
+        cat_row = store.get("catalog", key)
+        if isinstance(cat_row, dict) and cat_row.get("course_id"):
+            course_id = str(cat_row.get("course_id") or "").strip()
+            if course_id:
+                job_updates["course_id"] = course_id
+    resolved_course_name = resolve_course_name(
+        store,
+        course_id,
         key,
-        name=name,
-        display_name=nombre_clase,
-        status=row.get("status", "pending"),
+        course_name=str(row.get("course_name") or "").strip(),
     )
+    if resolved_course_name and row.get("course_name") != resolved_course_name:
+        job_updates["course_name"] = resolved_course_name
+    store.put("job", key, **job_updates)
     txt = Path(row["txt"]) if row.get("txt") else None
-    video_id = row.get("video_id")
     mp4 = Path(row["video"]) if row.get("video") else None
-    youtube = None
+    workspace = gemini_workspace(store, key)
+    verified_at_start = bool(txt and file_ok(txt, row.get("txt_hash", "")))
     try:
-        if not (txt and file_ok(txt, row.get("txt_hash", ""))):
-            if auto_recover and video_id:
-                youtube = get_authenticated_service(CLIENT_SECRETS_FILE, TOKEN_FILE)
-                saved_video = video_details(youtube, video_id)
-                if saved_video is not None:
-                    current_channel = owned_channel(youtube)
-                    owner = saved_video.get("snippet", {}).get("channelId")
-                    if (
-                        row.get("youtube_channel_id")
-                        and row["youtube_channel_id"] != current_channel
-                    ) or (owner and owner != current_channel):
-                        raise RuntimeError(
-                            "El video pertenece a otro canal. Conecta su cuenta en Ajustes y continúa la tanda."
-                        )
-                if saved_video is None:
-                    log(
-                        "[*] El ID guardado no está disponible. Revisando el canal antes de recuperar esta clase…"
-                    )
-                    video_id = _reconcile_retry(youtube, row, key, nombre_clase, store, cancel, log)
-                    store.put(
-                        "job",
-                        key,
-                        video_id=video_id or "",
-                        status="uploaded" if video_id else "downloaded",
-                    )
-                    private["upload_uri"] = ""
-                    write_private_json(private_state, private)
-            if (
-                (
-                    row.get("status") == "upload_unknown"
-                    or (row.get("status") == "uploading" and not private.get("upload_uri"))
-                )
-                and not video_id
-                and not private.get("upload_uri")
-            ):
-                log(
-                    "[*] Comprobando si esta clase ya existe en tu canal; no se inicia otra subida…"
-                )
-                youtube = get_authenticated_service(CLIENT_SECRETS_FILE, TOKEN_FILE)
-                if auto_recover:
-                    video_id = _reconcile_retry(youtube, row, key, nombre_clase, store, cancel, log)
-                else:
-                    video_id = find_existing_upload(
-                        youtube,
-                        row.get("youtube_title") or row.get("display_name") or nombre_clase,
-                        key,
-                        cancel,
-                    )
-                if not video_id and not auto_recover:
-                    raise RuntimeError(
-                        "La subida anterior quedó incierta y no se encontró una coincidencia segura en tu canal. Si borraste ESTA clase de YouTube, selecciona su fila en Historial → Trabajos → Revisar subida fallida para autorizar otro intento. Si el video todavía existe, usa Vincular ID. No se subirá otra copia automáticamente."
-                    )
+        if not verified_at_start:
+            if cancel.is_set():
+                store.put("job", key, paused=True)
+                return None, None
+            use_time_marks = bool(getattr(settings, "txt_time_marks", True))
+            if txt and row.get("txt_hash") and file_ok(txt):
+                new_hash = digest(txt)
                 store.put(
                     "job",
                     key,
-                    video_id=video_id or "",
-                    status="uploaded" if video_id else "downloaded",
+                    txt_hash=new_hash,
+                    txt_hash_original=row.get("txt_hash_original") or row["txt_hash"],
+                    txt_edited=True,
                     error="",
                 )
-                if video_id:
-                    log(
-                        f"[+] Video existente identificado: https://youtu.be/{video_id}. Se omite la subida."
+                log(
+                    "[i] El TXT de esta clase cambió desde que se transcribió (¿lo editaste?). "
+                    "Se conserva tal cual y no se gasta cuota. Para una transcripción nueva, "
+                    "borra o mueve ese TXT y vuelve a procesar la clase."
+                )
+            else:
+                assembled = assemble_cached(
+                    workspace,
+                    expected_source=str(row.get("video_hash", "") or ""),
+                    time_marks=use_time_marks,
+                )
+                if assembled is not None:
+                    txt = finish_class(
+                        assembled, name, settings.transcripts_dir / store.namespace, log
                     )
-            if not video_id:
-                from zoom2txt.workflow import DailyLimitReached, WorkLedger
-
-                if cancel.is_set():
-                    return None, None
-                ledger = WorkLedger(settings, store)
-                budget = ledger.daily()
-                if (
-                    not private.get("upload_uri")
-                    and key not in budget["jobs"]
-                    and not budget["remaining"]
-                ):
-                    next_day = ledger.daily()["next_day"]
-                    store.put("job", key, status="daily_limit", deferred_until=next_day)
-                    raise DailyLimitReached(
-                        f"Alcanzaste las 6 clases nuevas de hoy. Esta clase queda pendiente para {next_day}, a partir de las 00:00 de Lima. Puedes continuar videos ya subidos sin iniciar otra subida."
-                    )
-                # Validate/renew YouTube before spending a daily slot or
-                # downloading hundreds of MB. Shared auth errors stop QueueWorker.
-                log("[*] Comprobando autorización de YouTube antes de continuar…")
-                youtube = youtube or get_authenticated_service(CLIENT_SECRETS_FILE, TOKEN_FILE)
-                if auto_recover:
-                    channel = owned_channel(youtube)
-                    if row.get("youtube_channel_id") and row["youtube_channel_id"] != channel:
-                        raise RuntimeError(
-                            "La cuenta conectada corresponde a otro canal. Conecta la cuenta original en Ajustes y continúa esta tanda."
-                        )
-                    store.put("job", key, youtube_channel_id=channel)
-                if not private.get("upload_uri") and not ledger.admit(key):
-                    raise DailyLimitReached(
-                        "Otra tarea ocupó la última plaza de hoy. Esta clase sigue pendiente."
-                    )
-                on_stage(0)
-                if private.get("upload_uri") and not (
-                    mp4 and file_ok(mp4, row.get("video_hash", ""))
-                ):
-                    raise RuntimeError(
-                        "No está el archivo íntegro de la subida interrumpida. Restáuralo antes de continuar; no se enviará otro archivo a esa sesión."
-                    )
-                if not (mp4 and file_ok(mp4, row.get("video_hash", ""))):
-                    if not zoom_url:
-                        raise RuntimeError(
-                            "Falta el video local y su enlace guardado. Pulsa Buscar clases nuevas para recuperar el acceso a Zoom."
-                        )
-                    store.put("job", key, status="downloading")
-                    workspace = settings.videos_dir / store.namespace / key
-                    mp4 = descargar_zoom(
-                        zoom_url,
-                        zoom_password,
-                        name,
-                        workspace,
-                        log,
-                        cookies_file,
-                        cancel=cancel,
-                    )
-                    store.put(
-                        "job",
+                    _confirm_transcript(
+                        store,
                         key,
-                        status="downloaded",
-                        video=str(mp4),
-                        video_hash=digest(mp4),
+                        txt,
+                        assembled.stats,
+                        workspace,
+                        has_time_marks=use_time_marks,
+                    )
+                    log(
+                        "[+] Se completó la clase con los tramos ya guardados: "
+                        "sin descargar ni pedir a Gemini."
                     )
                 else:
-                    log("[+] Video local verificado. Se reutiliza la descarga guardada.")
-                if cancel.is_set():
-                    return None, None
-                on_stage(1)
-                store.put("job", key, status="uploading", youtube_title=nombre_clase[:100])
-                if not private.get("upload_uri"):
-                    store.put(
-                        "job",
-                        key,
-                        requested_private=False,
-                        upload_attempt_at=time.time(),
+                    from zoom2txt.workflow import (
+                        DAILY_LIMIT,
+                        LOCAL_ZONE,
+                        DailyLimitReached,
+                        WorkLedger,
                     )
 
-                def checkpoint(**values):
-                    upload_uri = values.pop("upload_uri", None)
-                    # Commit the ID first. A crash must never leave neither an
-                    # ID nor the resumable session after a successful upload.
-                    if values:
-                        store.put("job", key, **values)
-                    if upload_uri is not None:
-                        private["upload_uri"] = upload_uri
-                        write_private_json(private_state, private)
-
-                try:
-                    video_id = subir_a_youtube(
-                        youtube,
-                        mp4,
-                        nombre_clase,
-                        log,
-                        settings.sub_lang,
-                        private=False,
-                        cancel=cancel,
-                        checkpoint={
-                            "upload_uri": private.get("upload_uri"),
-                            "save": checkpoint,
-                            "job_key": key,
-                        },
+                    api_key = load_gemini_api_key()
+                    if not api_key:
+                        raise GeminiAuthError(
+                            "Falta tu clave de Gemini. Agrégala en Ajustes → Asistente IA; sin ella no se puede transcribir."
+                        )
+                    from zoom2txt.transcription.gemini_engine import (
+                        QUOTA_MESSAGE,
+                        quota_available,
+                        quota_resume_time,
                     )
-                except BaseException as exc:
-                    store.put(
-                        "job",
-                        key,
-                        status="uploading" if private.get("upload_uri") else "upload_unknown",
-                    )
-                    from googleapiclient.errors import HttpError
 
-                    cause = exc.__cause__
-                    if (
-                        auto_recover
-                        and not _restarted
-                        and private.get("upload_uri")
-                        and isinstance(cause, HttpError)
-                        and cause.resp.status in (404, 410)
-                    ):
-                        log("[*] La sesión de subida caducó. Revisando el canal para continuar…")
-                        latest = store.get("job", key)
-                        recovered_id = _reconcile_retry(
-                            youtube, latest, key, nombre_clase, store, cancel, log
+                    use_fallback = bool(getattr(settings, "transcribe_fallback", True))
+                    if not quota_available(store, use_fallback, api_key=api_key):
+                        import datetime as _dt
+
+                        resume = quota_resume_time(store, use_fallback, api_key=api_key)
+                        when = (
+                            _dt.datetime.fromtimestamp(resume, tz=_dt.UTC)
+                            .astimezone(LOCAL_ZONE)
+                            .strftime("%H:%M")
+                            if resume
+                            else ""
+                        )
+                        raise GeminiDailyQuota(
+                            QUOTA_MESSAGE + (f" Se renueva a las {when} (Lima)." if when else "")
+                        )
+                    ledger = WorkLedger(settings, store)
+                    # Una clase con tramos ya transcritos continúa sin ocupar otra plaza.
+                    resuming = (workspace / "manifest.json").is_file()
+                    if not resuming and not ledger.admit(key):
+                        next_day = ledger.daily()["next_day"]
+                        store.put("job", key, status="daily_limit", deferred_until=next_day)
+                        raise DailyLimitReached(
+                            f"Alcanzaste las {DAILY_LIMIT} clases nuevas de hoy. Esta clase queda pendiente para "
+                            f"{next_day}, a partir de las 00:00 de Lima."
+                        )
+                    on_stage(0)
+                    if not (mp4 and file_ok(mp4, row.get("video_hash", ""))):
+                        private_state = DATA_DIR / "jobs" / store.namespace / (key + ".json")
+                        if zoom_url:
+                            private = _read_private_state(private_state)
+                            private["zoom_url"] = zoom_url
+                            write_private_json(private_state, private)
+                        else:
+                            zoom_url = str(_read_private_state(private_state).get("zoom_url", "") or "")
+                        if not zoom_url:
+                            raise RuntimeError(
+                                "Falta el video local y su enlace guardado. Pulsa Buscar clases nuevas para recuperar el acceso a Zoom."
+                            )
+                        store.put("job", key, status="downloading")
+                        mp4 = descargar_zoom(
+                            zoom_url,
+                            zoom_password,
+                            name,
+                            settings.videos_dir / store.namespace / key,
+                            log,
+                            cookies_file,
+                            cancel=cancel,
                         )
                         store.put(
                             "job",
                             key,
-                            video_id=recovered_id or "",
-                            status="uploaded" if recovered_id else "downloaded",
+                            status="downloaded",
+                            video=str(mp4),
+                            video_hash=digest(mp4),
                         )
-                        private["upload_uri"] = ""
-                        write_private_json(private_state, private)
-                        return run_pipeline(
-                            zoom_url,
-                            zoom_password,
-                            nombre_clase,
-                            settings,
-                            log,
-                            on_stage,
-                            cancel,
-                            cookies_file,
-                            job_key=key,
-                            auto_recover=True,
-                            _restarted=True,
-                            defer_captions=defer_captions,
-                            caption_attempts=caption_attempts,
+                    else:
+                        log("[+] Video local verificado. Se reutiliza la descarga guardada.")
+                    if cancel.is_set():
+                        store.put("job", key, paused=True)
+                        return None, None
+                    on_stage(1)
+                    store.put("job", key, status="transcribing", engine="gemini", error="")
+                    stage_seen = {"transcribing": False}
+
+                    def staged_log(text):
+                        # El primer tramo enviado marca el paso «Transcribiendo con Gemini».
+                        if not stage_seen["transcribing"] and text.startswith(
+                            "[*] Transcripción con Gemini"
+                        ):
+                            stage_seen["transcribing"] = True
+                            on_stage(2)
+                        log(text)
+
+                    from zoom2txt.transcription.gemini_engine import course_vocabulary
+
+                    vocabulary = course_vocabulary(
+                        store, str(store.get("job", key).get("course_id", ""))
+                    )
+                    if vocabulary:
+                        log(
+                            f"[i] Vocabulario del curso para Gemini: {len(vocabulary)} términos del material."
                         )
-                    raise
-                store.put("job", key, status="uploaded", video_id=video_id)
-            if cancel.is_set():
-                return None, video_id
-            if defer_captions:
-                store.put("job", key, status="waiting_captions", error="")
-                log("[i] Clase preparada. Se continúa con las demás mientras se genera el texto.")
-                return None, video_id
-            on_stage(2)
-            youtube = youtube or get_authenticated_service(CLIENT_SECRETS_FILE, TOKEN_FILE)
-            video = (
-                youtube.videos()
-                .list(part="status,processingDetails", id=video_id)
-                .execute()
-                .get("items", [])
-            )
-            if not video:
-                raise RuntimeError(
-                    "El video subido ya no está disponible en esta cuenta. Revisa el historial antes de volver a subir."
-                )
-            is_private = video[0].get("status", {}).get("privacyStatus") == "private"
-            status = video[0].get("status", {})
-            processing = video[0].get("processingDetails", {}).get("processingStatus")
-            if status.get("uploadStatus") in (
-                "failed",
-                "rejected",
-                "deleted",
-            ) or processing in ("failed", "terminated"):
-                raise RuntimeError(
-                    "YouTube informa que este video falló o fue rechazado. No se repetirá la subida: revisa su estado en YouTube Studio."
-                )
-            log(
-                "[i] Video ya identificado en YouTube: se continúa con sus subtítulos, sin subir otra copia."
-            )
-            if processing == "processing" or status.get("uploadStatus") == "uploaded":
-                log(
-                    "[i] YouTube aún está procesando el video. Se esperarán los subtítulos; que aparezca en Studio no garantiza que estén listos."
-                )
-            if is_private and not settings.youtube_private:
-                log(
-                    "[!] YouTube informa visibilidad Privado, aunque ahora elegiste No listado. Puede ser una sesión anterior privada o una restricción del proyecto API. No se cambia la privacidad de videos existentes automáticamente; se usarán consultas autorizadas de subtítulos."
-                )
-            store.put("job", key, status="waiting_captions", private=is_private)
-            txt = descargar_subtitulos(
-                video_id,
-                name,
-                settings.transcripts_dir / store.namespace,
-                settings.sub_lang,
-                log,
-                cancel,
-                youtube=youtube,
-                private=is_private,
-                store=store,
-                max_attempts=caption_attempts,
-            )
-            if txt is None:
-                return None, video_id
-            store.put(
-                "job",
-                key,
-                status="cleanup_pending",
-                txt=str(txt),
-                txt_hash=digest(txt),
-                cleanup_pending=bool(video_id),
-            )
+                    if hasattr(log, "progress"):
+                        staged_log.progress = log.progress  # type: ignore[attr-defined]
+                    txt, stats = transcribir_con_gemini(
+                        mp4,
+                        name,
+                        settings.transcripts_dir / store.namespace,
+                        workspace,
+                        api_key,
+                        staged_log,
+                        cancel,
+                        source_id=store.get("job", key).get("video_hash", "") or digest(mp4),
+                        store=store,
+                        use_fallback=use_fallback,
+                        vocabulary=vocabulary,
+                        time_marks=use_time_marks,
+                        cleanup=False,
+                    )
+                    if txt is None:
+                        store.put("job", key, status="transcribing", paused=True)
+                        return None, None
+                    _confirm_transcript(
+                        store,
+                        key,
+                        txt,
+                        stats,
+                        workspace,
+                        has_time_marks=use_time_marks,
+                    )
         on_stage(3)
-        if not file_ok(txt, store.get("job", key).get("txt_hash", "")):
-            raise ValueError("No hay un TXT íntegro verificado. No se eliminará el video remoto.")
-        if txt and row.get("txt"):
-            log(
-                "[+] TXT existente verificado. Se completa el registro sin descargar ni subir otra vez."
-            )
-        # A verified local TXT is enough to remove the remote recording.
-        # An unavailable optional copy must never extend remote retention.
-        if video_id and not store.get("job", key).get("youtube_deleted"):
-            store.put("job", key, status="cleanup_pending", cleanup_pending=True)
-            try:
-                youtube = youtube or get_authenticated_service(CLIENT_SECRETS_FILE, TOKEN_FILE)
-                eliminar_video(youtube, video_id, log)
-            except Exception as exc:
-                store.put("job", key, error=redact(str(exc)))
-                log(
-                    "[!] Texto guardado; eliminación remota pendiente. Se reintentará automáticamente."
-                )
-                return txt, video_id
-            store.put("job", key, cleanup_pending=False, youtube_deleted=True, error="")
-        synced = _post_proceso(txt, mp4, settings, log)
+        job_info = store.get("job", key)
+        if not (txt and file_ok(txt, job_info.get("txt_hash", ""))):
+            raise ValueError("No hay un TXT íntegro verificado. Se conserva el video.")
+        if verified_at_start:
+            if workspace.exists():
+                _cleanup_job_workspace(store, workspace)
+            log("[+] TXT existente verificado. Se completa el registro sin transcribir otra vez.")
+        synced = _post_proceso(
+            txt,
+            mp4,
+            settings,
+            log,
+            keep_video=_should_keep_video(job_info),
+            expected_video_hash=str(job_info.get("video_hash", "") or ""),
+        )
         store.put(
             "job",
             key,
             status="done" if synced else "sync_pending",
             sync_local=synced,
+            paused=False,
             error="",
         )
+        job_info = store.get("job", key)
+        job_course_id = str(job_info.get("course_id", "") or "").strip()
+        job_course_name = resolve_course_name(
+            store,
+            job_course_id,
+            key,
+            course_name=str(job_info.get("course_name", "") or ""),
+        )
+        if synced and job_course_id:
+            try:
+                from zoom2txt.notebooklm_bridge import update_course_compendium
+
+                update_course_compendium(
+                    settings,
+                    store,
+                    job_course_id,
+                    log,
+                    course_name=job_course_name,
+                )
+            except Exception as exc:  # noqa: BLE001 — un fallo del compendio nunca afecta a la clase
+                log("[!] Compendio para NotebookLM no actualizado: " + redact(exc))
+        if getattr(settings, "notebooklm_upload", False):
+            try:
+                from zoom2txt.notebooklm_upload import upload_class
+
+                upload_class(settings, store, key, log)
+            except Exception as exc:  # noqa: BLE001 — un fallo de NotebookLM nunca afecta a la clase
+                log("[!] NotebookLM: subida automática no completada: " + redact(exc))
         from zoom2txt.rag_engine import auto_ingest_transcript
 
-        job_info = store.get("job", key)
         auto_ingest_transcript(
             settings,
             txt,
-            course_id=str(job_info.get("course_id", "")),
+            course_id=job_course_id,
+            course_name=job_course_name,
             title=str(job_info.get("display_name") or nombre_clase or name),
         )
-        return txt, video_id
+        return txt, None
+    except InterruptedError:
+        store.put("job", key, paused=True, error="")
+        raise
     except BaseException as exc:
-        store.put("job", key, error=redact(str(exc)))
+        store.put("job", key, paused=False, error=redact(str(exc)))
         raise
 
 
-def _reconcile_retry(youtube, row, key, title, store, cancel, log):
-    """Automatic retry authorized from Clases, after complete channel inspection."""
-    channel = owned_channel(youtube)
-    if row.get("youtube_channel_id") and channel != row["youtube_channel_id"]:
-        raise RuntimeError(
-            "La cuenta conectada corresponde a otro canal. Conecta la cuenta original en Ajustes y continúa esta tanda."
-        )
-    title = row.get("youtube_title") or row.get("display_name") or title
-    found = find_existing_upload(youtube, title, key, cancel, max_pages=100, strict=True)
-    if cancel.is_set():
-        raise InterruptedError("Recuperación pausada; se conserva el trabajo.")
-    if found:
-        return found
-    if row.get("upload_attempt_at", 0) > time.time() - 15 * 60:
-        raise RuntimeError(
-            "El intento es reciente y YouTube aún puede estar registrándolo. Vuelve a continuar esta tanda en 15 minutos; no se duplicará ahora."
-        )
-    if not (len(key) == 24 and title.endswith("_" + key[:8])):
-        raise RuntimeError(
-            "El nombre antiguo no permite descartar una copia renombrada. Esta clase requiere vincular su video; las demás pueden continuar."
-        )
-    store.put("job", key, youtube_channel_id=channel, reconciled_absent_at=time.time())
-    log(
-        "[i] Revisión completa: la clase no aparece en el canal conectado. Se recuperará desde el video local si está íntegro."
-    )
-    return None
+def _verified_piece_exists(workspace: Path, entry: object, *, require_sha: bool) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    name = entry.get("file")
+    if not isinstance(name, str) or not name:
+        return False
+    rel = Path(name)
+    if rel.is_absolute() or rel.drive:
+        return False
+    try:
+        root = workspace.resolve()
+        candidate = (root / rel).resolve()
+    except OSError:
+        return False
+    if candidate == root or not candidate.is_relative_to(root) or not candidate.is_file():
+        return False
+    expected = entry.get("sha256")
+    if require_sha and (not isinstance(expected, str) or not expected):
+        return False
+    try:
+        data = candidate.read_bytes()
+    except OSError:
+        return False
+    if expected:
+        if not isinstance(expected, str) or hashlib.sha256(data).hexdigest() != expected:
+            return False
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
 
 
-def _post_proceso(txt: Path, archivo_mp4: Path | None, settings: Settings, log: Log) -> bool:
+def has_partial_transcription(settings: Settings, key: str) -> bool:
+    """True si la clase tiene tramos o partes verificadas en caché (se retoma sin repetirlos)."""
+    try:
+        store = StateStore(settings)
+        workspace = gemini_workspace(store, key)
+        manifest = json.loads((workspace / "manifest.json").read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict):
+            return False
+        expected_source = str(store.get("job", key).get("video_hash", "") or "")
+        if expected_source and manifest.get("source") != expected_source:
+            return False
+        done = manifest.get("done")
+        if isinstance(done, dict) and any(
+            _verified_piece_exists(workspace, entry, require_sha=False) for entry in done.values()
+        ):
+            return True
+        spans = manifest.get("spans")
+        if isinstance(spans, dict) and any(
+            _verified_piece_exists(workspace, entry, require_sha=True) for entry in spans.values()
+        ):
+            return True
+        return False
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+def local_completion_ready(settings: Settings, key: str) -> bool:
+    """True si la clase puede completarse sin red (TXT registrado o caché completa)."""
+    try:
+        valid_key = _validate_job_key(key)
+        store = StateStore(settings)
+        row = store.get("job", valid_key)
+        if row.get("txt") and file_ok(row["txt"]):
+            return True
+        workspace = gemini_workspace(store, valid_key)
+        return (
+            assemble_cached(workspace, expected_source=str(row.get("video_hash", "") or ""))
+            is not None
+        )
+    except Exception:  # noqa: BLE001 — comprobación local defensiva
+        return False
+
+
+def _post_proceso(
+    txt: Path,
+    archivo_mp4: Path | None,
+    settings: Settings,
+    log: Log,
+    keep_video: bool = False,
+    expected_video_hash: str = "",
+) -> bool:
     if not file_ok(txt):
         raise ValueError("No hay un TXT válido. No se eliminará ningún video.")
     copied = not settings.drive_dir
@@ -432,16 +525,31 @@ def _post_proceso(txt: Path, archivo_mp4: Path | None, settings: Settings, log: 
                 )
             destination = drive / txt.name
             if destination.resolve() != txt.resolve():
-                fd, name = tempfile.mkstemp(prefix=".zoom2txt-", dir=drive)
-                os.close(fd)
-                temporary = Path(name)
-                try:
-                    shutil.copy2(txt, temporary)
-                    if digest(temporary) != digest(txt):
-                        raise OSError("La copia no coincide con la transcripción.")
-                    os.replace(temporary, destination)
-                finally:
-                    temporary.unlink(missing_ok=True)
+                src_hash = digest(txt)
+                if not (destination.is_file() and file_ok(destination, src_hash)):
+                    if destination.is_file() and destination.stat().st_size > 0:
+                        prev_hash = digest(destination)
+                        backup = destination.with_name(destination.name + ".previous")
+                        fd_b, name_b = tempfile.mkstemp(prefix=".zoom2txt-prev-", dir=drive)
+                        os.close(fd_b)
+                        temp_b = Path(name_b)
+                        try:
+                            shutil.copy2(destination, temp_b)
+                            if digest(temp_b) != prev_hash:
+                                raise OSError("No se pudo respaldar la copia previa.")
+                            os.replace(temp_b, backup)
+                        finally:
+                            temp_b.unlink(missing_ok=True)
+                    fd, name = tempfile.mkstemp(prefix=".zoom2txt-", dir=drive)
+                    os.close(fd)
+                    temporary = Path(name)
+                    try:
+                        shutil.copy2(txt, temporary)
+                        if digest(temporary) != src_hash:
+                            raise OSError("La copia no coincide con la transcripción.")
+                        os.replace(temporary, destination)
+                    finally:
+                        temporary.unlink(missing_ok=True)
             copied = True
             log(
                 "[+] Copia local verificada en la carpeta elegida. La subida a la nube depende de su cliente de sincronización."
@@ -455,13 +563,25 @@ def _post_proceso(txt: Path, archivo_mp4: Path | None, settings: Settings, log: 
         and archivo_mp4.is_file()
         and archivo_mp4.resolve().is_relative_to(settings.videos_dir.resolve())
     ):
-        archivo_mp4.unlink()
-        log("[+] Video local eliminado tras verificar el TXT y la copia local solicitada.")
+        if keep_video:
+            log(
+                "[i] Se conserva el video porque hay tramos para revisar, editaste el TXT o "
+                "la calidad de los tramos no se conoce (revisa Historial). "
+                "Puedes borrarlo cuando lo revises."
+            )
+        elif expected_video_hash and not file_ok(archivo_mp4, expected_video_hash):
+            log(
+                "[i] Se conserva el video porque el archivo MP4 cambió respecto de la descarga verificada."
+            )
+        else:
+            archivo_mp4.unlink()
+            log("[+] Video local eliminado tras verificar el TXT y la copia local solicitada.")
     return copied
 
 
 def retry_pending_copies(settings, log, cancel):
     store = StateStore(settings)
+    synced_courses: dict[str, str] = {}
     for row in store.list("job"):
         if cancel.is_set():
             break
@@ -472,46 +592,47 @@ def retry_pending_copies(settings, log, cancel):
             log("[!] Falta la transcripción local de " + row.get("display_name", "clase"))
             continue
         video = Path(row["video"]) if row.get("video") else None
-        if _post_proceso(txt, video, settings, log):
-            store.put("job", row["id"], status="done", sync_local=True, error="")
+        if _post_proceso(
+            txt,
+            video,
+            settings,
+            log,
+            keep_video=_should_keep_video(row),
+            expected_video_hash=str(row.get("video_hash", "") or ""),
+        ):
+            cid = str(row.get("course_id", "") or "").strip()
+            resolved_cname = ""
+            if cid:
+                resolved_cname = synced_courses.get(cid) or resolve_course_name(
+                    store,
+                    cid,
+                    str(row.get("id", "") or ""),
+                    course_name=str(row.get("course_name", "") or ""),
+                )
+                synced_courses[cid] = resolved_cname
+            update_fields: dict = {"status": "done", "sync_local": True, "error": ""}
+            if resolved_cname and not str(row.get("course_name", "") or "").strip():
+                update_fields["course_name"] = resolved_cname
+            store.put("job", row["id"], **update_fields)
+    if synced_courses:
+        from zoom2txt.notebooklm_bridge import update_course_compendium
+
+        for cid, cname in synced_courses.items():
+            if cancel.is_set():
+                break
+            try:
+                update_course_compendium(settings, store, cid, log, course_name=cname)
+            except Exception as exc:  # noqa: BLE001 — un fallo del compendio nunca afecta a las copias
+                log("[!] Compendio para NotebookLM no actualizado: " + redact(exc))
+    if not cancel.is_set() and getattr(settings, "notebooklm_upload", False):
+        try:
+            from zoom2txt.notebooklm_upload import retry_pending_uploads
+
+            retry_pending_uploads(settings, store, log, cancel)
+        except Exception as exc:  # noqa: BLE001 — un fallo de NotebookLM nunca afecta a las copias
+            log("[!] NotebookLM: no se pudieron reintentar las subidas pendientes: " + redact(exc))
 
 
 def retry_pending_cleanup(settings, log, cancel):
-    """Retry only app-owned jobs with a verified transcript and pending deletion."""
-    store = StateStore(settings)
-    for row in store.list("job"):
-        if cancel.is_set():
-            break
-        if not row.get("cleanup_pending") or row.get("youtube_deleted"):
-            continue
-        txt = Path(row.get("txt", ""))
-        if not file_ok(txt, row.get("txt_hash", "")):
-            log("[!] No se puede completar la limpieza: falta el TXT íntegro de esta clase.")
-            continue
-        try:
-            # Reuse the normal completion path: it never reuploads a verified TXT.
-            result, _ = run_pipeline(
-                "",
-                "",
-                row.get("display_name", row.get("name", "Clase")),
-                settings,
-                log,
-                lambda _: None,
-                cancel,
-                job_key=row["id"],
-            )
-            if (
-                result
-                and not store.get("job", row["id"]).get("cleanup_pending")
-                and row.get("course_id")
-            ):
-                from zoom2txt.blackboard.registry import Registry
-
-                Registry(settings).mark_done(
-                    row["course_id"],
-                    row["meeting_id"],
-                    row.get("display_name", row.get("name", "Clase")),
-                    result,
-                )
-        except Exception as exc:
-            log("[!] Limpieza pendiente: " + redact(exc))
+    """La edición Gemini no deja videos en YouTube: no hay limpieza remota."""
+    del settings, log, cancel

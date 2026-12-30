@@ -217,6 +217,7 @@ class UploadRecoveryTests(unittest.TestCase):
             find_existing_upload(api, TITLE, KEY, threading.Event())
         self.assertEqual(api.playlistItems.return_value.list.call_count, 2)
 
+    @unittest.skip("Edición Gemini: flujo de YouTube no incluido (ver test_gemini_engine.py)")
     def test_unknown_completed_upload_links_id_and_only_gets_captions(self):
         store = StateStore(self.s)
         store.put("job", KEY, status="upload_unknown", name=TITLE, display_name=TITLE)
@@ -247,6 +248,7 @@ class UploadRecoveryTests(unittest.TestCase):
         captions.assert_called_once()
         self.assertEqual(len(WorkLedger(self.s, store).daily()["jobs"]), 6)
 
+    @unittest.skip("Edición Gemini: flujo de YouTube no incluido (ver test_gemini_engine.py)")
     def test_unmatched_unknown_upload_never_reuploads(self):
         store = StateStore(self.s)
         store.put("job", KEY, status="upload_unknown", name=TITLE)
@@ -268,6 +270,7 @@ class UploadRecoveryTests(unittest.TestCase):
         upload.assert_not_called()
         self.assertEqual(store.get("job", KEY)["status"], "upload_unknown")
 
+    @unittest.skip("Edición Gemini: flujo de YouTube no incluido (ver test_gemini_engine.py)")
     def test_auth_failure_does_not_download_or_spend_daily_slot(self):
         with (
             patch.object(
@@ -291,6 +294,7 @@ class UploadRecoveryTests(unittest.TestCase):
         download.assert_not_called()
         self.assertFalse(WorkLedger(self.s).daily()["jobs"])
 
+    @unittest.skip("Edición Gemini: flujo de YouTube no incluido (ver test_gemini_engine.py)")
     def test_existing_resumable_session_does_not_spend_new_daily_slot(self):
         store = StateStore(self.s)
         mp4 = self.media()
@@ -355,6 +359,7 @@ class UploadRecoveryTests(unittest.TestCase):
         run.assert_called_once()
         self.assertEqual(results, [(0, 1)])
 
+    @unittest.skip("Edición Gemini: flujo de YouTube no incluido (ver test_gemini_engine.py)")
     def test_failed_server_video_is_not_reuploaded_or_waited_forever(self):
         store = StateStore(self.s)
         store.put("job", KEY, status="uploaded", name=TITLE, video_id=VIDEO)
@@ -382,6 +387,7 @@ class UploadRecoveryTests(unittest.TestCase):
         captions.assert_not_called()
         self.assertEqual(store.get("job", KEY)["video_id"], VIDEO)
 
+    @unittest.skip("Edición Gemini: flujo de YouTube no incluido (ver test_gemini_engine.py)")
     def test_id_is_durable_before_upload_session_is_cleared(self):
         store = StateStore(self.s)
         mp4 = self.media()

@@ -5,8 +5,9 @@ from __future__ import annotations
 import re
 import shutil
 import tempfile
+import time
 from dataclasses import asdict, dataclass
-from datetime import UTC, date, datetime
+from datetime import date, datetime
 from pathlib import Path
 
 from zoom2txt.ai_models import model_label
@@ -15,7 +16,21 @@ from zoom2txt.download.zoom_downloader import yt_dlp_path
 from zoom2txt.processes import run_process
 from zoom2txt.security import redact
 from zoom2txt.storage import StateStore
-from zoom2txt.transcription.js_runtime import deno_path
+
+HEALTH_ORDER = (
+    "accounts",
+    "blackboard",
+    "youtube",
+    "gemini_quota",
+    "engines",
+    "videos",
+    "transcripts",
+    "materials",
+    "disk",
+    "database",
+    "drive",
+    "ai_assistant",
+)
 
 
 @dataclass(frozen=True)
@@ -29,8 +44,12 @@ class HealthResult:
     def public(self) -> dict:
         value = asdict(self)
         home = str(Path.home())
-        value["summary"] = redact(value["summary"]).replace(home, "%USERPROFILE%")
-        value["detail"] = redact(value["detail"]).replace(home, "%USERPROFILE%")
+        pattern = re.compile(re.escape(home), re.I) if home else None
+        for field in ("summary", "detail"):
+            text = redact(value[field])
+            if pattern is not None:
+                text = pattern.sub("%USERPROFILE%", text)
+            value[field] = text
         return value
 
 
@@ -61,9 +80,9 @@ def quick_health(settings: Settings) -> list[HealthResult]:
         missing = credentials_status(settings)
         if missing:
             labels = {
+                "blackboard": "dirección de Blackboard",
                 "zoom": "cuenta o contraseña de Zoom",
-                "client_secrets": "credencial de escritorio de Google",
-                "token": "autorización de YouTube",
+                "gemini": "clave de Gemini",
             }
             detail = ", ".join(labels.get(item, item) for item in missing)
             results.append(
@@ -119,24 +138,31 @@ def quick_health(settings: Settings) -> list[HealthResult]:
             HealthResult("disk", "Espacio en disco", "error", "No se pudo medir", str(exc))
         )
 
+    from zoom2txt.transcription.gemini_engine import ffmpeg_path
+
+    converter = ffmpeg_path()
     extractor = yt_dlp_path()
-    runtime = deno_path()
-    missing_engine = []
-    if not extractor or not Path(extractor).is_file():
-        missing_engine.append("yt-dlp")
-    if not runtime or not Path(runtime).is_file():
-        missing_engine.append("Deno")
-    results.append(
-        HealthResult(
+    if not converter:
+        engines = HealthResult(
             "engines",
             "Motores de procesamiento",
-            "error" if missing_engine else "ok",
-            "Falta " + " y ".join(missing_engine)
-            if missing_engine
-            else "yt-dlp y Deno están disponibles",
-            "Vuelve a extraer los tres archivos del ZIP." if missing_engine else "",
+            "error",
+            "Falta ffmpeg (prepara el audio para Gemini)",
+            "Vuelve a extraer el ZIP completo: ffmpeg.exe debe estar junto a Zoom2TXT Gemini.",
         )
-    )
+    elif not extractor or not Path(extractor).is_file():
+        engines = HealthResult(
+            "engines",
+            "Motores de procesamiento",
+            "warning",
+            "ffmpeg disponible; falta yt-dlp (solo para el reproductor antiguo de Zoom)",
+            "Las grabaciones del reproductor nuevo se descargan sin yt-dlp.",
+        )
+    else:
+        engines = HealthResult(
+            "engines", "Motores de procesamiento", "ok", "ffmpeg y yt-dlp están disponibles"
+        )
+    results.append(engines)
 
     try:
         StateStore(settings).list("job")
@@ -205,27 +231,23 @@ def full_health(settings: Settings, cancelled=lambda: False) -> list[HealthResul
     if cancelled():
         return results
 
-    extractor = yt_dlp_path()
-    runtime = deno_path()
-    if extractor and Path(extractor).is_file() and runtime and Path(runtime).is_file():
+    from zoom2txt.transcription.gemini_engine import ffmpeg_path
+
+    converter = ffmpeg_path()
+    if converter and by_key.get("engines") and by_key["engines"].status != "error":
         try:
-            ytdlp = run_process([extractor, "--version"], timeout=20)
-            deno = run_process([str(runtime), "--version"], timeout=20)
-            if ytdlp.returncode or deno.returncode:
-                raise RuntimeError("uno de los motores no respondió correctamente")
-            yt_version = ytdlp.stdout.decode("utf-8", "replace").strip().splitlines()[0]
-            deno_version = deno.stdout.decode("utf-8", "replace").strip().splitlines()[0]
-            released = _version_date(yt_version)
-            age = (datetime.now(UTC).date() - released).days if released else None
-            stale = age is not None and age > 120
+            probe = run_process([converter, "-hide_banner", "-version"], timeout=20)
+            if probe.returncode:
+                raise RuntimeError("ffmpeg no respondió correctamente")
+            ff_version = probe.stdout.decode("utf-8", "replace").strip().splitlines()[0]
+            ff_version = " ".join(ff_version.split()[:3])
+            previous = by_key["engines"]
             by_key["engines"] = HealthResult(
                 "engines",
                 "Motores de procesamiento",
-                "warning" if stale else "ok",
-                f"yt-dlp {yt_version} · {deno_version}",
-                "yt-dlp tiene más de 120 días; instala un paquete oficial actualizado."
-                if stale
-                else "Versiones ejecutables verificadas localmente.",
+                previous.status,
+                ff_version + (" · yt-dlp disponible" if previous.status == "ok" else ""),
+                previous.detail or "Ejecutable verificado localmente.",
             )
         except Exception as exc:  # noqa: BLE001 — subprocess/runtime boundary
             by_key["engines"] = HealthResult(
@@ -273,36 +295,90 @@ def full_health(settings: Settings, cancelled=lambda: False) -> list[HealthResul
     if cancelled():
         return list(by_key.values())
     try:
-        from zoom2txt.config import CLIENT_SECRETS_FILE, TOKEN_FILE
-        from zoom2txt.transcription.youtube_engine import get_authenticated_service
+        from zoom2txt.config import load_gemini_api_key
+        from zoom2txt.transcription.gemini_engine import MODEL
 
-        get_authenticated_service(CLIENT_SECRETS_FILE, TOKEN_FILE)
-        by_key["youtube"] = HealthResult(
-            "youtube", "YouTube", "ok", "Autorización disponible para la app"
-        )
-    except Exception as exc:  # noqa: BLE001 — OAuth backend boundary
+        key = load_gemini_api_key()
+        if not key:
+            raise RuntimeError("Agrega tu clave en Ajustes → Asistente IA.")
+        from google import genai
+
+        client = genai.Client(api_key=key, http_options={"api_version": "v1beta", "timeout": 30_000})
+        info = client.models.get(model=MODEL)
         by_key["youtube"] = HealthResult(
             "youtube",
-            "YouTube",
+            "Gemini Transcribe",
+            "ok",
+            "Clave válida y modelo de transcripción disponible",
+            str(getattr(info, "display_name", "") or MODEL),
+        )
+    except Exception as exc:  # noqa: BLE001 — API boundary
+        by_key["youtube"] = HealthResult(
+            "youtube",
+            "Gemini Transcribe",
             "error",
-            "La autorización necesita atención",
-            str(exc),
+            "La clave de Gemini necesita atención",
+            redact(str(exc))[:300],
         )
 
-    order = [
-        "accounts",
-        "blackboard",
-        "youtube",
-        "engines",
-        "videos",
-        "transcripts",
-        "materials",
-        "disk",
-        "database",
-        "drive",
-        "ai_assistant",
-    ]
-    return [by_key[key] for key in order if key in by_key]
+    try:
+        from zoom2txt.ai_models import next_pacific_midnight
+        from zoom2txt.transcription import gemini_engine
+        from zoom2txt.workflow import LOCAL_ZONE
+
+        now = time.time()
+        store = StateStore(settings)
+        exhausted = gemini_engine.exhausted_models(store, now=now)
+        if gemini_engine.MODEL in exhausted:
+            resume_at = gemini_engine.quota_resume_time(store, use_fallback=False, now=now)
+            if resume_at <= now:
+                resume_at = next_pacific_midnight(now) + gemini_engine.QUOTA_RENEW_BUFFER_SECONDS
+            hhmm = datetime.fromtimestamp(resume_at, LOCAL_ZONE).strftime("%H:%M")
+            fallback_active = bool(getattr(settings, "transcribe_fallback", True))
+            next_fallback = (
+                next((m for m in gemini_engine.FALLBACK_MODELS if m not in exhausted), None)
+                if fallback_active
+                else None
+            )
+            auto_resume = bool(getattr(settings, "auto_resume_quota", True))
+            if next_fallback:
+                fb_label = gemini_engine.MODEL_LABELS.get(next_fallback, next_fallback)
+                detail = f"Mientras tanto se usa {fb_label}"
+            elif auto_resume:
+                detail = "La tanda se retoma sola si la app está abierta"
+            else:
+                detail = (
+                    "Reanudación automática desactivada; pulsa «Continuar pendientes» "
+                    "cuando se renueve"
+                )
+            model_name = gemini_engine.MODEL_LABELS.get(
+                gemini_engine.MODEL, gemini_engine.MODEL
+            )
+            by_key["gemini_quota"] = HealthResult(
+                "gemini_quota",
+                "Cuota de Gemini",
+                "warning",
+                f"{model_name} agotó la cuota de hoy · se renueva a las {hhmm} (Lima)",
+                detail,
+            )
+        else:
+            by_key["gemini_quota"] = HealthResult(
+                "gemini_quota",
+                "Cuota de Gemini",
+                "ok",
+                "Cuota diaria disponible",
+                "Cuota diaria de Google AI Studio; se renueva a medianoche del Pacífico (~03:00 de Lima)",
+            )
+    except Exception as exc:  # noqa: BLE001 — local quota state/import boundary
+        by_key["gemini_quota"] = HealthResult(
+            "gemini_quota",
+            "Cuota de Gemini",
+            "warning",
+            "No se pudo comprobar ahora",
+            redact(str(exc))[:300],
+        )
+
+    return [by_key[key] for key in HEALTH_ORDER if key in by_key]
 
 
 def pipeline_blockers(settings: Settings) -> list[HealthResult]:

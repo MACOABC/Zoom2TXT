@@ -83,13 +83,31 @@ def redact(message) -> str:
     text = re.sub(r"bot\d+:[A-Za-z0-9_-]+", "bot[OCULTO]", text)
     text = re.sub(r"\bAIza[A-Za-z0-9_-]{20,}\b", "AIza[OCULTO]", text)
     text = re.sub(r"\b[A-Za-z0-9_.+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", "[correo]", text)
+    text = re.sub(r"(?im)^([ \t]*(?:set-)?cookie:)[ \t]*\S[^\r\n]*", r"\1 [OCULTO]", text)
+    text = re.sub(
+        r"(?i)\b((?:BbRouter|JSESSIONID|s_session_id|_zm_ssid|_zm_page_auth|zm_aid|zm_haid)=)[^\s;]+",
+        r"\1[OCULTO]",
+        text,
+    )
+    text = re.sub(
+        r"""(?i)\bauthorization["']?[ \t]*[:=][ \t]*["']?(?:[A-Za-z][A-Za-z0-9._-]*[ \t]+)?[^\s,;<>'"]+""",
+        "Authorization: [OCULTO]",
+        text,
+    )
+    text = re.sub(
+        r"""(?i)(zoom\.us/rec/(?:play|share|download)/)[^?#\s"'<>]+""",
+        r"\1[OCULTO]",
+        text,
+    )
     text = re.sub(
         r'(?i)((?:access_token|refresh_token|id_token|client_secret|password|oauth_signature|authorization|cookie|scid|xsrf|gemini_api_key|api_key|x-goog-api-key)["\s:=]+)[^\s,;<>]+',
         r"\1[OCULTO]",
         text,
     )
     text = re.sub(
-        r"([?&](?:pwd|passcode|token|signature|auth|scid|upload_id|key)=)[^&\s]+",
+        r"([?&](?:pwd|passcode|token|signature|auth|scid|upload_id|key|"
+        r"policy|key-pair-id|sig|lti_scid|zak|tk|_x_zm_rtaid|_x_zm_rhtaid|"
+        r"x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature)=)[^&\s]+",
         r"\1[OCULTO]",
         text,
         flags=re.I,

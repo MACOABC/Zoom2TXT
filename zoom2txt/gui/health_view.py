@@ -119,7 +119,7 @@ class HealthView(QWidget):
         footer = QHBoxLayout()
         footer.setSpacing(8)
         note = QLabel(
-            "La comprobación no descarga clases ni crea videos en YouTube. El informe nunca incluye contraseñas, cookies ni tokens."
+            "La comprobación no descarga clases ni gasta cuota de transcripción. El informe nunca incluye contraseñas, cookies ni claves."
         )
         note.setObjectName("faint")
         note.setWordWrap(True)
@@ -141,7 +141,7 @@ class HealthView(QWidget):
         names = (
             "Cuentas",
             "Blackboard",
-            "YouTube",
+            "Gemini Transcribe",
             "Motores de procesamiento",
             "Carpetas y espacio",
             "Historial local",
@@ -161,7 +161,7 @@ class HealthView(QWidget):
         self.export_button.setEnabled(False)
         self.headline.setText("Revisando el entorno")
         self.description.setText(
-            "Primero se validan los archivos locales; después, las sesiones de Blackboard y YouTube."
+            "Primero se validan los archivos locales; después, la sesión de Blackboard y la clave de Gemini."
         )
         self._worker = HealthWorker(self.settings, self)
         self._worker.loaded.connect(self._loaded)

@@ -1,7 +1,9 @@
 """Regression tests: synthetic data only; live HTTP forbidden."""
 
+import ipaddress
 import json
 import os
+import socket
 import tempfile
 import threading
 import unittest
@@ -13,9 +15,192 @@ from unittest.mock import MagicMock, Mock, patch
 _session = tempfile.TemporaryDirectory(prefix="zoom2txt-tests-")
 os.environ["ZOOM2TXT_DATA_DIR"] = _session.name
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
+os.environ.pop("GEMINI_API_KEY", None)
+os.environ.pop("GOOGLE_API_KEY", None)
 
-import httplib2
-import requests
+
+def _is_guard_wrapper(obj) -> bool:
+    return getattr(obj, "_zoom2txt_guard", False) is True
+
+
+def _resolve_network_attempts() -> list[str]:
+    socket_cls = getattr(socket, "socket", None)
+    for obj in (
+        getattr(socket, "getaddrinfo", None),
+        getattr(socket, "gethostbyname", None),
+        getattr(socket, "gethostbyname_ex", None),
+        getattr(socket_cls, "connect", None),
+        getattr(socket_cls, "connect_ex", None),
+    ):
+        if _is_guard_wrapper(obj):
+            record = getattr(obj, "_zoom2txt_record", None)
+            if isinstance(record, list):
+                return record
+    existing = globals().get("NETWORK_ATTEMPTS")
+    if isinstance(existing, list):
+        return existing
+    return []
+
+
+NETWORK_ATTEMPTS: list[str] = _resolve_network_attempts()
+
+
+def _host_label(host) -> str:
+    if isinstance(host, bytes | bytearray):
+        return host.decode("ascii", errors="backslashreplace")
+    return str(host)
+
+
+def _normalize_host(host):
+    if isinstance(host, bytes | bytearray):
+        return host.decode("ascii", errors="ignore")
+    return host
+
+
+def is_local_host(host) -> bool:
+    if host is None:
+        return True
+    if isinstance(host, str):
+        if not host:
+            return True
+    elif isinstance(host, bytes | bytearray):
+        if not host:
+            return True
+        host = _normalize_host(host)
+    if isinstance(host, str) and host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except (TypeError, ValueError):
+        return False
+
+
+def make_guarded_getaddrinfo(original, record):
+    def guarded_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+        if not is_local_host(host):
+            label = _host_label(host)
+            record.append(f"getaddrinfo {label}")
+            raise AssertionError(f"LIVE NETWORK FORBIDDEN: getaddrinfo {label}")
+        return original(_normalize_host(host), port, family, type, proto, flags)
+
+    guarded_getaddrinfo._zoom2txt_guard = True
+    guarded_getaddrinfo._zoom2txt_record = record
+    return guarded_getaddrinfo
+
+
+def make_guarded_resolver(original, record):
+    name = getattr(original, "__name__", "resolver")
+
+    def guarded_resolver(host, *args, **kwargs):
+        if not is_local_host(host):
+            label = _host_label(host)
+            record.append(f"{name} {label}")
+            raise AssertionError(f"LIVE NETWORK FORBIDDEN: {name} {label}")
+        return original(_normalize_host(host), *args, **kwargs)
+
+    guarded_resolver._zoom2txt_guard = True
+    guarded_resolver._zoom2txt_record = record
+    return guarded_resolver
+
+
+def make_guarded_connect(original, record):
+    def guarded_connect(sock, address):
+        family = getattr(sock, "family", None)
+        if family in (socket.AF_INET, socket.AF_INET6) and isinstance(address, tuple) and address:
+            host = address[0]
+            if not is_local_host(host):
+                label = _host_label(host)
+                record.append(f"connect {label}")
+                raise AssertionError(f"LIVE NETWORK FORBIDDEN: connect {label}")
+            normalized = _normalize_host(host)
+            if normalized is not host:
+                address = (normalized, *address[1:])
+        return original(sock, address)
+
+    guarded_connect._zoom2txt_guard = True
+    guarded_connect._zoom2txt_record = record
+    return guarded_connect
+
+
+def _forbid_http(name: str, message: str, record: list[str] | None = None):
+    target = NETWORK_ATTEMPTS if record is None else record
+
+    def guarded_http(*_args, **_kwargs):
+        target.append(name)
+        raise AssertionError(message)
+
+    guarded_http._zoom2txt_guard = True
+    guarded_http._zoom2txt_record = target
+    return guarded_http
+
+
+_SOCKET_GUARD_INSTALLED = False
+
+
+def _install_socket_guard() -> None:
+    global _SOCKET_GUARD_INSTALLED
+    if _SOCKET_GUARD_INSTALLED:
+        return
+    if not _is_guard_wrapper(socket.getaddrinfo):
+        socket.getaddrinfo = make_guarded_getaddrinfo(socket.getaddrinfo, NETWORK_ATTEMPTS)
+    if not _is_guard_wrapper(socket.gethostbyname):
+        socket.gethostbyname = make_guarded_resolver(socket.gethostbyname, NETWORK_ATTEMPTS)
+    if not _is_guard_wrapper(socket.gethostbyname_ex):
+        socket.gethostbyname_ex = make_guarded_resolver(socket.gethostbyname_ex, NETWORK_ATTEMPTS)
+    if not _is_guard_wrapper(socket.socket.connect):
+        socket.socket.connect = make_guarded_connect(socket.socket.connect, NETWORK_ATTEMPTS)
+    if not _is_guard_wrapper(socket.socket.connect_ex):
+        socket.socket.connect_ex = make_guarded_connect(socket.socket.connect_ex, NETWORK_ATTEMPTS)
+    _SOCKET_GUARD_INSTALLED = True
+
+
+_install_socket_guard()
+
+with patch("socket.has_ipv6", False):
+    try:
+        import httpx
+    except ImportError:
+        httpx = None
+
+if httpx is not None:
+    if not _is_guard_wrapper(httpx.Client.send):
+        patch.object(
+            httpx.Client,
+            "send",
+            _forbid_http("httpx", "LIVE HTTP FORBIDDEN", NETWORK_ATTEMPTS),
+        ).start()
+    if not _is_guard_wrapper(httpx.AsyncClient.send):
+        patch.object(
+            httpx.AsyncClient,
+            "send",
+            _forbid_http("httpx", "LIVE HTTP FORBIDDEN", NETWORK_ATTEMPTS),
+        ).start()
+
+
+def check_network_attempts() -> None:
+    if NETWORK_ATTEMPTS:
+        attempts = list(NETWORK_ATTEMPTS)
+        NETWORK_ATTEMPTS.clear()
+        raise AssertionError("Una prueba intentó usar la red: " + ", ".join(attempts))
+
+
+with patch("socket.has_ipv6", False):
+    import httplib2
+    import requests
+
+if not _is_guard_wrapper(requests.sessions.Session.request):
+    patch.object(
+        requests.sessions.Session,
+        "request",
+        _forbid_http("requests", "LIVE HTTP FORBIDDEN", NETWORK_ATTEMPTS),
+    ).start()
+if not _is_guard_wrapper(httplib2.Http.request):
+    patch.object(
+        httplib2.Http,
+        "request",
+        _forbid_http("httplib2", "LIVE GOOGLE HTTP FORBIDDEN", NETWORK_ATTEMPTS),
+    ).start()
+
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from zoom2txt import config, security
@@ -58,12 +243,12 @@ class HardeningTests(unittest.TestCase):
             patch.object(
                 requests.sessions.Session,
                 "request",
-                side_effect=AssertionError("LIVE HTTP FORBIDDEN"),
+                side_effect=_forbid_http("requests", "LIVE HTTP FORBIDDEN"),
             ),
             patch.object(
                 httplib2.Http,
                 "request",
-                side_effect=AssertionError("LIVE GOOGLE HTTP FORBIDDEN"),
+                side_effect=_forbid_http("httplib2", "LIVE GOOGLE HTTP FORBIDDEN"),
             ),
         ]
         for p in self.patches:
@@ -73,6 +258,7 @@ class HardeningTests(unittest.TestCase):
         for p in reversed(self.patches):
             p.stop()
         self.temp.cleanup()
+        check_network_attempts()
 
     def test_settings_json_shapes(self):
         for value in (
@@ -407,6 +593,7 @@ Repite.
         }
         return video, youtube
 
+    @unittest.skip("Edición Gemini: flujo de YouTube no incluido (ver test_gemini_engine.py)")
     def test_resume_waiting_does_not_reupload(self):
         video, youtube = self._pipeline_stubs()
         target = self.s.transcripts_dir / "result.txt"
@@ -431,6 +618,7 @@ Repite.
             self.assertEqual(dl.call_count, 1)
             self.assertEqual(up.call_count, 1)
 
+    @unittest.skip("Edición Gemini: flujo de YouTube no incluido (ver test_gemini_engine.py)")
     def test_unknown_upload_cannot_repeat(self):
         video, youtube = self._pipeline_stubs()
         with (

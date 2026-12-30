@@ -119,13 +119,19 @@ class BacklogView(QWidget):
         self.policy.setText(
             f"Puedes iniciar {daily['remaining']} clases nuevas hoy. El contador se renueva el "
             f"{daily['next_day']} a las 00:00 (Lima). Reintentar una clase iniciada hoy no ocupa otro lugar; "
-            "las que ya están en YouTube pueden seguir transcribiéndose. Es un límite de la app, no la cuota de Google."
+            "una clase con tramos ya transcritos continúa sin ocupar otro lugar. Es un límite de la app para cuidar la cuota gratuita de Gemini."
         )
+        from zoom2txt.core.pipeline import has_partial_transcription
+
         monday = weeks.parse_start(self.settings.term_start)
         rows = []
         for item in pending:
             job = ledger.store.get("job", item["id"])
-            if job.get("video_id"):
+            if job.get("status") == "transcribing" or has_partial_transcription(
+                self.settings, item["id"]
+            ):
+                status = "Tramos guardados · reanudable"
+            elif job.get("video_id"):
                 status = "Subida · por completar"
             elif item["id"] in daily["jobs"]:
                 status = "Iniciada hoy · reintentable"

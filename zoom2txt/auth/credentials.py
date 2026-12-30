@@ -7,13 +7,14 @@ Secret Service/KWallet en Linux) para el usuario actual.
 
 from __future__ import annotations
 
-import keyring
+import keyring  # noqa: F401 — conservado para compatibilidad con parches de prueba
 from keyring.errors import KeyringError
 
-from zoom2txt import APP_NAME
+from zoom2txt import CLASSIC_APP_NAME
 from zoom2txt.security import secure_keyring
 
-_SERVICE = APP_NAME
+# Mismo almacén que la edición clásica: la contraseña del campus se guarda una vez.
+_SERVICE = CLASSIC_APP_NAME
 
 
 def _blackboard_key(base_url, user):
@@ -55,6 +56,6 @@ def get_zoom_password(user: str) -> str | None:
 
 def delete_zoom_password(user: str) -> None:
     try:
-        keyring.delete_password(_SERVICE, user)
-    except KeyringError:
+        secure_keyring().delete_password(_SERVICE, user)
+    except (KeyringError, RuntimeError):
         pass

@@ -9,6 +9,7 @@ en la PC solo se guarda y se busca el texto.
 from __future__ import annotations
 
 import html
+import os
 import re
 import time
 from collections.abc import Callable
@@ -46,7 +47,13 @@ from PySide6.QtWidgets import (
 
 from zoom2txt import study
 from zoom2txt.ai_models import AUTO_MODEL, model_label
-from zoom2txt.config import AI_STUDIO_APIKEY_URL, Settings, save_gemini_api_key
+from zoom2txt.config import (
+    AI_STUDIO_APIKEY_URL,
+    Settings,
+    load_gemini_api_key,
+    save_gemini_api_key,
+    stored_gemini_api_key,
+)
 from zoom2txt.gui import lucide, style, widgets
 from zoom2txt.gui.workers import (
     GeminiConnectionTestWorker,
@@ -389,6 +396,16 @@ class ApiKeyGuideDialog(QDialog):
         lay.addLayout(btn_row)
 
 
+def _clear_quota_if_key_changed(settings: Settings, before: str, after: str) -> None:
+    if after and after != before:
+        try:
+            from zoom2txt.transcription import gemini_engine
+
+            gemini_engine.clear_exhausted(StateStore(settings))
+        except Exception:  # noqa: BLE001, S110 — limpiar cuota no debe impedir guardar
+            pass
+
+
 class ApiKeyConfigDialog(QDialog):
     """Clave de Gemini, comprobación de conexión y preferencias de búsqueda."""
 
@@ -399,6 +416,8 @@ class ApiKeyConfigDialog(QDialog):
         self.setWindowTitle("Configuración de IA")
         self.setMinimumWidth(540)
         self._test_worker: GeminiConnectionTestWorker | None = None
+        self._pending_done_result: int | None = None
+        self._connected_workers: set[int] = set()
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(22, 20, 22, 18)
@@ -418,9 +437,15 @@ class ApiKeyConfigDialog(QDialog):
 
         form = QFormLayout()
         form.setSpacing(10)
-        self.key_edit = QLineEdit(self.settings.gemini_api_key)
+        stored_key = stored_gemini_api_key()
+        env_key = os.environ.get("GEMINI_API_KEY", "").strip()
+        self.key_edit = QLineEdit(stored_key)
         self.key_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.key_edit.setPlaceholderText("Pega aquí tu clave de Google AI Studio")
+        self.key_edit.setPlaceholderText(
+            "Se usará GEMINI_API_KEY de este equipo (no se copia a disco)"
+            if not stored_key and env_key
+            else "Pega aquí tu clave de Google AI Studio"
+        )
         form.addRow("GEMINI_API_KEY", self.key_edit)
         self.semantic_chk = QCheckBox("Búsqueda semántica (embeddings) además de la búsqueda por palabras")
         self.semantic_chk.setToolTip(
@@ -459,6 +484,7 @@ class ApiKeyConfigDialog(QDialog):
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
         )
+        self._buttons = buttons
         save = buttons.button(QDialogButtonBox.StandardButton.Save)
         save.setText("Guardar")
         save.setProperty("variant", "primary")
@@ -480,7 +506,9 @@ class ApiKeyConfigDialog(QDialog):
             self.usage_lbl.setText("")
 
     def _test_connection(self) -> None:
-        key = self.key_edit.text().strip()
+        if self._test_worker and self._test_worker.isRunning():
+            return
+        key = self.key_edit.text().strip() or load_gemini_api_key()
         if not key:
             self.status.show_message("Ingresa una clave antes de probar.", "warning")
             return
@@ -498,17 +526,64 @@ class ApiKeyConfigDialog(QDialog):
         self._refresh_usage()
 
     def _save_and_accept(self) -> None:
-        key = self.key_edit.text().strip()
-        self.settings.gemini_api_key = key
-        save_gemini_api_key(key)
+        tecleada = self.key_edit.text().strip()
+        anterior = stored_gemini_api_key()
+        anterior_efectiva = load_gemini_api_key()
+        if tecleada != anterior:
+            try:
+                save_gemini_api_key(tecleada)
+            except RuntimeError as exc:
+                self.status.show_message(str(exc), "error")
+                QMessageBox.warning(self, "No se pudo guardar la clave", str(exc))
+                return
+        nueva_efectiva = tecleada or load_gemini_api_key()
+        self.settings.gemini_api_key = nueva_efectiva
         self.settings.use_semantic_embeddings = self.semantic_chk.isChecked()
         self.settings.save()
+        _clear_quota_if_key_changed(self.settings, anterior_efectiva, nueva_efectiva)
         self.accept()
 
+    def _running_test_workers(self) -> list[GeminiConnectionTestWorker]:
+        running: list[GeminiConnectionTestWorker] = []
+        seen: set[int] = set()
+        if self._test_worker is not None and self._test_worker.isRunning():
+            running.append(self._test_worker)
+            seen.add(id(self._test_worker))
+        for worker in self.findChildren(GeminiConnectionTestWorker):
+            if worker.isRunning() and id(worker) not in seen:
+                running.append(worker)
+                seen.add(id(worker))
+        return running
+
     def done(self, result: int) -> None:
-        if self._test_worker and self._test_worker.isRunning():
-            self._test_worker.wait(1500)
-        super().done(result)
+        running = self._running_test_workers()
+        if running:
+            if self._pending_done_result is None:
+                self._pending_done_result = result
+            self.test_btn.setEnabled(False)
+            self.get_key_btn.setEnabled(False)
+            self.guide_btn.setEnabled(False)
+            self._buttons.setEnabled(False)
+            self.status.show_message("Terminando la prueba de la clave…", "info")
+            for worker in running:
+                if id(worker) not in self._connected_workers:
+                    self._connected_workers.add(id(worker))
+                    worker.finished.connect(self._finish_pending_done)
+            if not self._running_test_workers():
+                self._finish_pending_done()
+            return
+        self._pending_done_result = None
+        QDialog.done(self, result)
+
+    def _finish_pending_done(self) -> None:
+        if self._pending_done_result is None:
+            return
+        if self._running_test_workers():
+            return
+        result = self._pending_done_result
+        self._pending_done_result = None
+        self._connected_workers.clear()
+        QDialog.done(self, result)
 
 
 class SourcePeekDialog(QDialog):
@@ -1000,7 +1075,7 @@ class AssistantView(QWidget):
         self.rescan_btn = QPushButton("Re-escanear TXT", self)
         self.rescan_btn.clicked.connect(self.sync_transcripts)
         self.rescan_btn.hide()
-        self.api_key_edit = QLineEdit(self.settings.gemini_api_key, self)
+        self.api_key_edit = QLineEdit(stored_gemini_api_key(), self)
         self.api_key_edit.hide()
         self.api_key_edit.editingFinished.connect(self._save_inline_api_key)
         self.test_api_btn = QPushButton("Probar conexión", self)
@@ -1287,7 +1362,7 @@ class AssistantView(QWidget):
     # ── Ciclo de vida y sincronización ────────────────────────────
     def refresh(self) -> None:
         """Actualiza cursos, fuentes y conversación; sincroniza lo nuevo en segundo plano."""
-        self.api_key_edit.setText(self.settings.gemini_api_key)
+        self.api_key_edit.setText(stored_gemini_api_key())
         self._fill_models()
         self.semantic_chk.setChecked(self.settings.use_semantic_embeddings)
         self._update_api_status_btn()
@@ -1744,10 +1819,19 @@ class AssistantView(QWidget):
 
     # ── Configuración ─────────────────────────────────────────────
     def _save_inline_api_key(self) -> None:
-        key = self.api_key_edit.text().strip()
-        if key != self.settings.gemini_api_key:
-            self.settings.gemini_api_key = key
-            save_gemini_api_key(key)
+        tecleada = self.api_key_edit.text().strip()
+        anterior = stored_gemini_api_key()
+        anterior_efectiva = load_gemini_api_key()
+        if tecleada != anterior:
+            try:
+                save_gemini_api_key(tecleada)
+            except RuntimeError as exc:
+                self._set_status(str(exc))
+                QMessageBox.warning(self, "No se pudo guardar la clave", str(exc))
+                return
+        nueva_efectiva = tecleada or load_gemini_api_key()
+        self.settings.gemini_api_key = nueva_efectiva
+        _clear_quota_if_key_changed(self.settings, anterior_efectiva, nueva_efectiva)
 
     def _on_model_changed(self) -> None:
         model = self.model_combo.currentData()
@@ -1786,7 +1870,7 @@ class AssistantView(QWidget):
     def _open_api_settings_dialog(self) -> None:
         dlg = ApiKeyConfigDialog(self.settings, self, self.engine)
         if dlg.exec() == QDialog.DialogCode.Accepted:
-            self.api_key_edit.setText(self.settings.gemini_api_key)
+            self.api_key_edit.setText(stored_gemini_api_key())
             self.semantic_chk.setChecked(self.settings.use_semantic_embeddings)
             self._update_api_status_btn()
             self._fill_models()
@@ -1828,7 +1912,7 @@ class AssistantView(QWidget):
         if self.test_worker and self.test_worker.isRunning():
             return
         self._save_inline_api_key()
-        key = self.api_key_edit.text().strip()
+        key = self.api_key_edit.text().strip() or load_gemini_api_key()
         self.test_api_btn.setEnabled(False)
         self.test_worker = GeminiConnectionTestWorker(key, self.model_combo.currentData(), self)
         self.test_worker.finished_test.connect(self._on_test_api_finished)

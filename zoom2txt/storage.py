@@ -10,7 +10,7 @@ import sqlite3
 import tempfile
 import threading
 import time
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 
 
@@ -459,8 +459,8 @@ class StateStore:
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             db.execute(
-                "UPDATE knowledge_sources SET is_active = ? WHERE id = ?",
-                (1 if is_active else 0, int(source_id)),
+                "UPDATE knowledge_sources SET is_active = ? WHERE id = ? AND (namespace = ? OR namespace = '')",
+                (1 if is_active else 0, int(source_id), self.namespace),
             )
 
     def set_sources_active(self, states: dict[int, bool]) -> None:
@@ -470,19 +470,27 @@ class StateStore:
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             db.executemany(
-                "UPDATE knowledge_sources SET is_active = ? WHERE id = ?",
-                [(1 if active else 0, int(sid)) for sid, active in states.items()],
+                "UPDATE knowledge_sources SET is_active = ? WHERE id = ? AND (namespace = ? OR namespace = '')",
+                [(1 if active else 0, int(sid), self.namespace) for sid, active in states.items()],
             )
 
-    def delete_knowledge_source(self, source_id: int) -> None:
+    def delete_knowledge_source(self, source_id: int) -> bool:
         """Quita una fuente del índice (no borra el archivo del disco)."""
+        sid = int(source_id)
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            db.execute("DELETE FROM knowledge_chunks WHERE source_id = ?", (int(source_id),))
-            db.execute(
+            owned = db.execute(
+                "SELECT 1 FROM knowledge_sources WHERE id = ? AND (namespace = ? OR namespace = '')",
+                (sid, self.namespace),
+            ).fetchone()
+            if not owned:
+                return False
+            db.execute("DELETE FROM knowledge_chunks WHERE source_id = ?", (sid,))
+            cur = db.execute(
                 "DELETE FROM knowledge_sources WHERE id = ? AND (namespace = ? OR namespace = '')",
-                (int(source_id), self.namespace),
+                (sid, self.namespace),
             )
+            return cur.rowcount > 0
 
     def knowledge_stats(self) -> dict:
         with self.connect() as db:
@@ -616,14 +624,22 @@ class StateStore:
                 (str(title)[:120], int(session_id), self.namespace),
             )
 
-    def delete_chat_session(self, session_id: int) -> None:
+    def delete_chat_session(self, session_id: int) -> bool:
+        sid = int(session_id)
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            db.execute("DELETE FROM chat_messages WHERE session_id = ?", (int(session_id),))
-            db.execute(
+            owned = db.execute(
+                "SELECT 1 FROM chat_sessions WHERE id = ? AND namespace = ?",
+                (sid, self.namespace),
+            ).fetchone()
+            if not owned:
+                return False
+            db.execute("DELETE FROM chat_messages WHERE session_id = ?", (sid,))
+            cur = db.execute(
                 "DELETE FROM chat_sessions WHERE id = ? AND namespace = ?",
-                (int(session_id), self.namespace),
+                (sid, self.namespace),
             )
+            return cur.rowcount > 0
 
     def append_chat_message(
         self,
@@ -636,16 +652,23 @@ class StateStore:
     ) -> int:
         from datetime import UTC, datetime
 
+        sid = int(session_id)
         now = datetime.now(UTC).isoformat()
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            owned = db.execute(
+                "SELECT 1 FROM chat_sessions WHERE id = ? AND namespace = ?",
+                (sid, self.namespace),
+            ).fetchone()
+            if not owned:
+                return 0
             cur = db.execute(
                 """
                 INSERT INTO chat_messages (session_id, role, content, citations_json, model_used, created_at, meta_json)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    int(session_id),
+                    sid,
                     str(role),
                     str(content),
                     json.dumps(citations or [], ensure_ascii=False),
@@ -655,8 +678,8 @@ class StateStore:
                 ),
             )
             db.execute(
-                "UPDATE chat_sessions SET updated_at = ? WHERE id = ?",
-                (now, int(session_id)),
+                "UPDATE chat_sessions SET updated_at = ? WHERE id = ? AND namespace = ?",
+                (now, sid, self.namespace),
             )
             return int(cur.lastrowid)
 
@@ -664,12 +687,13 @@ class StateStore:
         with self.connect() as db:
             rows = db.execute(
                 """
-                SELECT id, role, content, citations_json, model_used, created_at, meta_json
-                FROM chat_messages
-                WHERE session_id = ?
-                ORDER BY id ASC
+                SELECT m.id, m.role, m.content, m.citations_json, m.model_used, m.created_at, m.meta_json
+                FROM chat_messages m
+                JOIN chat_sessions s ON s.id = m.session_id
+                WHERE m.session_id = ? AND s.namespace = ?
+                ORDER BY m.id ASC
                 """,
-                (int(session_id),),
+                (int(session_id), self.namespace),
             ).fetchall()
         result = []
         for r in rows:
@@ -694,11 +718,111 @@ class StateStore:
             )
         return result
 
-    def delete_chat_message(self, message_id: int) -> None:
-        with self.connect() as db:
-            db.execute("DELETE FROM chat_messages WHERE id = ?", (int(message_id),))
-
-    def clear_chat_session(self, session_id: int) -> None:
+    def delete_chat_message(self, message_id: int) -> bool:
+        mid = int(message_id)
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            db.execute("DELETE FROM chat_messages WHERE session_id = ?", (int(session_id),))
+            cur = db.execute(
+                """
+                DELETE FROM chat_messages
+                WHERE id = ?
+                  AND EXISTS (
+                      SELECT 1 FROM chat_sessions s
+                      WHERE s.id = chat_messages.session_id AND s.namespace = ?
+                  )
+                """,
+                (mid, self.namespace),
+            )
+            return cur.rowcount > 0
+
+    def clear_chat_session(self, session_id: int) -> bool:
+        sid = int(session_id)
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            owned = db.execute(
+                "SELECT 1 FROM chat_sessions WHERE id = ? AND namespace = ?",
+                (sid, self.namespace),
+            ).fetchone()
+            if not owned:
+                return False
+            db.execute("DELETE FROM chat_messages WHERE session_id = ?", (sid,))
+            return True
+
+
+def resolve_course_name(
+    store,
+    course_id: str = "",
+    job_key: str = "",
+    course_name: str = "",
+) -> str:
+    """Resuelve el nombre legible de un curso desde ``course_name`` o el almacén local.
+
+    Consulta en orden: ``course_name`` explícito, ``course[course_id]['name']``,
+    ``catalog[job_key]['course_name']``, ``meta['current_courses']['choices']``,
+    entradas de ``catalog`` para el mismo ``course_id`` y cursos RAG registrados.
+    Devuelve ``""`` si no encuentra un nombre legible (sin caer al ``course_id``).
+    """
+    direct = str(course_name or "").strip()
+    if direct:
+        return direct
+    if store is None:
+        return ""
+
+    cid = str(course_id or "").strip()
+    key = str(job_key or "").strip()
+    has_cid = bool(cid) and cid != "_sin_curso"
+
+    getter = getattr(store, "get", None)
+    if callable(getter):
+        if has_cid:
+            with suppress(Exception):
+                course_row = getter("course", cid)
+                if isinstance(course_row, dict):
+                    cand = str(course_row.get("name") or "").strip()
+                    if cand:
+                        return cand
+        if key:
+            with suppress(Exception):
+                cat_row = getter("catalog", key)
+                if isinstance(cat_row, dict):
+                    cat_cid = str(cat_row.get("course_id") or "").strip()
+                    if not has_cid or not cat_cid or cat_cid == cid:
+                        cand = str(cat_row.get("course_name") or "").strip()
+                        if cand:
+                            return cand
+        if has_cid:
+            with suppress(Exception):
+                meta = getter("meta", "current_courses")
+                choices = meta.get("choices") if isinstance(meta, dict) else None
+                if isinstance(choices, list):
+                    for choice in choices:
+                        if not isinstance(choice, dict):
+                            continue
+                        if str(choice.get("id") or "").strip() == cid:
+                            cand = str(choice.get("name") or "").strip()
+                            if cand:
+                                return cand
+
+    lister = getattr(store, "list", None)
+    if has_cid and callable(lister):
+        with suppress(Exception):
+            for cat_row in lister("catalog"):
+                if not isinstance(cat_row, dict):
+                    continue
+                if str(cat_row.get("course_id") or "").strip() == cid:
+                    cand = str(cat_row.get("course_name") or "").strip()
+                    if cand:
+                        return cand
+
+    rag_lister = getattr(store, "list_rag_courses", None)
+    if has_cid and callable(rag_lister):
+        with suppress(Exception):
+            for rag_course in rag_lister():
+                if not isinstance(rag_course, dict):
+                    continue
+                if str(rag_course.get("id") or "").strip() == cid:
+                    cand = str(rag_course.get("name") or "").strip()
+                    if cand and cand != cid:
+                        return cand
+
+    return ""

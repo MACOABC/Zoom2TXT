@@ -1,6 +1,6 @@
 # PyInstaller spec — genera un único ejecutable por plataforma:
 #   pyinstaller zoom2txt.spec
-# El usuario final no necesita Python; solo yt-dlp junto al .exe o en PATH.
+# El usuario final no necesita Python; ffmpeg.exe (y yt-dlp.exe opcional) junto al .exe.
 import sys
 import os
 import json
@@ -16,24 +16,14 @@ if sys.platform == 'win32':
         windows_root / 'System32', windows_root, python_root, python_root / 'Scripts'
     )))
 
-runtime_platform = 'win-x64' if sys.platform == 'win32' else 'linux-x64'
-runtime_name = 'deno.exe' if sys.platform == 'win32' else 'deno'
-runtime_root = Path(SPECPATH) / 'assets' / 'runtime' / runtime_platform
-manifest = json.loads((runtime_root / 'manifest.json').read_text(encoding='utf-8'))
-for filename, field in ((runtime_name, 'executable_sha256'), ('LICENSE.deno.txt', 'license_sha256')):
-    with (runtime_root / filename).open('rb') as runtime_file:
-        if hashlib.file_digest(runtime_file, 'sha256').hexdigest() != manifest[field]:
-            raise RuntimeError('Runtime integrity check failed: ' + filename)
+# Edición Gemini: sin Deno (solo lo necesitaba la consulta de subtítulos de YouTube).
 
 a = Analysis(
     ['main.py'],
     pathex=[],
     binaries=[],
     datas=[('assets/fonts','assets/fonts'),('assets/check.svg','assets'),
-           ('assets/LICENSE.lucide.txt','assets'),('assets/ui','assets/ui'),
-           (str(runtime_root / runtime_name), 'runtime'),
-           (str(runtime_root / 'LICENSE.deno.txt'), 'runtime'),
-           (str(runtime_root / 'manifest.json'), 'runtime')],
+           ('assets/LICENSE.lucide.txt','assets'),('assets/ui','assets/ui')],
     hiddenimports=[
         'keyring.backends.Windows',
         'keyring.backends.SecretService',
@@ -62,7 +52,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name='Zoom2TXT',
+    name='Zoom2TXT-Gemini',
     icon='assets/zoom2txt.ico',
     version='assets/version_info.txt' if sys.platform == 'win32' else None,
     debug=False,

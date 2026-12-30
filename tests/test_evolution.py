@@ -807,9 +807,9 @@ class InterfaceTests(Case):
         window._refresh_backlog_notice()
         self.assertIn("1 clase por transcribir", window.home.headline.text())
         self.assertEqual(window.home.kpi_pending.value_label.text(), "1")
-        self.assertEqual(window.home.kpi_today.value_label.text(), "1/6")
+        self.assertEqual(window.home.kpi_today.value_label.text(), "1/12")
         self.assertEqual(window._nav_buttons[4].badge(), "1")
-        self.assertEqual(window.quota_title.text(), "Hoy 1/6 clases")
+        self.assertEqual(window.quota_title.text(), "Hoy 1/12 clases")
         self.assertFalse(window.home.next_host.isHidden())
 
     def test_command_palette_ranks_actions_and_searches_content(self):

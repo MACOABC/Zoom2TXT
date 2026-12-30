@@ -2,21 +2,43 @@
 
 from pathlib import Path
 
-from zoom2txt.config import DATA_DIR
+from zoom2txt import config
 from zoom2txt.security import read_private_json
 from zoom2txt.storage import StateStore
 from zoom2txt.workflow import WorkLedger
 
 
+def __getattr__(name: str):
+    if name == "DATA_DIR":
+        return config.DATA_DIR
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _data_dir() -> Path:
+    override = globals().get("DATA_DIR")
+    return Path(override) if override is not None else config.DATA_DIR
+
+
 def continuation_data(settings, key):
+    from zoom2txt.core.pipeline import has_partial_transcription
+
+    data_dir = _data_dir()
     state = StateStore(settings)
     job = state.get("job", key)
     local = any(job.get(field) and Path(job[field]).is_file() for field in ("video", "txt"))
-    private_path = DATA_DIR / "jobs" / state.namespace / (key + ".json")
-    private = read_private_json(private_path) if private_path.is_file() else {}
-    if not (local or job.get("video_id") or private.get("upload_uri")):
+    partial = has_partial_transcription(settings, key)
+    private_path = data_dir / "jobs" / state.namespace / (key + ".json")
+    private = {}
+    try:
+        if private_path.is_file():
+            loaded = read_private_json(private_path)
+            if isinstance(loaded, dict):
+                private = loaded
+    except (OSError, ValueError, RuntimeError):
+        private = {}
+    if not (local or partial or job.get("video_id") or private.get("upload_uri")):
         return None
-    cookies = DATA_DIR / "sessions" / state.namespace / (key + ".json")
+    cookies = data_dir / "sessions" / state.namespace / (key + ".json")
     return dict(
         play_url=private.get("zoom_url", ""), cookies_file=str(cookies) if cookies.is_file() else ""
     )
@@ -61,6 +83,12 @@ def job_status(job):
         return "TXT disponible"
     if job.get("status") == "sync_pending":
         return "Copia pendiente"
+    if job.get("paused"):
+        return "En pausa"
+    if job.get("status") == "transcribing":
+        return "Tramos guardados"
+    if job.get("status") == "verifying":
+        return "Verificando TXT"
     if job.get("video_id"):
         return "Continuar transcripción"
     if job.get("status") in ("uploading", "upload_unknown"):

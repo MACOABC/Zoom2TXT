@@ -4,17 +4,37 @@ o el flujo OAuth, comunicándose solo por señales Qt."""
 from __future__ import annotations
 
 import threading
+import time
 from datetime import UTC
 from pathlib import Path
 
 from PySide6.QtCore import QThread, Signal
 
+from zoom2txt.ai_models import next_pacific_midnight
 from zoom2txt.blackboard import weeks as wk
 from zoom2txt.config import CLIENT_SECRETS_FILE, TOKEN_FILE, Settings
 from zoom2txt.core.pipeline import run_pipeline
 from zoom2txt.progress import ProgressLog
+from zoom2txt.transcription.gemini_engine import (
+    GeminiAuthError,
+    GeminiDailyQuota,
+    GeminiUnavailable,
+    quota_resume_time,
+)
 from zoom2txt.transcription.youtube_engine import AuthorizationRequired
 from zoom2txt.workflow import DAILY_LIMIT, DailyLimitReached, WorkLedger
+
+
+def _local_completion_ready(settings: Settings, key: str) -> bool:
+    from zoom2txt.core import pipeline as _pipeline
+
+    checker = getattr(_pipeline, "local_completion_ready", None)
+    if not callable(checker):
+        return False
+    try:
+        return bool(checker(settings, key))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 class PipelineWorker(QThread):
@@ -345,6 +365,7 @@ class QueueWorker(QThread):
     item_finished = Signal(int, str)
     item_waiting = Signal(int)
     item_enqueued = Signal(int, str)
+    quota_paused = Signal(list, float)
     all_done = Signal(int, int)
     poll_interval = 120
     max_caption_rounds = 105
@@ -356,6 +377,7 @@ class QueueWorker(QThread):
         self.cancel_event = threading.Event()
         self._wakeup_event = threading.Event()
         self._lock = threading.Lock()
+        self._accepting = True
         self._incoming_items: list[tuple[int, dict]] = []
 
     def cancel(self):
@@ -364,13 +386,41 @@ class QueueWorker(QThread):
 
     def enqueue(self, items: list[dict], start_index: int) -> int:
         """Dynamically append new items to the in-flight processing queue."""
+        added: list[tuple[int, dict]] = []
         with self._lock:
+            if not self._accepting:
+                return 0
             for offset, it in enumerate(items):
                 idx = start_index + offset
                 self._incoming_items.append((idx, it))
-                self.item_enqueued.emit(idx, it.get("name", ""))
+                added.append((idx, it))
+        for idx, it in added:
+            self.item_enqueued.emit(idx, it.get("name", ""))
         self._wakeup_event.set()
-        return len(items)
+        return len(added)
+
+    def _close_admission(self) -> list[tuple[int, dict]]:
+        with self._lock:
+            self._accepting = False
+            leftovers = list(self._incoming_items)
+            self._incoming_items.clear()
+            return leftovers
+
+    def _quota_resume_at(self) -> float:
+        from zoom2txt.storage import StateStore
+
+        now = time.time()
+        try:
+            resume = quota_resume_time(
+                StateStore(self._settings),
+                bool(getattr(self._settings, "transcribe_fallback", True)),
+                now=now,
+            )
+        except Exception:  # noqa: BLE001
+            return float(next_pacific_midnight(now) + 120)
+        if resume and float(resume) > now:
+            return float(resume)
+        return float(next_pacific_midnight(now) + 120)
 
     def _has_incoming(self) -> bool:
         with self._lock:
@@ -404,20 +454,48 @@ class QueueWorker(QThread):
     def run(self):
         from zoom2txt.blackboard.registry import Registry, recording_key
         from zoom2txt.security import redact
-        from zoom2txt.storage import StateStore
+        from zoom2txt.storage import StateStore, resolve_course_name
 
         registry = Registry(self._settings)
         state = StateStore(self._settings)
-        seen = set()
-        pending = []
+        seen: set[tuple[str, str]] = set()
+        pending: list[tuple[int, dict]] = []
+        finished_indices: set[int] = set()
         ok = failed = 0
         auth_failed = False
+        quota_stopped = False
+        quota_emitted = False
+        paused_stopped = False
+        unavailable_stopped = False
+
+        def stopped() -> bool:
+            return (
+                auth_failed
+                or quota_stopped
+                or paused_stopped
+                or unavailable_stopped
+                or self.cancel_event.is_set()
+            )
+
+        def finish_item(index: int, txt_path: str = "") -> None:
+            if index not in finished_indices:
+                finished_indices.add(index)
+                self.item_finished.emit(index, txt_path)
 
         def process(index, item, prepare):
             self.item_started.emit(index, item["name"])
             identity = item["course_id"], item["meeting_id"]
             key = item.get("job_key") or recording_key(*identity)
-            state.put("job", key, course_id=identity[0], meeting_id=identity[1])
+            job_fields: dict[str, str] = {"course_id": identity[0], "meeting_id": identity[1]}
+            course_name = resolve_course_name(
+                state,
+                identity[0],
+                key,
+                course_name=str(item.get("course_name") or "").strip(),
+            )
+            if course_name:
+                job_fields["course_name"] = course_name
+            state.put("job", key, **job_fields)
             cookies = item.get("cookies_file")
             txt, video_id = run_pipeline(
                 item.get("play_url", ""),
@@ -436,68 +514,176 @@ class QueueWorker(QThread):
             job = state.get("job", key)
             if txt:
                 if job.get("cleanup_pending"):
-                    self.item_finished.emit(index, "")
+                    finish_item(index, "")
                     return "failed"
                 registry.mark_done(*identity, item["name"], Path(txt))
-                self.item_finished.emit(index, str(txt))
+                finish_item(index, str(txt))
                 return "done"
             if video_id and not self.cancel_event.is_set():
                 self.item_waiting.emit(index)
                 return "waiting"
-            self.item_finished.emit(index, "")
+            if self.cancel_event.is_set():
+                finish_item(index, "")
+                return "paused"
+            finish_item(index, "")
             return "failed"
 
-        initial_work = list(enumerate(self._items))
-        work_index = 0
+        def handle_quota_stop(
+            current_idx: int,
+            current_item: dict,
+            remaining_pairs: list[tuple[int, dict]],
+        ) -> None:
+            nonlocal ok, failed, quota_stopped, quota_emitted, paused_stopped
+            quota_stopped = True
+            leftovers = self._close_admission()
+            current_identity = (current_item["course_id"], current_item["meeting_id"])
+            prior_seen = seen - {current_identity}
 
-        while work_index < len(initial_work) or self._has_incoming():
-            if self.cancel_event.is_set():
-                break
-            with self._lock:
-                if self._incoming_items:
-                    initial_work.extend(self._incoming_items)
-                    self._incoming_items.clear()
-            if work_index >= len(initial_work):
-                break
+            deduped: list[tuple[int, dict]] = []
+            batch_identities: set[tuple[str, str]] = set()
+            for cand_idx, cand_item in [(current_idx, current_item), *remaining_pairs, *leftovers]:
+                cand_id = (cand_item["course_id"], cand_item["meeting_id"])
+                if (
+                    cand_id in batch_identities
+                    or cand_id in prior_seen
+                    or registry.is_processed(*cand_id)
+                ):
+                    continue
+                batch_identities.add(cand_id)
+                deduped.append((cand_idx, cand_item))
 
-            i, item = initial_work[work_index]
-            work_index += 1
+            quota_items: list[dict] = []
+            for pos, (cand_idx, cand_item) in enumerate(deduped):
+                cand_id = (cand_item["course_id"], cand_item["meeting_id"])
+                cand_key = cand_item.get("job_key") or recording_key(*cand_id)
+                if (
+                    pos > 0
+                    and not self.cancel_event.is_set()
+                    and not paused_stopped
+                    and _local_completion_ready(self._settings, cand_key)
+                ):
+                    seen.add(cand_id)
+                    self.log.emit(f"[i] Completando clase local guardada: {cand_item['name']}")
+                    try:
+                        res = process(cand_idx, cand_item, True)
+                        if res == "done":
+                            ok += 1
+                            continue
+                        if res == "paused":
+                            paused_stopped = True
+                            quota_items.append(cand_item)
+                            finish_item(cand_idx, "")
+                            continue
+                        if res == "waiting":
+                            finish_item(cand_idx, "")
+                            continue
+                        failed += 1
+                        continue
+                    except InterruptedError:
+                        finish_item(cand_idx, "")
+                        paused_stopped = True
+                        continue
+                    except DailyLimitReached as local_exc:
+                        self.log.emit("[i] " + redact(local_exc))
+                        finish_item(cand_idx, "")
+                        quota_items.append(cand_item)
+                        continue
+                    except Exception as local_exc:
+                        self.log.emit(f"[!] {cand_item['name']}: " + redact(local_exc))
+                        finish_item(cand_idx, "")
+                        failed += 1
+                        continue
+                quota_items.append(cand_item)
+                finish_item(cand_idx, "")
 
-            identity = item["course_id"], item["meeting_id"]
-            if identity in seen or registry.is_processed(*identity):
-                continue
-            seen.add(identity)
-            self.log.emit(f"[i] Preparando clase {i + 1}/{len(initial_work)}: {item['name']}")
-            try:
-                result = process(i, item, True)
-                if result == "waiting":
-                    pending.append((i, item))
-                elif result == "done":
-                    ok += 1
+            if not quota_emitted:
+                quota_emitted = True
+                self.quota_paused.emit(quota_items, self._quota_resume_at())
+
+        def run_batch(batch: list[tuple[int, dict]], *, initial: bool = False) -> None:
+            nonlocal ok, failed, auth_failed, paused_stopped, unavailable_stopped
+            pos = 0
+            while pos < len(batch) or (initial and self._has_incoming()):
+                if stopped():
+                    break
+                if initial:
+                    with self._lock:
+                        if self._incoming_items:
+                            batch.extend(self._incoming_items)
+                            self._incoming_items.clear()
+                if pos >= len(batch):
+                    break
+
+                i, item = batch[pos]
+                pos += 1
+
+                identity = item["course_id"], item["meeting_id"]
+                if identity in seen or registry.is_processed(*identity):
+                    continue
+                seen.add(identity)
+                if initial:
+                    self.log.emit(f"[i] Preparando clase {i + 1}/{len(batch)}: {item['name']}")
                 else:
+                    self.log.emit(f"[i] Preparando clase agregada: {item['name']}")
+                try:
+                    result = process(i, item, True)
+                    if result == "waiting":
+                        pending.append((i, item))
+                    elif result == "done":
+                        ok += 1
+                    elif result == "paused":
+                        paused_stopped = True
+                        break
+                    else:
+                        failed += 1
+                except InterruptedError:
+                    finish_item(i, "")
+                    paused_stopped = True
+                    break
+                except DailyLimitReached as exc:
+                    self.log.emit("[i] " + redact(exc))
+                    finish_item(i, "")
+                    if isinstance(exc, GeminiDailyQuota):
+                        # Sin cuota no tiene sentido descargar las demás: siguen pendientes.
+                        handle_quota_stop(i, item, batch[pos:])
+                        break
+                except AuthorizationRequired as exc:
+                    self.log.emit("[!] Reautoriza tu cuenta desde Ajustes. " + redact(exc))
+                    finish_item(i, "")
                     failed += 1
-            except DailyLimitReached as exc:
-                self.log.emit("[i] " + redact(exc))
-                self.item_finished.emit(i, "")
-            except AuthorizationRequired as exc:
-                self.log.emit("[!] Reautoriza tu cuenta desde Ajustes. " + redact(exc))
-                self.item_finished.emit(i, "")
-                failed += 1
-                auth_failed = True
-                break
-            except Exception as exc:
-                self.log.emit(f"[!] {item['name']}: " + redact(exc))
-                self.item_finished.emit(i, "")
-                failed += 1
+                    auth_failed = True
+                    break
+                except GeminiAuthError as exc:
+                    self.log.emit(
+                        f"[!] {redact(exc)} La tanda se detiene: revisa tu clave en Ajustes."
+                    )
+                    finish_item(i, "")
+                    failed += 1
+                    auth_failed = True
+                    break
+                except GeminiUnavailable as exc:
+                    self.log.emit(
+                        f"[!] {redact(exc)} La tanda se detiene para no descargar más videos; vuelve a intentarlo más tarde."
+                    )
+                    finish_item(i, "")
+                    unavailable_stopped = True
+                    break
+                except Exception as exc:
+                    self.log.emit(f"[!] {item['name']}: " + redact(exc))
+                    finish_item(i, "")
+                    failed += 1
+
+        initial_work = list(enumerate(self._items))
+        run_batch(initial_work, initial=True)
 
         # No subtitle wait occurs in the upload pass. Each pending class gets
         # one check per round, so a slow class cannot monopolize the batch.
-        if pending and not auth_failed and not self.cancel_event.is_set():
+        if pending and not stopped():
             self.log.emit(
                 "[i] Clases preparadas. Revisando las transcripciones pendientes por turnos."
             )
         for attempt in range(self.max_caption_rounds):
-            if auth_failed or self.cancel_event.is_set():
+            if stopped():
                 break
 
             with self._lock:
@@ -506,43 +692,20 @@ class QueueWorker(QThread):
 
             if new_work:
                 self.log.emit(f"[+] Se incorporaron {len(new_work)} clase(s) a la cola activa.")
-                for i, item in new_work:
-                    if self.cancel_event.is_set():
-                        break
-                    identity = item["course_id"], item["meeting_id"]
-                    if identity in seen or registry.is_processed(*identity):
-                        continue
-                    seen.add(identity)
-                    self.log.emit(f"[i] Preparando clase agregada: {item['name']}")
-                    try:
-                        result = process(i, item, True)
-                        if result == "waiting":
-                            pending.append((i, item))
-                        elif result == "done":
-                            ok += 1
-                        else:
-                            failed += 1
-                    except DailyLimitReached as exc:
-                        self.log.emit("[i] " + redact(exc))
-                        self.item_finished.emit(i, "")
-                    except AuthorizationRequired as exc:
-                        self.log.emit("[!] Reautoriza tu cuenta desde Ajustes. " + redact(exc))
-                        self.item_finished.emit(i, "")
-                        failed += 1
-                        auth_failed = True
-                        break
-                    except Exception as exc:
-                        self.log.emit(f"[!] {item['name']}: " + redact(exc))
-                        self.item_finished.emit(i, "")
-                        failed += 1
+                run_batch(new_work, initial=False)
+                if stopped():
+                    for idx, _ in new_work:
+                        finish_item(idx, "")
+                    break
 
             if not pending:
-                if not self._has_incoming():
-                    break
+                if self._has_incoming():
+                    continue
+                break
 
             remaining = []
             for i, item in pending:
-                if self.cancel_event.is_set() or auth_failed:
+                if stopped():
                     remaining.append((i, item))
                     continue
                 try:
@@ -551,18 +714,40 @@ class QueueWorker(QThread):
                         remaining.append((i, item))
                     elif result == "done":
                         ok += 1
+                    elif result == "paused":
+                        paused_stopped = True
                     else:
                         failed += 1
+                except InterruptedError:
+                    finish_item(i, "")
+                    paused_stopped = True
                 except AuthorizationRequired as exc:
                     self.log.emit("[!] Reautoriza tu cuenta desde Ajustes. " + redact(exc))
                     remaining.append((i, item))
                     auth_failed = True
+                except GeminiAuthError as exc:
+                    self.log.emit(
+                        f"[!] {redact(exc)} La tanda se detiene: revisa tu clave en Ajustes."
+                    )
+                    finish_item(i, "")
+                    failed += 1
+                    auth_failed = True
+                except GeminiUnavailable as exc:
+                    self.log.emit(
+                        f"[!] {redact(exc)} La tanda se detiene para no descargar más videos; vuelve a intentarlo más tarde."
+                    )
+                    finish_item(i, "")
+                    unavailable_stopped = True
                 except Exception as exc:
                     self.log.emit(f"[!] {item['name']}: " + redact(exc))
-                    self.item_finished.emit(i, "")
+                    finish_item(i, "")
                     failed += 1
             pending = remaining
-            if (pending or self._has_incoming()) and not auth_failed and attempt + 1 < self.max_caption_rounds:
+            if (
+                (pending or self._has_incoming())
+                and not stopped()
+                and attempt + 1 < self.max_caption_rounds
+            ):
                 self.log.emit(
                     f"[i] {len(pending)} transcripciones en proceso. Próxima revisión en {self.poll_interval} segundos; puedes pausar o agregar más clases."
                 )
@@ -570,20 +755,32 @@ class QueueWorker(QThread):
                 self._pending_count = len(pending)
                 if self._wait_poll_interval():
                     break
+
+        leftovers = self._close_admission()
+        if leftovers:
+            if stopped():
+                for idx, _ in leftovers:
+                    finish_item(idx, "")
+            else:
+                run_batch(leftovers, initial=False)
+                if stopped():
+                    for idx, _ in leftovers:
+                        finish_item(idx, "")
         for i, _ in pending:
-            self.item_finished.emit(i, "")
+            finish_item(i, "")
         self.all_done.emit(ok, failed)
 
 
 class CleanupWorker(QThread):
-    """Persistent remote deletion retries while the app is idle."""
+    """Periodic background maintenance retries while the app is idle."""
 
     log = Signal(str)
 
-    def __init__(self, settings, parent=None):
+    def __init__(self, settings, parent=None, *, runner=None):
         super().__init__(parent)
         self.settings = settings
         self.cancel_event = threading.Event()
+        self._runner = runner
 
     def cancel(self):
         self.cancel_event.set()
@@ -597,6 +794,26 @@ class CleanupWorker(QThread):
             from zoom2txt.security import redact
 
             self.log.emit("[!] Limpieza pendiente: " + redact(exc))
+
+        if not self.cancel_event.is_set() and getattr(
+            self.settings, "notebooklm_upload", False
+        ):
+            try:
+                from zoom2txt.notebooklm_upload import retry_pending_uploads
+                from zoom2txt.storage import StateStore
+
+                store = StateStore(self.settings)
+                retry_pending_uploads(
+                    self.settings,
+                    store,
+                    self.log.emit,
+                    self.cancel_event,
+                    runner=self._runner,
+                )
+            except Exception as exc:
+                from zoom2txt.security import redact
+
+                self.log.emit("[!] NotebookLM: " + redact(exc))
 
 
 class MaterialScanWorker(QThread):
@@ -728,6 +945,7 @@ class MaterialDownloadWorker(QThread):
         from zoom2txt.storage import StateStore, digest
 
         ok = failed = 0
+        client = None
         try:
             client = BlackboardClient(self._settings.blackboard_url, self.log.emit)
             state = StateStore(self._settings)
@@ -771,6 +989,10 @@ class MaterialDownloadWorker(QThread):
         except Exception as exc:
             failed += 1
             self.log.emit("[!] " + redact(exc))
+        finally:
+            session = getattr(client, "session", None)
+            if session is not None:
+                session.close()
         self.finished_all.emit(ok, failed)
 
 
@@ -793,7 +1015,7 @@ class RecoveryWorker(QThread):
         from zoom2txt.config import DATA_DIR
         from zoom2txt.core.pipeline import retry_pending_cleanup, retry_pending_copies
         from zoom2txt.security import read_private_json, redact
-        from zoom2txt.storage import StateStore
+        from zoom2txt.storage import StateStore, resolve_course_name
 
         try:
             if self.job is None:
@@ -805,20 +1027,46 @@ class RecoveryWorker(QThread):
                 return
             state = StateStore(self.settings)
             key = self.job["id"]
+            existing_job = state.get("job", key)
+            course_id = str(
+                self.job.get("course_id") or existing_job.get("course_id") or ""
+            ).strip()
+            course_name = resolve_course_name(
+                state,
+                course_id,
+                key,
+                course_name=str(
+                    self.job.get("course_name") or existing_job.get("course_name") or ""
+                ).strip(),
+            )
+            if course_name and existing_job.get("course_name") != course_name:
+                state.put("job", key, course_name=course_name)
             self.log.emit("")
             self.log.emit(
                 "[i] Recuperando clase: "
                 + self.job.get("display_name", self.job.get("name", "Clase"))
             )
-            data = read_private_json(DATA_DIR / "jobs" / state.namespace / (key + ".json"))
+            private_path = DATA_DIR / "jobs" / state.namespace / (key + ".json")
+            try:
+                data = read_private_json(private_path)
+            except (OSError, ValueError, RuntimeError):
+                data = {}
+            if not isinstance(data, dict):
+                data = {}
+            zoom_url = data.get("zoom_url", "") or ""
             cookies = DATA_DIR / "sessions" / state.namespace / (key + ".json")
             password = ""
-            if not cookies.exists() and not self.job.get("video_id"):
+            if (
+                zoom_url
+                and not cookies.exists()
+                and not self.job.get("video_id")
+                and not _local_completion_ready(self.settings, key)
+            ):
                 from zoom2txt.auth.credentials import get_zoom_password
 
                 password = get_zoom_password(self.settings.zoom_user) or ""
             txt, vid = run_pipeline(
-                data["zoom_url"],
+                zoom_url,
                 password,
                 self.job.get("display_name", self.job["name"]),
                 self.settings,
@@ -838,7 +1086,7 @@ class RecoveryWorker(QThread):
                 Registry(self.settings).mark_done(
                     self.job["course_id"],
                     self.job["meeting_id"],
-                    self.job["display_name"],
+                    self.job.get("display_name", self.job["name"]),
                     txt,
                 )
             self.result.emit(

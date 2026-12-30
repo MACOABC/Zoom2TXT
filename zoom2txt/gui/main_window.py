@@ -1,7 +1,7 @@
 """Ventana principal de Zoom2TXT.
 
-El flujo es el de siempre —buscar grabaciones en Blackboard, descargar de Zoom,
-subir a YouTube, esperar subtítulos, entregar el TXT y limpiar—; esta versión
+Edición Gemini: buscar grabaciones en Blackboard, descargar de Zoom,
+transcribir el audio con Gemini Transcribe 1 y entregar el TXT; esta versión
 reorganiza la interfaz alrededor de él: barra lateral por áreas, panel de inicio,
 progreso real por paso, avisos no bloqueantes y un buscador de acciones (Ctrl+K).
 """
@@ -9,6 +9,7 @@ progreso real por paso, avisos no bloqueantes y un buscador de acciones (Ctrl+K)
 from __future__ import annotations
 
 import re
+import time
 from pathlib import Path
 
 from PySide6.QtCore import QDate, QEvent, Qt, QTimer, QUrl
@@ -89,7 +90,7 @@ NAV_GROUPS = (
     ("CONTROL", (PAGE_BACKLOG, PAGE_HEALTH)),
 )
 
-STAGE_SHORT = ("Descarga", "Subida", "Subtítulos", "Verificación")
+STAGE_SHORT = ("Descarga", "Audio", "Transcripción", "Verificación")
 STAGE_STATUS = (
     "Preparando video",
     "Preparando texto…",
@@ -117,16 +118,21 @@ class MainWindow(QMainWindow):
         self._pending_backlog = 0
         self._current_stage = -1
         self._result_path: Path | None = None
-        self.setWindowTitle("Zoom2TXT")
+        self.setWindowTitle("Zoom2TXT Gemini")
         self.setMinimumSize(880, 560)
         self.resize(1240, 820)
         self.recovery_worker = None
         self.cleanup_worker = None
         self._closing = False
+        self._settings_rebuild_deadline: float | None = None
         from zoom2txt.gui.icon import make_app_icon
 
         self.setWindowIcon(make_app_icon())
         self._queue_total = 0
+        self._quota_wait: dict | None = None
+        self._quota_timer = QTimer(self)
+        self._quota_timer.setInterval(30_000)
+        self._quota_timer.timeout.connect(self._check_quota_resume)
         self.toasts = widgets.ToastHost(self)
         self._build_ui()
         self._setup_tray()
@@ -134,16 +140,35 @@ class MainWindow(QMainWindow):
         self._backlog_timer = QTimer(self)
         self._backlog_timer.setInterval(60_000)
         self._backlog_timer.timeout.connect(self._refresh_backlog_notice)
+        self._backlog_timer.timeout.connect(self._retry_pending_notebooklm)
         self._backlog_timer.start()
         QTimer.singleShot(0, self._refresh_backlog_notice)
         QTimer.singleShot(0, self._load_saved_work)
-        self._cleanup_timer = QTimer(self)
-        self._cleanup_timer.setInterval(120_000)
-        self._cleanup_timer.timeout.connect(self._retry_cleanup)
-        self._cleanup_timer.start()
-        QTimer.singleShot(3000, self._retry_cleanup)
         if getattr(self.settings, "scan_on_start", False):
             QTimer.singleShot(1500, self._scan_on_start)
+
+    def _retry_pending_notebooklm(self, *, runner=None) -> bool:
+        """Reintenta en segundo plano subidas pendientes a NotebookLM si la opción está activa."""
+        if (
+            self._closing
+            or self._settings_rebuild_deadline is not None
+            or self._busy()
+            or not getattr(self.settings, "notebooklm_upload", False)
+        ):
+            return False
+        from zoom2txt.notebooklm_upload import has_pending_uploads
+        from zoom2txt.storage import StateStore
+
+        try:
+            if not has_pending_uploads(self.settings, StateStore(self.settings)):
+                return False
+        except Exception:  # noqa: BLE001 — un fallo al leer pendientes no bloquea la ventana
+            return False
+        self.cleanup_worker = CleanupWorker(self.settings, self, runner=runner)
+        self.cleanup_worker.log.connect(self._log)
+        self.cleanup_worker.finished.connect(self._refresh_backlog_notice)
+        self.cleanup_worker.start()
+        return True
 
     def _scan_on_start(self) -> None:
         """Búsqueda automática opcional al abrir (solo si la configuración está completa)."""
@@ -157,38 +182,6 @@ class MainWindow(QMainWindow):
         self._navigate(PAGE_CLASSES)
         self._scan()
 
-    def _retry_cleanup(self):
-        if self._closing or self._busy():
-            return
-        from zoom2txt.storage import StateStore
-
-        if not any(
-            row.get("cleanup_pending") and not row.get("youtube_deleted")
-            for row in StateStore(self.settings).list("job")
-        ):
-            return
-        self.cleanup_worker = CleanupWorker(self.settings, self)
-        self.cleanup_worker.log.connect(self._log)
-        self.cleanup_worker.finished.connect(self._cleanup_finished)
-        self.cleanup_worker.start()
-
-    def _cleanup_finished(self):
-        self._refresh_backlog_notice()
-        from zoom2txt.blackboard.registry import recording_key
-        from zoom2txt.storage import StateStore
-
-        state = StateStore(self.settings)
-        for row, item in enumerate(self._scan_items):
-            if row >= self.table.rowCount():
-                break
-            key = item.get("job_key") or recording_key(item["course_id"], item["meeting_id"])
-            job = state.get("job", key)
-            if job.get("youtube_deleted") and job.get("status") in ("done", "sync_pending"):
-                self._set_class_status(
-                    row, "TXT verificado", "Texto disponible; eliminación remota confirmada."
-                )
-                self.table.item(row, 0).setCheckState(Qt.CheckState.Unchecked)
-
     def _setup_tray(self) -> None:
         """Bandeja del sistema: permite avisar cuando una transcripción
         termina aunque la ventana esté minimizada."""
@@ -197,7 +190,7 @@ class MainWindow(QMainWindow):
         from zoom2txt.gui.icon import make_app_icon
 
         self.tray = QSystemTrayIcon(make_app_icon(), self)
-        self.tray.setToolTip("Zoom2TXT")
+        self.tray.setToolTip("Zoom2TXT Gemini")
         if QSystemTrayIcon.isSystemTrayAvailable():
             self.tray.show()
 
@@ -279,7 +272,7 @@ class MainWindow(QMainWindow):
         brand_col = QVBoxLayout()
         brand_col.setSpacing(0)
         brand_col.addWidget(brand)
-        tagline = QLabel("De la clase al texto")
+        tagline = QLabel("Edición Gemini · de la clase al texto")
         tagline.setObjectName("faint")
         brand_col.addWidget(tagline)
         brand_row.addWidget(logo)
@@ -312,7 +305,9 @@ class MainWindow(QMainWindow):
         side.addWidget(self.history_btn)
         side.addStretch()
 
-        # Cupo diario (regla local de 6 clases nuevas por día)
+        from zoom2txt.workflow import DAILY_LIMIT
+
+        # Cupo diario (regla local de DAILY_LIMIT clases nuevas por día)
         quota = QFrame()
         quota.setObjectName("card")
         quota_lay = QHBoxLayout(quota)
@@ -331,7 +326,7 @@ class MainWindow(QMainWindow):
         quota_lay.addWidget(self.quota_ring)
         quota_lay.addLayout(quota_col, 1)
         quota.setToolTip(
-            "Clases nuevas iniciadas hoy. El máximo de 6 es una regla de la app para cuidar tu "
+            f"Clases nuevas iniciadas hoy. El máximo de {DAILY_LIMIT} es una regla de la app para cuidar tu "
             "cuenta; no es la cuota de Google."
         )
         self.quota_card = quota
@@ -718,11 +713,12 @@ class MainWindow(QMainWindow):
 
         bottom = QHBoxLayout()
         bottom.setSpacing(8)
-        self.delete_chk = QCheckBox("Eliminar cada video de YouTube al obtener su texto")
+        self.delete_chk = QCheckBox("Transcribir con Gemini Transcribe 1 (tramos de 45 min)")
         self.delete_chk.setChecked(True)
         self.delete_chk.setEnabled(False)
         self.delete_chk.setToolTip(
-            "Obligatorio: después de verificar el TXT, se elimina la copia remota. Los fallos se reintentan automáticamente."
+            "El audio de cada clase se envía a Gemini por tramos y la app pide a Google borrarlo "
+            "al terminar cada uno (si falla, Google lo elimina a las 48 h)."
         )
         self.skip_all_btn = widgets.button("Omitir todo lo pendiente", "skip-forward", "ghost")
         self.skip_all_btn.setToolTip(
@@ -735,7 +731,7 @@ class MainWindow(QMainWindow):
 
         self.process_btn = widgets.button(
             "Procesar / continuar", "play", "primary",
-            "Comprueba YouTube y continúa las clases marcadas desde el último paso guardado.",
+            "Descarga y transcribe con Gemini las clases marcadas, continuando desde el último tramo guardado.",
         )  # fmt: skip
         self.process_btn.clicked.connect(self._process_queue)
         self.process_btn.hide()
@@ -750,12 +746,17 @@ class MainWindow(QMainWindow):
         self.cancel_queue_btn = widgets.button("Cancelar", "square", "danger", token="ERROR")
         self.cancel_queue_btn.clicked.connect(self._cancel_queue)
         self.cancel_queue_btn.hide()
+
+        self.cancel_wait_btn = widgets.button("Cancelar espera", "x", "secondary")
+        self.cancel_wait_btn.clicked.connect(lambda _=False: self._cancel_quota_wait(announce=True))
+        self.cancel_wait_btn.hide()
         lay.addWidget(self.delete_chk)
         bottom.addStretch()
         bottom.addWidget(self.skip_all_btn)
         bottom.addWidget(self.process_btn)
         bottom.addWidget(self.append_queue_btn)
         bottom.addWidget(self.cancel_queue_btn)
+        bottom.addWidget(self.cancel_wait_btn)
         lay.addLayout(bottom)
         return tab
 
@@ -1209,13 +1210,50 @@ class MainWindow(QMainWindow):
             )
             return
         if SettingsDialog(self.settings, self).exec() == SettingsDialog.DialogCode.Accepted:
+            self._cancel_quota_wait(announce=False)
             from PySide6.QtWidgets import QApplication
 
             style.apply_theme(QApplication.instance(), self.settings.theme)
-            self._scan_items = []
-            self._build_ui()
-            self._refresh_backlog_notice()
-            self._load_saved_work()
+            self._settings_rebuild_deadline = time.monotonic() + 20
+            self._rebuild_after_settings()
+
+    def _rebuild_after_settings(self) -> None:
+        if self._closing:
+            self._settings_rebuild_deadline = None
+            return
+        if self._any_background_busy():
+            assistant = getattr(self, "assistant", None)
+            if assistant is not None and assistant.is_busy():
+                assistant.cancel_all(wait_ms=0)
+            for worker in (
+                self.cleanup_worker,
+                getattr(getattr(self, "library", None), "_loader", None),
+                getattr(getattr(self, "health", None), "_worker", None),
+            ):
+                if worker and worker.isRunning():
+                    if hasattr(worker, "cancel"):
+                        worker.cancel()
+                    if hasattr(worker, "requestInterruption"):
+                        worker.requestInterruption()
+            deadline = self._settings_rebuild_deadline
+            if deadline is None:
+                deadline = self._settings_rebuild_deadline = time.monotonic() + 20
+            if time.monotonic() >= deadline:
+                self._settings_rebuild_deadline = None
+                self._log("[i] Algunos ajustes se verán al reiniciar la app.")
+                return
+            QTimer.singleShot(300, self._retry_rebuild_after_settings)
+            return
+        self._settings_rebuild_deadline = None
+        self._scan_items = []
+        self._build_ui()
+        self._refresh_backlog_notice()
+        self._load_saved_work()
+
+    def _retry_rebuild_after_settings(self) -> None:
+        if self._settings_rebuild_deadline is None or self._closing:
+            return
+        self._rebuild_after_settings()
 
     def _open_history(self):
         if self._busy():
@@ -1391,8 +1429,8 @@ class MainWindow(QMainWindow):
             QMessageBox.information(
                 self,
                 "Falta configuración",
-                "Falta completar tu configuración (credenciales de Zoom o de "
-                "YouTube). Se abrirá el asistente para completarla.",
+                "Falta completar tu configuración (acceso a Blackboard o clave de "
+                "Gemini). Se abrirá el asistente para completarla.",
             )
             wizard = SetupWizard(self.settings, self)
             if wizard.exec() != wizard.DialogCode.Accepted:
@@ -1432,6 +1470,20 @@ class MainWindow(QMainWindow):
             self.cleanup_worker,
         ):
             if w and w.isRunning():
+                return True
+        return False
+
+    def _any_background_busy(self) -> bool:
+        if self._busy():
+            return True
+        assistant = getattr(self, "assistant", None)
+        if assistant is not None and assistant.is_busy():
+            return True
+        for worker in (
+            getattr(getattr(self, "library", None), "_loader", None),
+            getattr(getattr(self, "health", None), "_worker", None),
+        ):
+            if worker and worker.isRunning():
                 return True
         return False
 
@@ -1501,7 +1553,11 @@ class MainWindow(QMainWindow):
             self.settings.blackboard_url, self, user=self.settings.zoom_user
         )
         if dialog.exec() == dialog.DialogCode.Accepted:
-            BlackboardClient(self.settings.blackboard_url, self._log).store_cookies(dialog.cookies)
+            client = BlackboardClient(self.settings.blackboard_url, self._log)
+            try:
+                client.store_cookies(dialog.cookies)
+            finally:
+                client.session.close()
             self._log("[+] Sesión de Blackboard guardada.")
             self._scan_material()
 
@@ -1574,8 +1630,16 @@ class MainWindow(QMainWindow):
         self.mat_dl_worker.log.connect(self._log)
         self.mat_dl_worker.progress.connect(lambda i, t: self._on_mat_progress(i, t))
         self.mat_dl_worker.finished_all.connect(self._on_material_done)
-        self.mat_dl_worker.finished.connect(self._scan_material)
+        self.mat_dl_worker.finished.connect(self._after_material_download)
         self.mat_dl_worker.start()
+
+    def _after_material_download(self) -> None:
+        worker = self.mat_dl_worker
+        cancelled = bool(
+            worker and (worker.cancel_event.is_set() or worker.isInterruptionRequested())
+        )
+        if not cancelled and not self._closing:
+            self._scan_material()
 
     def _on_mat_progress(self, current: int, total: int) -> None:
         self.mat_status.setText(f"Descargando… {current}/{total}")
@@ -1620,6 +1684,7 @@ class MainWindow(QMainWindow):
             self.scan_btn.setEnabled(True)
             self.scan_status.setText("Marca al menos una semana, o desactiva el filtro por semana.")
             return
+        self._cancel_quota_wait(announce=False)
         self.scan_worker = ScanWorker(
             self.settings, ranges, self, course_id=self.course_combo.currentData()
         )
@@ -1654,9 +1719,11 @@ class MainWindow(QMainWindow):
             self._on_needs_login()
 
     def _on_scan_capped(self, shown: int, total: int) -> None:
+        from zoom2txt.workflow import DAILY_LIMIT
+
         self._pending_backlog = total - shown
         self._log(
-            f"[i] {total} pendientes en el filtro; {shown} listas en esta tanda. Las restantes siguen guardadas. Máximo de la app: 6 clases nuevas al día; no es una cuota de Google. Consulta Actividad si alguna no se pudo preparar."
+            f"[i] {total} pendientes en el filtro; {shown} listas en esta tanda. Las restantes siguen guardadas. Máximo de la app: {DAILY_LIMIT} clases nuevas al día; no es una cuota de Google. Consulta Actividad si alguna no se pudo preparar."
         )
 
     def _on_needs_login(self) -> None:
@@ -1688,7 +1755,7 @@ class MainWindow(QMainWindow):
         self._refresh_backlog_notice()
         self.table.setRowCount(0)
         if not items:
-            from zoom2txt.workflow import WorkLedger
+            from zoom2txt.workflow import DAILY_LIMIT, WorkLedger
 
             daily = WorkLedger(self.settings).daily()
             self.table.hide()
@@ -1699,7 +1766,7 @@ class MainWindow(QMainWindow):
                 "Revisión incompleta: no se pudo comprobar si faltan clases. Consulta Actividad y vuelve a buscar."
                 if getattr(self.scan_worker, "partial_errors", [])
                 else (
-                    f"Límite de 6 clases nuevas alcanzado. Tus pendientes siguen en cola para {daily['next_day']} a las 00:00 (Lima)."
+                    f"Límite de {DAILY_LIMIT} clases nuevas alcanzado. Tus pendientes siguen en cola para {daily['next_day']} a las 00:00 (Lima)."
                     if daily["remaining"] == 0 and getattr(self.scan_worker, "all_pending", [])
                     else "No hay pendientes en este filtro. Revisa Historial si omitiste clases o cambiaste las fechas."
                 )
@@ -1717,7 +1784,7 @@ class MainWindow(QMainWindow):
         self.skip_all_btn.show()
         ready = "1 clase lista." if len(items) == 1 else f"{len(items)} clases listas."
         self.scan_status.setText(
-            ready + " La app comprobará YouTube y reutilizará tus archivos al continuar."
+            ready + " La app reutilizará los videos y tramos ya guardados al continuar."
             + (
                 " Revisión parcial: consulta Actividad."
                 if getattr(self.scan_worker, "partial_errors", [])
@@ -1803,6 +1870,8 @@ class MainWindow(QMainWindow):
             self.class_detail.setText(f"{identity}\n{cell.toolTip()}")
 
     def _queue_table_row(self, index):
+        if index < 0 or index >= len(self._queue_items):
+            return None
         from zoom2txt.blackboard.registry import recording_key
 
         item = self._queue_items[index]
@@ -1849,6 +1918,12 @@ class MainWindow(QMainWindow):
             self.table.item(row, 0).setCheckState(Qt.CheckState.Unchecked)
             if getattr(self, "toasts", None) is not None and self.isVisible():
                 self.toasts.notify("Transcripción lista", item.get("name", ""), "success", 4200)
+        elif job.get("paused"):
+            self._set_class_status(
+                row,
+                "En pausa",
+                "Se conserva lo ya hecho. Pulsa «Continuar pendientes» para retomarla.",
+            )
         else:
             self._set_class_status(
                 row,
@@ -1953,26 +2028,37 @@ class MainWindow(QMainWindow):
                 "Marca una grabación que esté dentro de las semanas elegidas.",
             )
             return
-        password = self._ensure_credentials()
-        if password is None:
-            return
-        if not self._ensure_pipeline_health():
-            return
-        self.settings.auto_delete_youtube = True
-        self.settings.save()
+        from zoom2txt.blackboard.registry import recording_key
+        from zoom2txt.core.pipeline import local_completion_ready
+
+        def _is_local_ready(item: dict) -> bool:
+            try:
+                key = item.get("job_key") or recording_key(item["course_id"], item["meeting_id"])
+                return bool(local_completion_ready(self.settings, key))
+            except Exception:  # noqa: BLE001 — comprobación defensiva
+                return False
+
+        all_local = all(_is_local_ready(item) for item in selected)
+        if all_local:
+            password = ""
+            self._log(
+                "[i] Las clases elegidas ya tienen todo guardado en esta PC: "
+                "se completan sin descargar ni pedir a Gemini."
+            )
+        else:
+            password = self._ensure_credentials()
+            if password is None:
+                return
+            if not self._ensure_pipeline_health():
+                return
+        self._cancel_quota_wait(announce=False)
         self._launch_queue(selected, password or "")
 
     def _append_to_queue(self) -> None:
         if not (self.queue_worker and self.queue_worker.isRunning()):
             return
-        to_add: list[dict] = []
-        for row, item in self._selected_for_queue(only_enabled=True):
-            to_add.append(item)
-            chk = self.table.item(row, 0)
-            chk.setFlags(chk.flags() & ~Qt.ItemFlag.ItemIsEnabled & ~Qt.ItemFlag.ItemIsUserCheckable)
-            self._set_class_status(row, "En espera…")
-
-        if not to_add:
+        picked = self._selected_for_queue(only_enabled=True)
+        if not picked:
             QMessageBox.information(
                 self,
                 "Sin nuevas clases seleccionadas",
@@ -1980,15 +2066,118 @@ class MainWindow(QMainWindow):
             )
             return
 
+        to_add = [item for _, item in picked]
         start_index = len(self._queue_items)
+        accepted = self.queue_worker.enqueue(to_add, start_index=start_index)
+        if accepted == 0:
+            detail = "La tanda estaba terminando; quedan para «Continuar pendientes»."
+            for row, _ in picked:
+                chk = self.table.item(row, 0)
+                if chk:
+                    chk.setFlags(
+                        chk.flags() | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable
+                    )
+                    chk.setCheckState(Qt.CheckState.Checked)
+                self._set_class_status(row, "Pendiente", detail)
+            self.scan_status.setText(detail)
+            return
+
         self._queue_items.extend(to_add)
         self._queue_total += len(to_add)
-        self.queue_worker.enqueue(to_add, start_index=start_index)
-        self._log(f"[+] {len(to_add)} clase(s) agregadas dinámicamente a la cola activa en segundo plano.")
+        for row, _ in picked:
+            chk = self.table.item(row, 0)
+            if chk:
+                chk.setFlags(
+                    chk.flags() & ~Qt.ItemFlag.ItemIsEnabled & ~Qt.ItemFlag.ItemIsUserCheckable
+                )
+            self._set_class_status(row, "En espera…")
+        self._log(
+            f"[+] {len(to_add)} clase(s) agregadas dinámicamente a la cola activa en segundo plano."
+        )
         self.scan_status.setText(f"{len(to_add)} clase(s) agregadas a la cola activa.")
         self.dock_text.setFullText(
             f"Cola ampliada (+{len(to_add)} clases). Total en tanda: {self._queue_total}"
         )
+
+    @staticmethod
+    def _format_lima_time(timestamp: float) -> str:
+        from datetime import datetime
+
+        from zoom2txt.workflow import LOCAL_ZONE
+
+        return datetime.fromtimestamp(float(timestamp), LOCAL_ZONE).strftime("%H:%M")
+
+    def _on_quota_paused(self, items: list, resume_at: float) -> None:
+        if not getattr(self.settings, "auto_resume_quota", True):
+            self._log(
+                "[i] Cuota de Gemini agotada. Pulsa «Continuar pendientes» cuando se renueve."
+            )
+            return
+        from zoom2txt.storage import StateStore
+
+        when = self._format_lima_time(resume_at)
+        self._quota_wait = {
+            "items": list(items),
+            "resume_at": float(resume_at),
+            "namespace": StateStore(self.settings).namespace,
+        }
+        self._quota_timer.start()
+        self.cancel_wait_btn.show()
+        self._log(
+            f"[i] Cuota de Gemini agotada. Si dejas la app abierta, "
+            f"la tanda se retomará sola a las {when} (Lima)."
+        )
+
+    def _check_quota_resume(self, now: float | None = None) -> bool:
+        now = time.time() if now is None else float(now)
+        wait = self._quota_wait
+        if not wait or self._closing or not getattr(self.settings, "auto_resume_quota", True):
+            self._cancel_quota_wait(announce=False)
+            return False
+        if now < wait["resume_at"]:
+            return False
+        if self._busy():
+            return False
+        from zoom2txt.ai_models import next_pacific_midnight
+        from zoom2txt.health import pipeline_blockers
+        from zoom2txt.storage import StateStore
+        from zoom2txt.transcription.gemini_engine import quota_available, quota_resume_time
+
+        store = StateStore(self.settings)
+        if wait.get("namespace") != store.namespace:
+            self._cancel_quota_wait(announce=False)
+            return False
+        use_fb = bool(getattr(self.settings, "transcribe_fallback", True))
+        if not quota_available(store, use_fb):
+            wait["resume_at"] = max(
+                quota_resume_time(store, use_fb, now=now) or (next_pacific_midnight(now) + 120),
+                now + 60,
+            )
+            return False
+        if credentials_status(self.settings) or pipeline_blockers(self.settings):
+            self._log(
+                "[!] Se renovó la cuota, pero hay algo por corregir (consulta Estado). "
+                "La tanda no se retomó."
+            )
+            self._cancel_quota_wait(announce=False)
+            return False
+        items = list(wait["items"])
+        self._cancel_quota_wait(announce=False)
+        self._log("[+] Google renovó la cuota de Gemini: se retoma la tanda.")
+        self._launch_queue(items, get_zoom_password(self.settings.zoom_user) or "")
+        return True
+
+    def _cancel_quota_wait(self, announce: bool = True) -> None:
+        had_wait = self._quota_wait is not None
+        timer = getattr(self, "_quota_timer", None)
+        if timer is not None:
+            timer.stop()
+        self._quota_wait = None
+        btn = getattr(self, "cancel_wait_btn", None)
+        if btn is not None:
+            btn.hide()
+        if announce and had_wait:
+            self._log("[i] Se canceló la reanudación automática.")
 
     def _launch_queue(self, selected: list, password: str) -> None:
         """Arranca la cola seleccionada desde la interfaz de escritorio."""
@@ -2019,6 +2208,7 @@ class MainWindow(QMainWindow):
         self.queue_worker.item_started.connect(self._on_queue_item)
         self.queue_worker.item_finished.connect(self._on_queue_item_finished)
         self.queue_worker.item_waiting.connect(self._on_queue_waiting)
+        self.queue_worker.quota_paused.connect(self._on_quota_paused)
         self.queue_worker.all_done.connect(self._on_queue_done)
         self.queue_worker.start()
 
@@ -2057,9 +2247,17 @@ class MainWindow(QMainWindow):
         self.cancel_queue_btn.setEnabled(True)
         self.scan_btn.setEnabled(True)
         self.course_controls.setEnabled(True)
-        self._set_activity(
-            "Tanda lista", summary, "success" if not failed and not pending_count else "warning"
-        )
+        if self._quota_wait:
+            when = self._format_lima_time(self._quota_wait["resume_at"])
+            self._set_activity(
+                "En pausa",
+                f"En pausa · se retoma sola a las {when} (Lima)",
+                "warning",
+            )
+        else:
+            self._set_activity(
+                "Tanda lista", summary, "success" if not failed and not pending_count else "warning"
+            )
         self._log("")
         self._log("============================================")
         self._log(
@@ -2122,6 +2320,7 @@ class MainWindow(QMainWindow):
         if not self._ensure_pipeline_health():
             return
 
+        self._cancel_quota_wait(announce=False)
         self._reset_stages()
         self.open_btn.hide()
         self._result_path = None
@@ -2189,12 +2388,12 @@ class MainWindow(QMainWindow):
         noun = "transcripción" if pending == 1 else "transcripciones"
         self._set_activity(
             "Esperando texto",
-            f"{pending} {noun} en proceso en YouTube · próxima revisión en {minutes}:{rest:02d}",
+            f"{pending} {noun} en espera · próxima revisión en {minutes}:{rest:02d}",
             "info",
             True,
         )
 
-    def _on_done(self, txt_path: str, video_id: str) -> None:
+    def _on_done(self, txt_path: str, _video_id: str = "") -> None:
         self._refresh_backlog_notice()
         self._set_running(False)
         if not txt_path:
@@ -2203,33 +2402,17 @@ class MainWindow(QMainWindow):
             )
             self._set_activity("Pendiente", "Continúa desde Historial sin repetir pasos.", "warning")
             return
-        from zoom2txt.storage import StateStore
-
-        jobs = [j for j in StateStore(self.settings).list("job") if j.get("video_id") == video_id]
-        cleanup_pending = any(job.get("cleanup_pending") for job in jobs)
         for row in self.stage_rows:
             row.set_state("done")
         self._result_path = Path(txt_path)
         self.open_btn.show()
-        if cleanup_pending:
-            self.stage_rows[-1].set_state("error")
-            self._log(
-                "[!] TXT guardado; eliminación remota pendiente. Se reintentará automáticamente. Consulta Historial."
-            )
-            self._set_activity("Limpieza pendiente", self._result_path.name, "warning")
-            self._notify(
-                "Texto guardado · limpieza pendiente",
-                "El TXT está disponible. La eliminación remota aún no se ha confirmado.",
-                "warning",
-            )
-        else:
-            self._log(
-                f"[+] Clase completada. '{self._result_path.name}' está lista para NotebookLM; eliminación remota confirmada."
-            )
-            self._set_activity("Lista", self._result_path.name, "success")
-            self._notify(
-                "Transcripción lista", f"{self._result_path.name} está lista para NotebookLM."
-            )
+        self._log(
+            f"[+] Clase completada. '{self._result_path.name}' está lista para NotebookLM."
+        )
+        self._set_activity("Lista", self._result_path.name, "success")
+        self._notify(
+            "Transcripción lista", f"{self._result_path.name} está lista para NotebookLM."
+        )
 
     def _on_failed(self, error: str) -> None:
         self._set_running(False)
@@ -2250,21 +2433,38 @@ class MainWindow(QMainWindow):
             # Indexar un PDF largo no se corta al instante: la ventana se oculta ya
             # y el proceso termina en cuanto el hilo suelta el archivo (máx. 20 s).
             assistant.cancel_all(wait_ms=0)
-            import time
 
             deadline = getattr(self, "_assistant_deadline", None)
             if deadline is None:
                 deadline = self._assistant_deadline = time.monotonic() + 20
             if not self._busy() and time.monotonic() < deadline:
                 self._closing = True
+                if getattr(self, "_quota_wait", None) is not None and hasattr(
+                    self, "_cancel_quota_wait"
+                ):
+                    self._cancel_quota_wait(announce=False)
                 self.hide()
                 event.ignore()
                 QTimer.singleShot(200, self.close)
                 return
         health_worker = getattr(getattr(self, "health", None), "_worker", None)
-        if health_worker and health_worker.isRunning() and not self._busy():
+        library_loader = getattr(getattr(self, "library", None), "_loader", None)
+        if not self._busy() and (
+            (health_worker and health_worker.isRunning())
+            or (library_loader and library_loader.isRunning())
+        ):
             self._closing = True
-            self.health.cancel()
+            if getattr(self, "_quota_wait", None) is not None and hasattr(
+                self, "_cancel_quota_wait"
+            ):
+                self._cancel_quota_wait(announce=False)
+            if health_worker and health_worker.isRunning():
+                self.health.cancel()
+            if library_loader and library_loader.isRunning():
+                if hasattr(library_loader, "cancel"):
+                    library_loader.cancel()
+                if hasattr(library_loader, "requestInterruption"):
+                    library_loader.requestInterruption()
             event.ignore()
             QTimer.singleShot(300, self.close)
             return
@@ -2281,6 +2481,10 @@ class MainWindow(QMainWindow):
                     event.ignore()
                     return
                 self._closing = True
+                if getattr(self, "_quota_wait", None) is not None and hasattr(
+                    self, "_cancel_quota_wait"
+                ):
+                    self._cancel_quota_wait(announce=False)
                 self.setEnabled(False)
                 for worker in (
                     self.worker,
@@ -2291,14 +2495,17 @@ class MainWindow(QMainWindow):
                     self.mat_dl_worker,
                     self.recovery_worker,
                     self.cleanup_worker,
-                    getattr(self.library, "_loader", None),
+                    library_loader,
                     health_worker,
                 ):
                     if worker and worker.isRunning():
                         if hasattr(worker, "cancel"):
                             worker.cancel()
-                        worker.requestInterruption()
+                        if hasattr(worker, "requestInterruption"):
+                            worker.requestInterruption()
             event.ignore()
             QTimer.singleShot(300, self.close)
             return
+        if getattr(self, "_quota_wait", None) is not None and hasattr(self, "_cancel_quota_wait"):
+            self._cancel_quota_wait(announce=False)
         event.accept()

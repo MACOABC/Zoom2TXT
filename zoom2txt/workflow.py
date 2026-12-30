@@ -1,6 +1,7 @@
 """Persistent daily admissions and observed course/week inventory.
 
-Six is a local product rule, never a statement about Google's quota.
+Edición Gemini: el tope diario es una regla local de la app; la cuota real de
+Gemini se detecta y se respeta aparte (el motor se detiene al agotarla).
 Inventory contains metadata only; signed URLs stay in encrypted job/session files.
 """
 
@@ -13,7 +14,7 @@ from zoom2txt.blackboard import weeks
 from zoom2txt.blackboard.registry import Registry, recording_key
 from zoom2txt.storage import StateStore
 
-DAILY_LIMIT = 6
+DAILY_LIMIT = 12
 LOCAL_ZONE = ZoneInfo("America/Lima")
 
 

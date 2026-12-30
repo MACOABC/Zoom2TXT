@@ -35,9 +35,28 @@ from zoom2txt.library import TXT_SUFFIX
 READING_WPM = 200
 
 
+def _source_owned_by_profile(engine, source_id: int) -> bool:
+    """True si ``source_id`` pertenece al perfil activo (o sin namespace)."""
+    store = getattr(engine, "store", None)
+    if store is not None:
+        with store.connect() as db:
+            row = db.execute(
+                "SELECT 1 FROM knowledge_sources WHERE id = ? AND (namespace = ? OR namespace = '')",
+                (int(source_id), store.namespace),
+            ).fetchone()
+        return row is not None
+    return bool(engine.source_text(int(source_id)))
+
+
 def load_source_text(path: Path, engine=None, source_id: int | None = None) -> str:
     """Texto legible de una fuente: del archivo si es de texto, del índice si es
     un PDF/PPTX/DOCX ya indexado, o extrayéndolo en el momento."""
+    if (
+        engine is not None
+        and source_id is not None
+        and not _source_owned_by_profile(engine, int(source_id))
+    ):
+        return ""
     path = Path(path)
     suffix = path.suffix.lower()
     if suffix in (".txt", ".md") and path.is_file():
@@ -163,8 +182,11 @@ class ReaderDialog(QDialog):
         QShortcut(QKeySequence("F3"), self, activated=self.find_next)
         QShortcut(QKeySequence("Shift+F3"), self, activated=self.find_previous)
 
+        self._allowed = True
         try:
-            self._text = load_source_text(self.path, engine, source_id)
+            if engine is not None and source_id is not None:
+                self._allowed = _source_owned_by_profile(engine, int(source_id))
+            self._text = load_source_text(self.path, engine, source_id) if self._allowed else ""
         except Exception as exc:  # noqa: BLE001 — un archivo ilegible se explica, no rompe
             from zoom2txt.security import redact
 
@@ -294,11 +316,11 @@ class ReaderDialog(QDialog):
         self._copy_timer.start()
 
     def _open_file(self) -> None:
-        if self.path.exists():
+        if self._allowed and self.path.exists():
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.path)))
 
     def _open_folder(self) -> None:
-        if self.path.parent.exists():
+        if self._allowed and self.path.parent.exists():
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.path.parent)))
 
     def _ask(self) -> None:

@@ -43,6 +43,41 @@ def install_exception_handler(app):
     return report
 
 
+def _import_toast_message(imported: dict) -> str:
+    jobs = imported.get("jobs", 0)
+    if imported.get("gemini_key") == "importada":
+        return f"{jobs} clases en el historial, sesión de Blackboard y clave de Gemini."
+    return f"{jobs} clases en el historial y sesión de Blackboard."
+
+
+def _has_local_recoverable_work(settings) -> bool:
+    """True si el perfil ya tiene alguna clase lista para cerrarse localmente sin red."""
+    from zoom2txt.blackboard.registry import recording_key
+    from zoom2txt.core.pipeline import local_completion_ready
+    from zoom2txt.storage import StateStore
+    from zoom2txt.work_items import local_continuations
+
+    try:
+        items = local_continuations(settings)
+    except Exception:  # noqa: BLE001 — comprobación defensiva en el arranque
+        items = []
+    for item in items:
+        key = item.get("job_key") or recording_key(item["course_id"], item["meeting_id"])
+        if local_completion_ready(settings, key):
+            return True
+    try:
+        jobs = StateStore(settings).list("job")
+    except Exception:  # noqa: BLE001 — comprobación defensiva en el arranque
+        jobs = []
+    for job in jobs:
+        if job.get("status") == "done":
+            continue
+        key = str(job.get("id", "") or "")
+        if key and local_completion_ready(settings, key):
+            return True
+    return False
+
+
 def main() -> int:
     # QtWebEngine (login de Blackboard) debe importarse antes de crear
     # la QApplication, y requiere compartir contextos OpenGL.
@@ -53,7 +88,7 @@ def main() -> int:
     import PySide6.QtWebEngineWidgets  # noqa: F401
 
     app = QApplication(sys.argv)
-    app.setApplicationName("Zoom2TXT")
+    app.setApplicationName("Zoom2TXT Gemini")
 
     from zoom2txt.gui.icon import make_app_icon
     from zoom2txt.gui.style import apply_theme
@@ -112,7 +147,8 @@ def main() -> int:
         write_private_json(secret, {"test": "dummy"})
         state = StateStore(settings)
         state.put("test", "one", ok=True)
-        from zoom2txt.workflow import WorkLedger
+        from zoom2txt.transcription.gemini_engine import ffmpeg_path
+        from zoom2txt.workflow import DAILY_LIMIT, WorkLedger
 
         ledger = WorkLedger(settings)
         window._navigate(4)
@@ -176,7 +212,8 @@ def main() -> int:
             "backlog_created": window.stack.currentWidget() is window.backlog,
             "health_created": window.health.table.columnCount() == 3,
             "assistant_created": hasattr(window, "assistant") and window.assistant is not None,
-            "daily_budget": ledger.daily()["remaining"] == 6,
+            "daily_budget": ledger.daily()["remaining"] == DAILY_LIMIT,
+            "ffmpeg": ffmpeg_path() is not None,
             "js_runtime": runtime_ok,
         }
         target = Path(sys.argv[sys.argv.index("--self-test") + 1])
@@ -195,7 +232,7 @@ def main() -> int:
                 "health_created",
                 "assistant_created",
                 "daily_budget",
-                "js_runtime",
+                "ffmpeg",
             )
         )
         result["passed"] = passed
@@ -222,14 +259,17 @@ def main() -> int:
         if not lock.tryLock(0):
             QMessageBox.information(
                 None,
-                "Zoom2TXT ya está abierta",
+                "Zoom2TXT Gemini ya está abierta",
                 "Usa la ventana que ya está abierta. Se evita ejecutar la misma clase desde dos instancias.",
             )
             return 0
         app._instance_lock = lock
-        from zoom2txt.oauth_storage import recover_oauth_change
+        from zoom2txt.edition_import import import_classic_data
 
-        recover_oauth_change()
+        try:
+            imported = import_classic_data()
+        except Exception:  # noqa: BLE001 — sin importación se configura desde cero
+            imported = None
 
         settings = Settings.load()
         # v2.4.3: las versiones anteriores guardaban el WebVTT progresivo
@@ -240,9 +280,14 @@ def main() -> int:
         from zoom2txt.cleaning.subtitle_cleaner import (
             migrar_transcripciones_anteriores,
         )
+        from zoom2txt.housekeeping import sweep_stale_secrets
         from zoom2txt.storage import StateStore, digest
 
         state = StateStore(settings)
+        try:
+            sweep_stale_secrets(settings)
+        except Exception:  # noqa: BLE001, S110
+            pass
         convertidas = migrar_transcripciones_anteriores(settings.transcripts_dir / state.namespace)
         convertidas += migrar_transcripciones_anteriores(settings.transcripts_dir, recursive=False)
         if settings.drive_dir:
@@ -260,7 +305,12 @@ def main() -> int:
 
         Registry(settings)  # Establish ownership of the legacy history before account changes.
         apply_theme(app, settings.theme)
-        if credentials_status(settings):
+        missing = credentials_status(settings)
+        if missing and not (
+            missing == ["gemini"]
+            and settings.wizard_done
+            and _has_local_recoverable_work(settings)
+        ):
             wizard = SetupWizard(settings)
             if wizard.exec() != wizard.DialogCode.Accepted:
                 return 0
@@ -269,6 +319,13 @@ def main() -> int:
         available = app.primaryScreen().availableGeometry()
         window.resize(min(1280, available.width() - 40), min(840, available.height() - 40))
         window.show()
+        if imported:
+            window.toasts.notify(
+                "Datos importados de Zoom2TXT",
+                _import_toast_message(imported),
+                "success",
+                9000,
+            )
         return app.exec()
     except Exception:  # noqa: BLE001 — último recurso: diálogo, no traceback
         from zoom2txt.config import DEBUG_DIR

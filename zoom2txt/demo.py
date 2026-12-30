@@ -15,6 +15,12 @@ DEMO_COURSES = (
     "SEGURIDAD APLICADA / DEMO-202",
     "ANALÍTICA DE DATOS / DEMO-303",
 )
+DEMO_STAGE_LABELS = (
+    "Descargando MP4…",
+    "Preparando el audio…",
+    "Transcribiendo con Gemini…",
+    "Verificando TXT…",
+)
 
 
 def demo_settings() -> Settings:
@@ -66,7 +72,7 @@ class DemoMainWindow(MainWindow):
         self._demo_tick = 0
         super().__init__(settings)
         self._refresh_courses()
-        self.setWindowTitle("Zoom2TXT · Demostración")
+        self.setWindowTitle("Zoom2TXT Gemini · Demostración")
         self.settings_btn.setEnabled(False)
         self.settings_btn.setToolTip("Las cuentas están desactivadas en la demostración.")
         self.history_btn.setEnabled(False)
@@ -245,7 +251,7 @@ class DemoMainWindow(MainWindow):
         self.skip_all_btn.hide()
         self.delete_chk.setEnabled(False)
         self.scan_status.setText(
-            "Modo demo · datos sintéticos. No se conecta a Blackboard, Zoom, Google ni YouTube."
+            "Modo demo · datos sintéticos. No se conecta a Blackboard, Zoom ni Gemini."
         )
         for row in range(self.table.rowCount()):
             self._set_class_status(
@@ -283,16 +289,10 @@ class DemoMainWindow(MainWindow):
             return
         row = self._demo_queue[self._demo_position]
         item = self._scan_items[row]
-        labels = (
-            "Descargando MP4…",
-            "Subiendo como no listado…",
-            "Esperando subtítulos…",
-            "Verificando TXT…",
-        )
         self._active_queue_index = self._demo_position
         self._on_stage(self._demo_stage)
         self._set_class_status(
-            row, labels[self._demo_stage], "Simulación local; no se envían datos."
+            row, DEMO_STAGE_LABELS[self._demo_stage], "Simulación local; no se envían datos."
         )
         self.queue_label.setText(
             f"Clase {self._demo_position + 1}/{len(self._demo_queue)} · {item['course_name']}"

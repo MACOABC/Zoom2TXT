@@ -21,9 +21,10 @@ from PySide6.QtWidgets import (
 from zoom2txt.blackboard.registry import Registry
 from zoom2txt.gui import style
 from zoom2txt.storage import StateStore, file_ok
+from zoom2txt.workflow import DAILY_LIMIT
 
 LABELS = {
-    "daily_limit": "Para otro día · límite de 6",
+    "daily_limit": f"Para otro día · límite de {DAILY_LIMIT}",
     "done": "Completada",
     "sync_pending": "Copia local pendiente",
     "waiting_captions": "Esperando subtítulos",
@@ -37,6 +38,8 @@ LABELS = {
     "pending": "Pendiente",
     "duplicate": "Alternativa descartada",
     "transcribed": "TXT validado",
+    "transcribing": "Tramos guardados",
+    "verifying": "Verificando TXT",
     "cleanup_pending": "TXT guardado · eliminación remota pendiente",
 }
 
@@ -105,8 +108,8 @@ class HistoryDialog(QDialog):
     def _actions(self, index):
         self.restore_btn.setVisible(index == 0)
         self.resume_btn.setVisible(index == 1)
-        self.link_btn.setVisible(index == 1)
-        self.reset_upload_btn.setVisible(index == 1)
+        self.link_btn.hide()
+        self.reset_upload_btn.hide()
 
     def refresh(self):
         self._records = self.registry.records()
@@ -116,6 +119,12 @@ class HistoryDialog(QDialog):
             for i, row in enumerate(rows):
                 status = LABELS.get(row.get("status"), row.get("status", "Pendiente"))
                 if (
+                    table is self.jobs
+                    and row.get("paused")
+                    and row.get("status") not in ("done", "transcribed", "sync_pending")
+                ):
+                    status = "En pausa"
+                if (
                     row.get("status") == "done"
                     and table is self.records
                     and not file_ok(row.get("path"), row.get("checksum", ""))
@@ -123,10 +132,23 @@ class HistoryDialog(QDialog):
                     status = "Falta el TXT o fue modificado"
                 if row.get("cleanup_pending"):
                     status += " · borrado YouTube pendiente"
+                detail = row.get("error") or row.get("note", "")
+                if table is self.jobs:
+                    raw_warnings = row.get("gemini_warnings")
+                    warnings = (
+                        [str(w) for w in raw_warnings if w]
+                        if isinstance(raw_warnings, (list, tuple))
+                        else []
+                    )
+                    if warnings:
+                        summary = "; ".join(warnings[:3]) + ("…" if len(warnings) > 3 else "")
+                        detail = (
+                            f"{detail} · Revisar: {summary}" if detail else f"Revisar: {summary}"
+                        )
                 values = [
                     row.get("display_name") or row.get("name", "Clase"),
                     status,
-                    row.get("error") or row.get("note", ""),
+                    detail,
                 ]
                 for j, value in enumerate(values):
                     cell = QTableWidgetItem(str(value))
