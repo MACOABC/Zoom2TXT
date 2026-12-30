@@ -117,6 +117,9 @@ class GatewayTimeoutTests(unittest.TestCase):
                 ok, message = self.gateway().test_connection()
         finally:
             release.set()
+            for thread in threading.enumerate():
+                if thread.name == "espera":
+                    thread.join(5)  # termina por detrás y guarda la lista de modelos
         self.assertFalse(ok)
         self.assertIn("tiempo de espera", message)
         self.assertLess(time.monotonic() - started, 5)

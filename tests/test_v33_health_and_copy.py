@@ -16,7 +16,7 @@ from zoom2txt import config, health
 from zoom2txt.gui import main_window
 from zoom2txt.gui.health_view import HealthView
 from zoom2txt.storage import StateStore
-from zoom2txt.transcription import gemini_engine as ge
+from zoom2txt.transcription import audio, quota
 
 
 @contextmanager
@@ -50,7 +50,7 @@ class HealthAndHonestCopyTests(unittest.TestCase):
             patch.object(health, "credentials_status", return_value=[]),
             patch.object(config, "load_gemini_api_key", return_value="clave-ficticia-123"),
             patch("google.genai.Client"),
-            patch.object(ge, "ffmpeg_path", return_value=None),
+            patch.object(audio, "ffmpeg_path", return_value=None),
             patch.object(health, "yt_dlp_path", return_value=None),
         )
 
@@ -73,23 +73,23 @@ class HealthAndHonestCopyTests(unittest.TestCase):
             ),
         ):
             campus.return_value.is_logged_in.return_value = True
-            gemini.return_value.models.get.return_value = SimpleNamespace(display_name=ge.MODEL)
+            gemini.return_value.models.get.return_value = SimpleNamespace(display_name=quota.MODEL)
             results = health.full_health(self.s)
         by_key = {r.key: r for r in results}
         self.assertEqual(by_key["youtube"].status, "ok")
-        quota = by_key["gemini_quota"]
-        self.assertEqual(quota.status, "warning")
-        self.assertIn("No se pudo comprobar", quota.summary)
-        self.assertNotIn("secreto-xyz-123456", quota.detail)
+        row = by_key["gemini_quota"]
+        self.assertEqual(row.status, "warning")
+        self.assertIn("No se pudo comprobar", row.summary)
+        self.assertNotIn("secreto-xyz-123456", row.detail)
 
     def test_full_health_quota_detail_respects_auto_resume_setting(self):
         p_cookie, p_bb, p_creds, p_key, p_genai, p_ff, p_yt = self._health_patches()
         store = StateStore(self.s)
-        for model in ge.active_ladder():
-            ge.remember_exhausted(store, model, 3600)
+        for model in quota.active_ladder():
+            quota.remember_exhausted(store, model, 3600)
         with p_cookie, p_bb as campus, p_creds, p_key, p_genai as gemini, p_ff, p_yt:
             campus.return_value.is_logged_in.return_value = True
-            gemini.return_value.models.get.return_value = SimpleNamespace(display_name=ge.MODEL)
+            gemini.return_value.models.get.return_value = SimpleNamespace(display_name=quota.MODEL)
             with self.subTest(auto_resume_quota=False):
                 self.s.auto_resume_quota = False
                 by_key = {r.key: r for r in health.full_health(self.s)}
@@ -107,15 +107,15 @@ class HealthAndHonestCopyTests(unittest.TestCase):
     def test_full_health_quota_detail_uses_fallback_note_when_fallback_free(self):
         p_cookie, p_bb, p_creds, p_key, p_genai, p_ff, p_yt = self._health_patches()
         store = StateStore(self.s)
-        ge.remember_exhausted(store, ge.MODEL, 3600)
+        quota.remember_exhausted(store, quota.MODEL, 3600)
         self.s.transcribe_fallback = True
         self.s.auto_resume_quota = False
         with p_cookie, p_bb as campus, p_creds, p_key, p_genai as gemini, p_ff, p_yt:
             campus.return_value.is_logged_in.return_value = True
-            gemini.return_value.models.get.return_value = SimpleNamespace(display_name=ge.MODEL)
+            gemini.return_value.models.get.return_value = SimpleNamespace(display_name=quota.MODEL)
             by_key = {r.key: r for r in health.full_health(self.s)}
             self.assertIn("Gemini 3.5 Transcribe", by_key["gemini_quota"].detail)
-            ge.remember_exhausted(store, ge.SECONDARY_TRANSCRIBE_MODEL, 3600)
+            quota.remember_exhausted(store, quota.SECONDARY_TRANSCRIBE_MODEL, 3600)
             by_key = {r.key: r for r in health.full_health(self.s)}
         self.assertIn("Flash-Lite", by_key["gemini_quota"].detail)
 

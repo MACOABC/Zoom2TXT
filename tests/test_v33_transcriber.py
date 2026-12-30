@@ -10,7 +10,7 @@ from unittest.mock import patch
 import test_hardening as base
 from test_gemini_engine import APIError, FakeClient, busy, response, transcriber
 
-from zoom2txt.transcription import gemini_engine as ge
+from zoom2txt.transcription import gemini_client, quota
 
 
 class TranscriberTests(unittest.TestCase):
@@ -20,7 +20,7 @@ class TranscriberTests(unittest.TestCase):
     def test_transient_uploads_wait_and_recover(self):
         for failures in ([busy(), busy()], [ConnectionError("conexión simulada")]):
             with self.subTest(errors=len(failures)):
-                client = FakeClient({ge.MODEL: [response("clase de prueba")]})
+                client = FakeClient({quota.MODEL: [response("clase de prueba")]})
                 tr, clock = transcriber(client)
                 active = NS(name="files/simulado", state=NS(name="ACTIVE"))
                 with patch.object(client, "upload", side_effect=[*failures, active]) as upload:
@@ -28,13 +28,13 @@ class TranscriberTests(unittest.TestCase):
                         tr.transcribe(Path(__file__), lambda _: None).text, "clase de prueba"
                     )
                 self.assertEqual(upload.call_count, len(failures) + 1)
-                self.assertEqual(clock.slept, [20.0, 40.0][: len(failures)])
-                self.assertEqual((client.calls, client.deleted), ([ge.MODEL], 1))
+                self.assertEqual(clock.slept, [5.0, 15.0][: len(failures)])
+                self.assertEqual((client.calls, client.deleted), ([quota.MODEL], 1))
 
     def test_permanent_upload_error_and_pause_stop_immediately(self):
         pause = InterruptedError("pausa simulada")
         for failure, expected in (
-            (APIError(403, "clave rechazada"), ge.GeminiAuthError),
+            (APIError(403, "clave rechazada"), gemini_client.GeminiAuthError),
             (pause, InterruptedError),
         ):
             with self.subTest(error=expected):
@@ -56,10 +56,10 @@ class TranscriberTests(unittest.TestCase):
         tr, _ = transcriber(client)
         with (
             patch.object(client, "upload", side_effect=busy()) as upload,
-            self.assertRaises(ge.GeminiUnavailable),
+            self.assertRaises(gemini_client.GeminiUnavailable),
         ):
             tr.transcribe(Path(__file__), lambda _: None)
-        self.assertEqual(upload.call_count, ge.MAX_TRANSIENT_RETRIES + 1)
+        self.assertEqual(upload.call_count, len(gemini_client.RETRY_SECONDS) + 1)
         self.assertEqual(client.calls, [])
 
     def test_failed_processing_never_generates_content(self):
@@ -70,40 +70,26 @@ class TranscriberTests(unittest.TestCase):
         with (
             patch.object(client, "upload", return_value=processing),
             patch.object(client, "get", return_value=failed),
-            self.assertRaises(ge.GeminiUnavailable),
+            self.assertRaises(gemini_client.GeminiUnavailable),
         ):
             tr.transcribe(Path(__file__), lambda _: None)
         self.assertEqual(client.calls, [])
 
-    def test_long_audio_when_only_fallback_is_available(self):
-        for limit in (None, 900):
-            with self.subTest(limit=limit):
-                client = FakeClient(
-                    {ge.FALLBACK_MODEL: [response("respaldo", transcription=False)]}
-                )
-                tr, _ = transcriber(
-                    client, exhausted={ge.MODEL, ge.SECONDARY_TRANSCRIBE_MODEL}
-                )
-                tr.max_generic_seconds = limit
-                if limit is None:
-                    self.assertEqual(
-                        tr.transcribe(Path(__file__), lambda _: None, seconds=1300).text, "respaldo"
-                    )
-                    self.assertEqual(client.calls, [ge.FALLBACK_MODEL])
-                else:
-                    with self.assertRaises(ge.FallbackNeedsSplit):
-                        tr.transcribe(Path(__file__), lambda _: None, seconds=1300)
-                    self.assertEqual(client.calls, [])
-                self.assertEqual((client.uploaded, client.deleted), (1, 1))
+    def test_audio_too_long_for_the_only_model_left_is_not_even_uploaded(self):
+        client = FakeClient({quota.FALLBACK_MODEL: [response("respaldo", transcription=False)]})
+        tr, _ = transcriber(client, exhausted={quota.MODEL, quota.SECONDARY_TRANSCRIBE_MODEL})
+        self.assertEqual(tr.max_seconds(), gemini_client.GENERIC_MAX_SECONDS)
+        with self.assertRaises(gemini_client.NeedsSplit):
+            tr.transcribe(Path(__file__), lambda _: None, seconds=1300)
+        self.assertEqual((client.calls, client.uploaded), ([], 0))
 
     def test_long_audio_splits_when_falling_back_to_secondary_transcribe(self):
-        client = FakeClient({ge.SECONDARY_TRANSCRIBE_MODEL: [response("ok 3.5")]})
-        tr, _ = transcriber(client, exhausted={ge.MODEL})
-        tr.max_generic_seconds = ge.GENERIC_MAX_SECONDS
-        with self.assertRaises(ge.FallbackNeedsSplit):
+        client = FakeClient({quota.SECONDARY_TRANSCRIBE_MODEL: [response("ok 3.5")]})
+        tr, _ = transcriber(client, exhausted={quota.MODEL})
+        with self.assertRaises(gemini_client.NeedsSplit):
             tr.transcribe(Path(__file__), lambda _: None, seconds=2700)
         self.assertEqual(client.calls, [])
         self.assertEqual(
             tr.transcribe(Path(__file__), lambda _: None, seconds=1350).text, "ok 3.5"
         )
-        self.assertEqual(client.calls, [ge.SECONDARY_TRANSCRIBE_MODEL])
+        self.assertEqual(client.calls, [quota.SECONDARY_TRANSCRIBE_MODEL])

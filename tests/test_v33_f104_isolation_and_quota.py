@@ -17,7 +17,7 @@ import test_hardening as base
 from zoom2txt import config, rag_engine, work_items
 from zoom2txt.security import write_private_json
 from zoom2txt.storage import StateStore
-from zoom2txt.transcription import gemini_engine as ge
+from zoom2txt.transcription import quota
 
 
 @contextmanager
@@ -154,16 +154,16 @@ class QuotaCredentialFingerprintTests(unittest.TestCase):
         store = StateStore(self.s)
         now = time.time()
 
-        expected_ladder = set(ge.active_ladder())
+        expected_ladder = set(quota.active_ladder())
         with patch.dict(os.environ, {"GEMINI_API_KEY": key_a}):
-            for model in ge.active_ladder():
-                ge.remember_exhausted(store, model, 3600, now=now)
+            for model in quota.active_ladder():
+                quota.remember_exhausted(store, model, 3600, now=now)
 
-            row = store.get("gemini_quota", ge.MODEL)
+            row = store.get("gemini_quota", quota.MODEL)
             self.assertEqual(row["key_fp"], expected_fp_a)
-            self.assertEqual(ge.exhausted_models(store, now=now), expected_ladder)
-            self.assertFalse(ge.quota_available(store, use_fallback=True))
-            self.assertEqual(ge.quota_resume_time(store, use_fallback=True, now=now), now + 3600)
+            self.assertEqual(quota.exhausted_models(store, now=now), expected_ladder)
+            self.assertFalse(quota.quota_available(store, use_fallback=True))
+            self.assertEqual(quota.quota_resume_time(store, use_fallback=True, now=now), now + 3600)
 
         with store.connect() as db:
             raw_records = json.dumps([tuple(r) for r in db.execute("SELECT * FROM records").fetchall()])
@@ -172,26 +172,26 @@ class QuotaCredentialFingerprintTests(unittest.TestCase):
 
         # Con otra clave efectiva (p. ej. cambio de GEMINI_API_KEY sin pasar por UI), se ignora.
         with patch.dict(os.environ, {"GEMINI_API_KEY": key_b}):
-            self.assertEqual(ge.exhausted_models(store, now=now), set())
-            self.assertTrue(ge.quota_available(store, use_fallback=True))
-            self.assertEqual(ge.quota_resume_time(store, use_fallback=True, now=now), 0.0)
+            self.assertEqual(quota.exhausted_models(store, now=now), set())
+            self.assertTrue(quota.quota_available(store, use_fallback=True))
+            self.assertEqual(quota.quota_resume_time(store, use_fallback=True, now=now), 0.0)
 
         # Sin clave configurada, una fila etiquetada de otra clave tampoco bloquea.
-        self.assertEqual(ge.exhausted_models(store, now=now), set())
-        self.assertEqual(ge.quota_resume_time(store, use_fallback=True, now=now), 0.0)
+        self.assertEqual(quota.exhausted_models(store, now=now), set())
+        self.assertEqual(quota.quota_resume_time(store, use_fallback=True, now=now), 0.0)
 
         # Volver a la clave original recupera la cuota vigente de esa credencial.
         with patch.dict(os.environ, {"GEMINI_API_KEY": key_a}):
-            self.assertEqual(ge.exhausted_models(store, now=now), expected_ladder)
-            self.assertEqual(ge.quota_resume_time(store, use_fallback=True, now=now), now + 3600)
+            self.assertEqual(quota.exhausted_models(store, now=now), expected_ladder)
+            self.assertEqual(quota.quota_resume_time(store, use_fallback=True, now=now), now + 3600)
 
     def test_legacy_untagged_quota_row_remains_compatible(self):
         store = StateStore(self.s)
         now = time.time()
-        store.put("gemini_quota", ge.MODEL, until=now + 3600)
+        store.put("gemini_quota", quota.MODEL, until=now + 3600)
         with patch.dict(os.environ, {"GEMINI_API_KEY": "clave-ficticia-gamma-003"}):
-            self.assertEqual(ge.exhausted_models(store, now=now), {ge.MODEL})
-            self.assertEqual(ge.quota_resume_time(store, use_fallback=False, now=now), now + 3600)
+            self.assertEqual(quota.exhausted_models(store, now=now), {quota.MODEL})
+            self.assertEqual(quota.quota_resume_time(store, use_fallback=False, now=now), now + 3600)
 
 
 if __name__ == "__main__":

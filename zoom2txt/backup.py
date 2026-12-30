@@ -65,10 +65,10 @@ def _filter_gemini_stats(stats: object) -> dict | None:
     if not isinstance(stats, dict):
         return None
     cleaned: dict = {}
-    for field in ("pieces", "words", "sparse_skipped", "splits"):
+    for field in ("pieces", "words", "recovered_words", "splits"):
         if field in stats and _is_int(stats[field]):
             cleaned[field] = stats[field]
-    for field in ("no_speech", "quality_known", "has_time_marks", "time_marks"):
+    for field in ("no_speech", "quality_known", "has_time_marks", "time_marks", "exact_times"):
         if field in stats and isinstance(stats[field], bool):
             cleaned[field] = stats[field]
     models = stats.get("models")

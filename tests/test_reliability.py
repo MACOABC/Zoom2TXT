@@ -26,7 +26,7 @@ class ReliabilityTests(unittest.TestCase):
         with (
             patch.object(health, "credentials_status", return_value=[]),
             patch.object(health, "yt_dlp_path", return_value=str(tool)),
-            patch("zoom2txt.transcription.gemini_engine.ffmpeg_path", return_value=str(runtime)),
+            patch("zoom2txt.transcription.audio.ffmpeg_path", return_value=str(runtime)),
             patch.object(
                 health.shutil,
                 "disk_usage",
@@ -59,7 +59,7 @@ class ReliabilityTests(unittest.TestCase):
         with (
             patch.object(health, "credentials_status", return_value=[]),
             patch.object(health, "yt_dlp_path", return_value=str(tool)),
-            patch("zoom2txt.transcription.gemini_engine.ffmpeg_path", return_value=str(runtime)),
+            patch("zoom2txt.transcription.audio.ffmpeg_path", return_value=str(runtime)),
             patch.object(
                 health.shutil,
                 "disk_usage",

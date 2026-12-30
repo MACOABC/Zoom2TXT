@@ -24,7 +24,7 @@ from zoom2txt.core import pipeline
 from zoom2txt.gui import main_window, setup_wizard, workers
 from zoom2txt.gui.health_view import HealthView
 from zoom2txt.storage import StateStore
-from zoom2txt.transcription import gemini_engine as ge
+from zoom2txt.transcription import quota
 
 TEXTS = ["Primera parte de la clase sintética.", "Segunda parte con un ejemplo distinto."]
 
@@ -151,7 +151,7 @@ class LocalCloseTests(unittest.TestCase):
         for item in (first, last):
             item["play_url"] = f"https://campus.zoom.us/rec/play/{item['meeting_id']}"
         store = StateStore(self.s)
-        for model in ge.active_ladder():
+        for model in quota.active_ladder():
             store.put("gemini_quota", model, until=time.time() + 3600)
         worker = workers.QueueWorker([first, local, last], "", self.s)
         pending, done, finished = [], [], []

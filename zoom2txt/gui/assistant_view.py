@@ -399,9 +399,9 @@ class ApiKeyGuideDialog(QDialog):
 def _clear_quota_if_key_changed(settings: Settings, before: str, after: str) -> None:
     if after and after != before:
         try:
-            from zoom2txt.transcription import gemini_engine
+            from zoom2txt.transcription import quota
 
-            gemini_engine.clear_exhausted(StateStore(settings))
+            quota.clear_exhausted(StateStore(settings))
         except Exception:  # noqa: BLE001, S110 — limpiar cuota no debe impedir guardar
             pass
 

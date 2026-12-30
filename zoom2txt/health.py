@@ -138,7 +138,7 @@ def quick_health(settings: Settings) -> list[HealthResult]:
             HealthResult("disk", "Espacio en disco", "error", "No se pudo medir", str(exc))
         )
 
-    from zoom2txt.transcription.gemini_engine import ffmpeg_path
+    from zoom2txt.transcription.audio import ffmpeg_path
 
     converter = ffmpeg_path()
     extractor = yt_dlp_path()
@@ -231,7 +231,7 @@ def full_health(settings: Settings, cancelled=lambda: False) -> list[HealthResul
     if cancelled():
         return results
 
-    from zoom2txt.transcription.gemini_engine import ffmpeg_path
+    from zoom2txt.transcription.audio import ffmpeg_path
 
     converter = ffmpeg_path()
     if converter and by_key.get("engines") and by_key["engines"].status != "error":
@@ -296,7 +296,7 @@ def full_health(settings: Settings, cancelled=lambda: False) -> list[HealthResul
         return list(by_key.values())
     try:
         from zoom2txt.config import load_gemini_api_key
-        from zoom2txt.transcription.gemini_engine import MODEL
+        from zoom2txt.transcription.quota import MODEL
 
         key = load_gemini_api_key()
         if not key:
@@ -323,26 +323,26 @@ def full_health(settings: Settings, cancelled=lambda: False) -> list[HealthResul
 
     try:
         from zoom2txt.ai_models import next_pacific_midnight
-        from zoom2txt.transcription import gemini_engine
+        from zoom2txt.transcription import quota
         from zoom2txt.workflow import LOCAL_ZONE
 
         now = time.time()
         store = StateStore(settings)
-        exhausted = gemini_engine.exhausted_models(store, now=now)
-        if gemini_engine.MODEL in exhausted:
-            resume_at = gemini_engine.quota_resume_time(store, use_fallback=False, now=now)
+        exhausted = quota.exhausted_models(store, now=now)
+        if quota.MODEL in exhausted:
+            resume_at = quota.quota_resume_time(store, use_fallback=False, now=now)
             if resume_at <= now:
-                resume_at = next_pacific_midnight(now) + gemini_engine.QUOTA_RENEW_BUFFER_SECONDS
+                resume_at = next_pacific_midnight(now) + quota.QUOTA_RENEW_BUFFER_SECONDS
             hhmm = datetime.fromtimestamp(resume_at, LOCAL_ZONE).strftime("%H:%M")
             fallback_active = bool(getattr(settings, "transcribe_fallback", True))
             next_fallback = (
-                next((m for m in gemini_engine.FALLBACK_MODELS if m not in exhausted), None)
+                next((m for m in quota.FALLBACK_MODELS if m not in exhausted), None)
                 if fallback_active
                 else None
             )
             auto_resume = bool(getattr(settings, "auto_resume_quota", True))
             if next_fallback:
-                fb_label = gemini_engine.MODEL_LABELS.get(next_fallback, next_fallback)
+                fb_label = quota.MODEL_LABELS.get(next_fallback, next_fallback)
                 detail = f"Mientras tanto se usa {fb_label}"
             elif auto_resume:
                 detail = "La tanda se retoma sola si la app está abierta"
@@ -351,8 +351,8 @@ def full_health(settings: Settings, cancelled=lambda: False) -> list[HealthResul
                     "Reanudación automática desactivada; pulsa «Continuar pendientes» "
                     "cuando se renueve"
                 )
-            model_name = gemini_engine.MODEL_LABELS.get(
-                gemini_engine.MODEL, gemini_engine.MODEL
+            model_name = quota.MODEL_LABELS.get(
+                quota.MODEL, quota.MODEL
             )
             by_key["gemini_quota"] = HealthResult(
                 "gemini_quota",

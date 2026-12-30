@@ -23,6 +23,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
+from zoom2txt.google_errors import ErrorInfo
+
 AUTO_MODEL = "auto"
 PACIFIC = ZoneInfo("America/Los_Angeles")
 
@@ -130,65 +132,9 @@ def next_pacific_midnight(now: float | None = None) -> float:
     return tomorrow.timestamp()
 
 
-@dataclass
-class ErrorInfo:
-    kind: str  # rate_minute | rate_day | missing | auth | overloaded | blocked | network | bad_request | other
-    retry_after: int = 30
-    message: str = ""
-
-
-def classify_error(exc: BaseException) -> ErrorInfo:
-    """Traduce cualquier excepción del SDK en una categoría accionable."""
-    text = str(exc)
-    low = text.lower()
-    code = getattr(exc, "code", None)
-    retry = 30
-    match = re.search(r"retry(?:delay)?['\"]?\s*[:=in]+\s*['\"]?(\d+(?:\.\d+)?)\s*s", text, flags=re.I)
-    if match:
-        retry = max(5, min(600, math.ceil(float(match.group(1)))))
-    if code == 429 or "429" in text or "resource_exhausted" in low or "quota" in low:
-        per_day = "perday" in low.replace("_", "").replace(" ", "") or "per day" in low
-        return ErrorInfo("rate_day" if per_day else "rate_minute", retry, text)
-    if (
-        code in (401, 403)
-        or "api_key_invalid" in low
-        or "api key not valid" in low
-        or "permission_denied" in low
-        or "unauthenticated" in low
-    ):
-        # 403 por modelo no habilitado para la cuenta también llega aquí; se
-        # distingue porque la clave sí funciona con otros modelos.
-        if "api key" in low or "api_key" in low or code == 401 or "unauthenticated" in low:
-            return ErrorInfo("auth", 0, text)
-        return ErrorInfo("missing", 0, text)
-    if (
-        code == 404
-        or "not_found" in low
-        or "not found" in low
-        or "is not supported for generatecontent" in low
-    ):
-        return ErrorInfo("missing", 0, text)
-    if (
-        code in (500, 502, 503, 504)
-        or "unavailable" in low
-        or "overloaded" in low
-        or "high demand" in low
-        or "capacity" in low
-        or "deadline" in low
-        or "internal" in low
-        or re.search(r"\b50[0234]\b", text)
-    ):
-        return ErrorInfo("overloaded", retry, text)
-    if code == 400 or "invalid_argument" in low or "failed_precondition" in low:
-        return ErrorInfo("bad_request", 0, text)
-    if "safety" in low or "blocked" in low or "prohibited" in low:
-        return ErrorInfo("blocked", 0, text)
-    if any(
-        word in low
-        for word in ("connection", "timed out", "timeout", "getaddrinfo", "ssl", "network", "dns")
-    ):
-        return ErrorInfo("network", 15, text)
-    return ErrorInfo("other", 0, text)
+def short_wait(info: ErrorInfo) -> int:
+    """Segundos de pausa ante un límite por minuto (30 si Google no lo dice)."""
+    return max(5, min(600, math.ceil(info.retry_after or 30)))
 
 
 class ModelRouter:
@@ -295,7 +241,7 @@ class ModelRouter:
         if info.kind == "rate_day":
             self.store.put("ai_model_state", model_id, exhausted_until=next_pacific_midnight(now))
         elif info.kind == "rate_minute":
-            self._minute_cooldown[model_id] = now + max(5, info.retry_after)
+            self._minute_cooldown[model_id] = now + short_wait(info)
         elif info.kind == "missing":
             self.store.put("ai_model_state", model_id, missing_until=now + self.MISSING_TTL)
         elif info.kind == "overloaded":

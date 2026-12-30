@@ -153,6 +153,7 @@ class _Builder:
             meta = dict(metadata)
             if done and isinstance(meta.get("approx_minute"), int):
                 meta["approx_minute"] += round(done / SPEECH_WORDS_PER_MINUTE)
+                meta.pop("exact_minute", None)
             if len(words) <= room:
                 self._append(text, words, meta)
                 return
@@ -192,39 +193,54 @@ def join_chunks(chunks: list[tuple[str, int]]) -> str:
 
 
 # ── Transcripciones ───────────────────────────────────────────────
-_TIME_MARK_HEAD = re.compile(r"^\s*\[~?(\d{1,2}):(\d{2})(?::\d{2})?\]")
+_TIME_MARK_HEAD = re.compile(r"^\s*\[(~?)(\d{1,2}):(\d{2})(?::\d{2})?\]")
 
 
-def transcript_minutes(paragraphs: list[str]) -> list[int]:
-    """Minuto de cada párrafo de una transcripción.
+def transcript_minutes(paragraphs: list[str]) -> list[dict]:
+    """Minuto de cada párrafo de una transcripción: ``{"approx_minute": 35}``.
 
-    Una marca inicial ``[H:MM]`` o ``[~H:MM]`` fija el ancla y los párrafos
-    siguientes avanzan desde ella a ~140 palabras por minuto. Sin marcas, se
-    estima desde el comienzo de la clase."""
-    minutes: list[int] = []
+    Una marca inicial ``[H:MM]`` es el minuto exacto (se añade ``"exact_minute": True``)
+    y ``[~H:MM]`` uno estimado. Los párrafos sin marca avanzan desde la última a ~140
+    palabras por minuto o, si no hay ninguna, desde el comienzo de la clase."""
+    minutes: list[dict] = []
     running_words = 0
     anchor: int | None = None
     anchor_words = 0
     for paragraph in paragraphs:
         match = _TIME_MARK_HEAD.match(paragraph)
         if match:
-            anchor = int(match.group(1)) * 60 + int(match.group(2))
+            anchor = int(match.group(2)) * 60 + int(match.group(3))
             anchor_words = running_words
-            minutes.append(max(1, anchor))
+            exact = not match.group(1)
+            minutes.append(
+                {"approx_minute": anchor, "exact_minute": True}
+                if exact
+                else {"approx_minute": max(1, anchor)}
+            )
         elif anchor is not None:
             advanced = round((running_words - anchor_words) / SPEECH_WORDS_PER_MINUTE)
-            minutes.append(max(1, anchor + advanced))
+            minutes.append({"approx_minute": max(1, anchor + advanced)})
         else:
-            minutes.append(max(1, round(running_words / SPEECH_WORDS_PER_MINUTE) + 1))
+            minutes.append(
+                {"approx_minute": max(1, round(running_words / SPEECH_WORDS_PER_MINUTE) + 1)}
+            )
         running_words += len(paragraph.split())
     return minutes
+
+
+def minute_label(minute: int, exact: bool = False) -> str:
+    """«min 35» o «1 h 05 min», con «~» si el minuto es estimado."""
+    about = "" if exact else "~"
+    if minute < 60:
+        return f"min {about}{minute}"
+    return f"{about}{minute // 60} h {minute % 60:02d} min"
 
 
 def transcript_sections(text: str, base_metadata: dict | None = None) -> list[SectionData]:
     paragraphs = split_paragraphs(text)
     return [
-        SectionData(text=p, metadata={**(base_metadata or {}), "approx_minute": minute})
-        for p, minute in zip(paragraphs, transcript_minutes(paragraphs), strict=True)
+        SectionData(text=paragraph, metadata={**(base_metadata or {}), **minute})
+        for paragraph, minute in zip(paragraphs, transcript_minutes(paragraphs), strict=True)
     ]
 
 

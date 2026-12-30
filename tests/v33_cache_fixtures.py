@@ -12,6 +12,7 @@ from test_gemini_engine import varied
 
 from zoom2txt.core import pipeline
 from zoom2txt.storage import StateStore
+from zoom2txt.transcription import gemini_client, quota
 from zoom2txt.transcription import gemini_engine as ge
 
 
@@ -28,7 +29,7 @@ def write_cache(settings, key, texts, *, source="fuente-sintetica", warnings=Non
     workspace.mkdir(parents=True, exist_ok=True)
     manifest = {
         "source": source,
-        "model": ge.MODEL,
+        "model": quota.MODEL,
         "duration": 600.0 * len(texts),
         "chunk_seconds": 600.0,
         "silences": [],
@@ -52,7 +53,7 @@ def write_cache(settings, key, texts, *, source="fuente-sintetica", warnings=Non
         manifest["done"][str(index)] = {
             "file": name,
             "words": len(text.split()),
-            "models": [ge.MODEL] if was_sent else [],
+            "models": [quota.MODEL] if was_sent else [],
             "sha256": hashlib.sha256(data).hexdigest(),
             "start": start,
             "end": start + 600.0,
@@ -67,16 +68,17 @@ class ScriptedTranscriber:
     """Cada paso consume una petición. Una petición inesperada falla inmediatamente."""
 
     def __init__(self, *steps, model=None):
-        self.model = ge.MODEL
-        self.fallback_model = ge.FALLBACK_MODEL
+        self.model = quota.MODEL
+        self.fallback_model = quota.FALLBACK_MODEL
         self.next_model = model or self.model
         self.steps = list(steps)
         self.calls = []
         self.rate_waits = 0
-        self.max_generic_seconds = None
 
-    def ladder(self):
-        return [self.next_model]
+    def max_seconds(self):
+        return gemini_client.MODEL_MAX_SECONDS.get(
+            self.next_model, gemini_client.GENERIC_MAX_SECONDS
+        )
 
     def transcribe(self, audio, log, cancel=None, seconds=None):
         self.calls.append(seconds)
@@ -87,11 +89,11 @@ class ScriptedTranscriber:
             raise step
         if callable(step):
             step = step()
-        if isinstance(step, ge.ChunkResult):
+        if isinstance(step, gemini_client.ChunkResult):
             return step
         if step == "BUCLE":
-            return ge.ChunkResult("", "MAX_TOKENS", 1, 1, 1, self.next_model)
-        return ge.ChunkResult(step, "FinishReason.STOP", 1, 1, 1, self.next_model)
+            return gemini_client.ChunkResult("", "MAX_TOKENS", 1, 1, 1, self.next_model)
+        return gemini_client.ChunkResult(step, "FinishReason.STOP", 1, 1, 1, self.next_model)
 
 
 def make_job(case, fake, *, analysis=(1200.0, [], []), key="a" * 24, **kwargs):

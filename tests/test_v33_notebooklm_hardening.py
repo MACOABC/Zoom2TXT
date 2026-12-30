@@ -25,7 +25,7 @@ from zoom2txt.gui.workers import CleanupWorker
 from zoom2txt.housekeeping import sweep_stale_secrets
 from zoom2txt.storage import StateStore, digest
 from zoom2txt.sync_contract import portable_class_record
-from zoom2txt.transcription import gemini_engine as ge
+from zoom2txt.transcription import quota
 
 
 class FakeNotebookLMRunner:
@@ -393,7 +393,7 @@ class NotebookLMHardeningTests(unittest.TestCase):
                     return path, {
                         "pieces": 1,
                         "words": 3,
-                        "models": {ge.MODEL: 1},
+                        "models": {quota.MODEL: 1},
                         "warnings": [],
                         "quality_known": True,
                     }

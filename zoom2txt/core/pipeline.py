@@ -21,14 +21,20 @@ from zoom2txt.config import DATA_DIR, Settings, load_gemini_api_key
 from zoom2txt.download.zoom_downloader import descargar_zoom
 from zoom2txt.security import read_private_json, redact, write_private_json
 from zoom2txt.storage import StateStore, digest, file_ok, resolve_course_name, safe_name
+from zoom2txt.transcription.gemini_client import GeminiAuthError
 from zoom2txt.transcription.gemini_engine import (
-    GeminiAuthError,
-    GeminiDailyQuota,
     assemble_cached,
     cleanup_workspace,
     finish_class,
     transcribir_con_gemini,
 )
+from zoom2txt.transcription.quota import (
+    QUOTA_MESSAGE,
+    GeminiDailyQuota,
+    quota_available,
+    quota_resume_time,
+)
+from zoom2txt.transcription.vocabulary import course_vocabulary
 
 Log = Callable[[str], None]
 Stage = Callable[[int], None]
@@ -215,9 +221,7 @@ def run_pipeline(
                     time_marks=use_time_marks,
                 )
                 if assembled is not None:
-                    txt = finish_class(
-                        assembled, name, settings.transcripts_dir / store.namespace, log
-                    )
+                    txt = finish_class(assembled, name, settings.transcripts_dir / store.namespace)
                     _confirm_transcript(
                         store,
                         key,
@@ -243,12 +247,6 @@ def run_pipeline(
                         raise GeminiAuthError(
                             "Falta tu clave de Gemini. Agrégala en Ajustes → Asistente IA; sin ella no se puede transcribir."
                         )
-                    from zoom2txt.transcription.gemini_engine import (
-                        QUOTA_MESSAGE,
-                        quota_available,
-                        quota_resume_time,
-                    )
-
                     use_fallback = bool(getattr(settings, "transcribe_fallback", True))
                     if not quota_available(store, use_fallback, api_key=api_key):
                         import datetime as _dt
@@ -321,8 +319,6 @@ def run_pipeline(
                             stage_seen["transcribing"] = True
                             on_stage(2)
                         log(text)
-
-                    from zoom2txt.transcription.gemini_engine import course_vocabulary
 
                     vocabulary = course_vocabulary(
                         store, str(store.get("job", key).get("course_id", ""))

@@ -48,6 +48,7 @@ from zoom2txt.documents import (
     chunk_text,
     extract_sections_from_file,
     join_chunks,
+    minute_label,
     skip_words,
 )
 from zoom2txt.library import TXT_SUFFIX, _course_from_name
@@ -1009,8 +1010,9 @@ def _locator(metadata: dict, source_type: str) -> str:
         parts.append(f"pág. {metadata['page']}")
     if metadata.get("slide"):
         parts.append(f"diap. {metadata['slide']}")
-    if metadata.get("approx_minute") and source_type == "transcript":
-        parts.append(f"min ~{metadata['approx_minute']}")
+    minute = metadata.get("approx_minute")
+    if isinstance(minute, int) and source_type == "transcript":
+        parts.append(minute_label(minute, bool(metadata.get("exact_minute"))))
     if metadata.get("cell"):
         parts.append(f"celda {metadata['cell']}")
     if metadata.get("section"):

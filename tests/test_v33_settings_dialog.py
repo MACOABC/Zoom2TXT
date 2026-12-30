@@ -16,7 +16,7 @@ from zoom2txt.gui.assistant_view import ApiKeyConfigDialog, AssistantView
 from zoom2txt.gui.settings_dialog import SettingsDialog
 from zoom2txt.gui.workers import GeminiConnectionTestWorker
 from zoom2txt.storage import StateStore
-from zoom2txt.transcription import gemini_engine as ge
+from zoom2txt.transcription import quota
 
 SAVED = "clave-ficticia-guardada-123"
 NEW = "clave-ficticia-reemplazo-456"
@@ -48,7 +48,7 @@ class SettingsDialogTests(unittest.TestCase):
 
     def set_quota(self):
         store = StateStore(self.s)
-        for model in (ge.MODEL, ge.FALLBACK_MODEL):
+        for model in (quota.MODEL, quota.FALLBACK_MODEL):
             store.put("gemini_quota", model, until=time.time() + 3600)
         return store
 
@@ -86,7 +86,7 @@ class SettingsDialogTests(unittest.TestCase):
         self.addCleanup(dialog.close)
         self.assertLess(dialog.minimumSizeHint().width(), 800)
         self.assertIn("Gemini Transcribe 1", dialog.fallback_chk.toolTip())
-        self.assertIn("45 min", dialog.fallback_chk.toolTip())
+        self.assertIn("6 pedidos", dialog.fallback_chk.toolTip())
         self.assertFalse(hasattr(dialog, "visibility"))
 
     def test_settings_reset_quota_only_when_the_effective_key_changes(self):

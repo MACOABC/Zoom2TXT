@@ -16,6 +16,7 @@ from v33_cache_fixtures import save_manifest, write_cache
 from zoom2txt.core import pipeline
 from zoom2txt.storage import StateStore, digest
 from zoom2txt.transcription import gemini_engine as ge
+from zoom2txt.transcription import quota
 
 KEY = "a" * 24
 SOURCE = "ab" * 32
@@ -52,7 +53,7 @@ class PipelineTests(unittest.TestCase):
         return path, {
             "pieces": 1,
             "words": 3,
-            "models": {ge.MODEL: 1},
+            "models": {quota.MODEL: 1},
             "warnings": [],
             "quality_known": True,
         }
@@ -79,7 +80,7 @@ class PipelineTests(unittest.TestCase):
             for target in (
                 "zoom2txt.core.pipeline.descargar_zoom",
                 "zoom2txt.core.pipeline.transcribir_con_gemini",
-                "zoom2txt.transcription.gemini_engine.quota_available",
+                "zoom2txt.core.pipeline.quota_available",
                 "zoom2txt.workflow.WorkLedger.admit",
             ):
                 stack.enter_context(

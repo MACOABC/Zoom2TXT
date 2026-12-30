@@ -15,12 +15,8 @@ from zoom2txt.blackboard import weeks as wk
 from zoom2txt.config import CLIENT_SECRETS_FILE, TOKEN_FILE, Settings
 from zoom2txt.core.pipeline import run_pipeline
 from zoom2txt.progress import ProgressLog
-from zoom2txt.transcription.gemini_engine import (
-    GeminiAuthError,
-    GeminiDailyQuota,
-    GeminiUnavailable,
-    quota_resume_time,
-)
+from zoom2txt.transcription.gemini_client import GeminiAuthError, GeminiUnavailable
+from zoom2txt.transcription.quota import GeminiDailyQuota, quota_resume_time
 from zoom2txt.transcription.youtube_engine import AuthorizationRequired
 from zoom2txt.workflow import DAILY_LIMIT, DailyLimitReached, WorkLedger
 

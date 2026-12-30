@@ -156,9 +156,9 @@ class SettingsDialog(QDialog):
         )
         self.fallback_chk.setChecked(getattr(settings, "transcribe_fallback", True))
         self.fallback_chk.setToolTip(
-            "Gemini Transcribe 1 procesa tramos de unos 45 min (~3 pedidos por clase de 2 horas). "
-            "Si agota su cuota o no responde, la app baja primero a Gemini 3.5 Transcribe (≤23 min) "
-            "y luego a Gemini 3.1 Flash-Lite (≤15 min), cada uno con su propia cuota gratuita."
+            "Una clase de 2 horas gasta unos 6 pedidos de Gemini Transcribe 1. Si se agota su cuota "
+            "o el servicio está caído, la app sigue con los otros dos modelos, cada uno con su "
+            "propia cuota gratuita."
         )
         form.addRow("Transcripción", self.fallback_chk)
         self.auto_resume_chk = QCheckBox(
@@ -168,12 +168,16 @@ class SettingsDialog(QDialog):
         self.auto_resume_chk.setChecked(getattr(settings, "auto_resume_quota", True))
         form.addRow("", self.auto_resume_chk)
         self.time_marks_chk = QCheckBox(
-            "Marcas de tiempo aproximadas cada 5 minutos en el TXT (por ejemplo [~0:05])"
+            "Poner en el TXT el minuto de cada párrafo, por ejemplo [0:35]"
+        )
+        self.time_marks_chk.setToolTip(
+            "Con Gemini Transcribe 1 el minuto es exacto. Con los modelos de respaldo es una "
+            "estimación y se escribe con una tilde: [~0:35]."
         )
         self.time_marks_chk.setChecked(getattr(settings, "txt_time_marks", True))
         form.addRow("", self.time_marks_chk)
         privacy_note = QLabel(
-            "El audio de cada clase se envía a Gemini en tramos de unos 45 minutos y la app pide "
+            "El audio de cada clase se envía a Gemini en tramos de unos 20 minutos y la app pide "
             "a Google borrar el audio al terminar cada tramo (si falla, Google lo elimina a las 48 h)."
         )
         privacy_note.setWordWrap(True)
@@ -436,9 +440,9 @@ class SettingsDialog(QDialog):
         if after and after != before:
             try:
                 from zoom2txt.storage import StateStore
-                from zoom2txt.transcription import gemini_engine
+                from zoom2txt.transcription import quota
 
-                gemini_engine.clear_exhausted(StateStore(settings))
+                quota.clear_exhausted(StateStore(settings))
             except Exception:  # noqa: BLE001, S110 — limpiar cuota no debe impedir guardar
                 pass
 

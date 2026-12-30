@@ -17,7 +17,9 @@ import test_hardening as base
 
 from zoom2txt import edition_import
 from zoom2txt.core import pipeline
+from zoom2txt.google_errors import classify_error
 from zoom2txt.storage import StateStore, digest
+from zoom2txt.transcription import audio, gemini_client, quality, quota, vocabulary
 from zoom2txt.transcription import gemini_engine as ge
 from zoom2txt.workflow import DailyLimitReached
 
@@ -118,67 +120,67 @@ class Clock:
 
 def transcriber(client, clock=None, **kw):
     clock = clock or Clock()
-    return ge.GeminiTranscriber("x", client=client, sleep=clock.sleep, clock=clock, **kw), clock
+    return gemini_client.GeminiTranscriber("x", client=client, sleep=clock.sleep, clock=clock, **kw), clock
 
 
 class AudioPlanTests(unittest.TestCase):
     def test_parses_duration_and_silences_including_open_tail(self):
-        duration, silences = ge.parse_silences(SILENCE_LOG)
+        duration, silences = audio.parse_silences(SILENCE_LOG)
         self.assertAlmostEqual(duration, 6720.5)
         self.assertEqual(silences[:3], [(12.5, 14.0), (880.0, 884.0), (905.0, 906.0)])
         self.assertEqual(silences[-1], (6700.0, 6720.5))
 
     def test_cuts_snap_to_the_longest_nearby_silence_and_cover_everything(self):
-        duration, silences = ge.parse_silences(SILENCE_LOG)
-        pieces = ge.plan_pieces(duration, silences, 900)
+        duration, silences = audio.parse_silences(SILENCE_LOG)
+        pieces = audio.plan_pieces(duration, silences, 900)
         self.assertAlmostEqual(pieces[0].duration, 882.0)  # centro del silencio de 4 s
         self.assertAlmostEqual(sum(p.duration for p in pieces), duration)
-        self.assertTrue(all(p.duration <= ge.CHUNK_SECONDS + ge.TAIL_ALLOWANCE + 1 for p in pieces))
+        self.assertTrue(all(p.duration <= audio.CHUNK_SECONDS + audio.TAIL_ALLOWANCE + 1 for p in pieces))
         for a, b in zip(pieces, pieces[1:], strict=False):
             self.assertAlmostEqual(a.start + a.duration, b.start)
         self.assertLess(pieces[-1].speech, pieces[-1].duration)  # el silencio final no cuenta como voz
 
     def test_short_remainder_joins_the_last_piece(self):
-        pieces = ge.plan_pieces(2 * ge.CHUNK_SECONDS + 150, [])
-        self.assertEqual([round(p.duration) for p in pieces], [ge.CHUNK_SECONDS, ge.CHUNK_SECONDS + 150])
-        self.assertEqual(len(ge.plan_pieces(600, [])), 1)
+        pieces = audio.plan_pieces(2 * audio.CHUNK_SECONDS + 150, [])
+        self.assertEqual([round(p.duration) for p in pieces], [audio.CHUNK_SECONDS, audio.CHUNK_SECONDS + 150])
+        self.assertEqual(len(audio.plan_pieces(600, [])), 1)
 
     def test_quality_checks(self):
         words = varied("w", 400)
-        self.assertEqual(ge.assess(words, 300, "STOP"), "")
-        self.assertEqual(ge.assess(words, 300, "FinishReason.MAX_TOKENS"), "bucle")
-        self.assertEqual(ge.assess("", 300, "STOP"), "vacío")
-        self.assertEqual(ge.assess("", 5, "STOP"), "")  # tramo en silencio
-        self.assertEqual(ge.assess("hola " * 20, 900, "STOP"), "escaso")
-        self.assertEqual(ge.assess(varied("x", 201), 6, "STOP", sound=21), "inventado")
-        self.assertEqual(ge.assess(varied("x", 28), 48, "STOP", sound=60), "")
-        self.assertEqual(ge.assess(varied("x", 2500), 850, "STOP", sound=880), "")
+        self.assertEqual(quality.assess(words, 300, "STOP"), "")
+        self.assertEqual(quality.assess(words, 300, "FinishReason.MAX_TOKENS"), "bucle")
+        self.assertEqual(quality.assess("", 300, "STOP"), "vacío")
+        self.assertEqual(quality.assess("", 5, "STOP"), "")  # tramo en silencio
+        self.assertEqual(quality.assess("hola " * 20, 900, "STOP"), "escaso")
+        self.assertEqual(quality.assess(varied("x", 201), 6, "STOP", sound=21), "inventado")
+        self.assertEqual(quality.assess(varied("x", 28), 48, "STOP", sound=60), "")
+        self.assertEqual(quality.assess(varied("x", 2500), 850, "STOP", sound=880), "")
         loop = "y entonces el switch y entonces el switch " * 40
-        self.assertTrue(ge.looks_looped(loop))
-        self.assertEqual(ge.assess(loop, 120, "STOP"), "bucle")
-        self.assertFalse(ge.looks_looped(words))
+        self.assertTrue(quality.looks_looped(loop))
+        self.assertEqual(quality.assess(loop, 120, "STOP"), "bucle")
+        self.assertFalse(quality.looks_looped(words))
 
     def test_endless_cycles_are_cut_but_normal_repetition_is_kept(self):
         good = "Pregunta: ¿es un outlier? Profesor: sí, es un outlier. " + varied("x", 200)
         looped = "Chicos, entreguen el examen por favor. " + "¿Es un? " * 16000
-        text, dropped = ge.trim_loop(looped)
+        text, dropped = quality.trim_loop(looped)
         self.assertEqual(text, "Chicos, entreguen el examen por favor. ¿Es un?")
         self.assertGreater(dropped, 30000)
         long_cycle = varied("a", 50) + " " + " ".join([varied("ciclo", 40)] * 5)
-        trimmed, dropped = ge.trim_loop(long_cycle)
+        trimmed, dropped = quality.trim_loop(long_cycle)
         self.assertEqual(len(trimmed.split()), 90)
-        self.assertEqual(ge.trim_loop(good), (good, 0))
-        self.assertEqual(ge.trim_loop("no no no sí")[1], 0)  # repetición natural y corta
+        self.assertEqual(quality.trim_loop(good), (good, 0))
+        self.assertEqual(quality.trim_loop("no no no sí")[1], 0)  # repetición natural y corta
 
     def test_error_parsing(self):
-        self.assertEqual(ge.retry_delay(ge._error_text(per_minute())), 41.0)
-        self.assertTrue(ge.is_daily_quota(ge._error_text(per_day())))
-        self.assertFalse(ge.is_daily_quota(ge._error_text(per_minute())))
-        self.assertEqual(ge._status_code(busy()), 503)
+        minute, day = classify_error(per_minute()), classify_error(per_day())
+        self.assertEqual((minute.kind, minute.retry_after), ("rate_minute", 41.0))
+        self.assertEqual((day.kind, day.retry_after), ("rate_day", 51887.0))
+        self.assertEqual(classify_error(busy()).kind, "overloaded")
 
     def test_generic_output_is_cleaned(self):
         raw = "## Transcripción\n**Profesor:** Hola a todos.\n[00:12] Vamos a empezar.\n\n\n\nFin."
-        self.assertEqual(ge.clean_generic_output(raw), "Hola a todos.\nVamos a empezar.\n\nFin.")
+        self.assertEqual(quality.clean_generic_output(raw), "Hola a todos.\nVamos a empezar.\n\nFin.")
 
 
 class TranscriberTests(unittest.TestCase):
@@ -187,41 +189,40 @@ class TranscriberTests(unittest.TestCase):
         self.log: list[str] = []
 
     def test_transcribe_returns_text_and_always_deletes_the_upload(self):
-        client = FakeClient({ge.MODEL: [response("hola clase")]})
+        client = FakeClient({quota.MODEL: [response("hola clase")]})
         tr, _ = transcriber(client)
         result = tr.transcribe(self.audio, self.log.append)
-        self.assertEqual((result.text, result.model), ("hola clase", ge.MODEL))
+        self.assertEqual((result.text, result.model), ("hola clase", quota.MODEL))
         self.assertEqual((client.uploaded, client.deleted), (1, 1))
 
     def test_per_minute_limit_waits_what_google_says(self):
-        client = FakeClient({ge.MODEL: [per_minute(), response("ok")]})
+        client = FakeClient({quota.MODEL: [per_minute(), response("ok")]})
         tr, clock = transcriber(client)
         self.assertEqual(tr.transcribe(self.audio, self.log.append).text, "ok")
         self.assertIn(43.0, clock.slept)
         self.assertEqual(tr.rate_waits, 1)
 
     def test_busy_model_backs_off_then_succeeds(self):
-        client = FakeClient({ge.MODEL: [busy(), busy(), response("ok")]})
+        client = FakeClient({quota.MODEL: [busy(), busy(), response("ok")]})
         tr, clock = transcriber(client)
         self.assertEqual(tr.transcribe(self.audio, self.log.append).attempts, 3)
-        self.assertEqual(clock.slept[0], 20.0)
-        self.assertEqual(clock.slept[1], 40.0)
+        self.assertEqual(clock.slept[:2], [5.0, 15.0])
 
     def test_legacy_transcribe_model_keeps_one_minute_gap_on_retry(self):
-        client = FakeClient({ge.LEGACY_TRANSCRIBE_MODEL: [busy(), busy(), response("ok")]})
-        tr, clock = transcriber(client, model=ge.LEGACY_TRANSCRIBE_MODEL)
+        client = FakeClient({quota.LEGACY_TRANSCRIBE_MODEL: [busy(), busy(), response("ok")]})
+        tr, clock = transcriber(client, model=quota.LEGACY_TRANSCRIBE_MODEL)
         self.assertEqual(tr.transcribe(self.audio, self.log.append).attempts, 3)
-        self.assertEqual(clock.slept[0], 20.0)
+        self.assertEqual(clock.slept[0], 5.0)
         self.assertAlmostEqual(
-            sum(clock.slept[:2]), ge.MIN_GAP_SECONDS[ge.LEGACY_TRANSCRIBE_MODEL], places=0
+            sum(clock.slept[:2]), gemini_client.MIN_GAP_SECONDS[quota.LEGACY_TRANSCRIBE_MODEL], places=0
         )
 
     def test_daily_quota_switches_to_next_best_ai_and_remembers(self):
         noted = []
         client = FakeClient(
             {
-                ge.MODEL: [per_day()],
-                ge.SECONDARY_TRANSCRIBE_MODEL: [response("tramo con 3.5")],
+                quota.MODEL: [per_day()],
+                quota.SECONDARY_TRANSCRIBE_MODEL: [response("tramo con 3.5")],
             }
         )
         tr, _ = transcriber(client, on_exhausted=lambda m, s: noted.append((m, s)))
@@ -229,69 +230,69 @@ class TranscriberTests(unittest.TestCase):
         second = tr.transcribe(self.audio, self.log.append)
         self.assertEqual(
             (first.model, second.model),
-            (ge.SECONDARY_TRANSCRIBE_MODEL, ge.SECONDARY_TRANSCRIBE_MODEL),
+            (quota.SECONDARY_TRANSCRIBE_MODEL, quota.SECONDARY_TRANSCRIBE_MODEL),
         )
-        self.assertEqual(noted, [(ge.MODEL, 51887.0)])
-        self.assertEqual(client.calls.count(ge.MODEL), 1)  # no se insiste en el modelo agotado
+        self.assertEqual(noted, [(quota.MODEL, 51887.0)])
+        self.assertEqual(client.calls.count(quota.MODEL), 1)  # no se insiste en el modelo agotado
         self.assertTrue(any("3.5 Transcribe" in line for line in self.log))
 
     def test_daily_quota_cascades_across_all_three_models(self):
         noted = []
         client = FakeClient(
             {
-                ge.MODEL: [per_day()],
-                ge.SECONDARY_TRANSCRIBE_MODEL: [per_day()],
-                ge.FALLBACK_MODEL: [response("respaldo lite", transcription=False)],
+                quota.MODEL: [per_day()],
+                quota.SECONDARY_TRANSCRIBE_MODEL: [per_day()],
+                quota.FALLBACK_MODEL: [response("respaldo lite", transcription=False)],
             }
         )
         tr, _ = transcriber(client, on_exhausted=lambda m, s: noted.append((m, s)))
         result = tr.transcribe(self.audio, self.log.append)
-        self.assertEqual(result.model, ge.FALLBACK_MODEL)
-        self.assertEqual([m for m, _ in noted], [ge.MODEL, ge.SECONDARY_TRANSCRIBE_MODEL])
+        self.assertEqual(result.model, quota.FALLBACK_MODEL)
+        self.assertEqual([m for m, _ in noted], [quota.MODEL, quota.SECONDARY_TRANSCRIBE_MODEL])
         self.assertTrue(any("Flash-Lite" in line for line in self.log))
 
     def test_without_fallback_or_quota_the_class_waits_for_tomorrow(self):
-        tr, _ = transcriber(FakeClient({ge.MODEL: [per_day()]}), fallback_model=None)
-        with self.assertRaises(ge.GeminiDailyQuota):
+        tr, _ = transcriber(FakeClient({quota.MODEL: [per_day()]}), fallback_model=None)
+        with self.assertRaises(quota.GeminiDailyQuota):
             tr.transcribe(self.audio, self.log.append)
         all_down, _ = transcriber(
-            FakeClient({model: [per_day()] for model in ge.active_ladder()})
+            FakeClient({model: [per_day()] for model in quota.active_ladder()})
         )
         with self.assertRaises(DailyLimitReached):  # la cola lo trata como cupo diario
             all_down.transcribe(self.audio, self.log.append)
-        blocked, _ = transcriber(FakeClient(), exhausted=set(ge.active_ladder()))
-        with self.assertRaises(ge.GeminiDailyQuota):
+        blocked, _ = transcriber(FakeClient(), exhausted=set(quota.active_ladder()))
+        with self.assertRaises(quota.GeminiDailyQuota):
             blocked.transcribe(self.audio, self.log.append)
         self.assertEqual(blocked.client.uploaded, 0)  # ni siquiera sube el audio
 
     def test_persistently_busy_transcribe_uses_next_best_fallback_for_that_piece(self):
         client = FakeClient(
             {
-                ge.MODEL: [busy()],
-                ge.SECONDARY_TRANSCRIBE_MODEL: [response("respaldo 3.5")],
+                quota.MODEL: [busy()],
+                quota.SECONDARY_TRANSCRIBE_MODEL: [response("respaldo 3.5")],
             }
         )
         tr, _ = transcriber(client)
         result = tr.transcribe(self.audio, self.log.append)
-        self.assertEqual(result.model, ge.SECONDARY_TRANSCRIBE_MODEL)
-        self.assertEqual(client.calls.count(ge.MODEL), ge.MAX_TRANSIENT_RETRIES + 1)
+        self.assertEqual(result.model, quota.SECONDARY_TRANSCRIBE_MODEL)
+        self.assertEqual(client.calls.count(quota.MODEL), len(gemini_client.RETRY_SECONDS) + 1)
 
     def test_bad_key_is_fatal_and_not_retried(self):
-        client = FakeClient({ge.MODEL: [APIError(400, "API key not valid. Please pass a valid API key.")]})
+        client = FakeClient({quota.MODEL: [APIError(400, "API key not valid. Please pass a valid API key.")]})
         tr, _ = transcriber(client)
-        with self.assertRaises(ge.GeminiAuthError):
+        with self.assertRaises(gemini_client.GeminiAuthError):
             tr.transcribe(self.audio, self.log.append)
-        self.assertEqual(client.calls, [ge.MODEL])
-        with self.assertRaises(ge.GeminiAuthError):
-            ge.GeminiTranscriber("")
+        self.assertEqual(client.calls, [quota.MODEL])
+        with self.assertRaises(gemini_client.GeminiAuthError):
+            gemini_client.GeminiTranscriber("")
 
     def test_looping_answer_is_trimmed_before_anyone_sees_it(self):
-        client = FakeClient({ge.FALLBACK_MODEL: [response("Hola. " + "¿Es un? " * 500, transcription=False)]})
-        tr, _ = transcriber(client, exhausted={ge.MODEL, ge.SECONDARY_TRANSCRIBE_MODEL})
+        client = FakeClient({quota.FALLBACK_MODEL: [response("Hola. " + "¿Es un? " * 500, transcription=False)]})
+        tr, _ = transcriber(client, exhausted={quota.MODEL, quota.SECONDARY_TRANSCRIBE_MODEL})
         result = tr.transcribe(self.audio, self.log.append, seconds=900)
         self.assertEqual(result.text, "Hola. ¿Es un?")
         self.assertIn("LOOP_TRIMMED", result.finish)
-        self.assertEqual(ge.assess(result.text, 300, result.finish), "bucle")
+        self.assertEqual(quality.assess(result.text, 300, result.finish), "bucle")
 
     def test_output_limit_follows_piece_length(self):
         seen = []
@@ -306,7 +307,7 @@ class TranscriberTests(unittest.TestCase):
         tr, _ = transcriber(client)
         tr.transcribe(self.audio, self.log.append, seconds=900)
         tr.transcribe(self.audio, self.log.append, seconds=60)
-        self.assertEqual(seen, [15 * ge.OUTPUT_TOKENS_PER_MINUTE, 4096])
+        self.assertEqual(seen, [15 * gemini_client.OUTPUT_TOKENS_PER_MINUTE, 4096])
 
     def test_requests_to_transcribe_are_spaced_by_model_gap(self):
         client = FakeClient()
@@ -314,14 +315,14 @@ class TranscriberTests(unittest.TestCase):
         tr.transcribe(self.audio, self.log.append)
         clock.now += 1
         tr.transcribe(self.audio, self.log.append)
-        self.assertAlmostEqual(clock.slept[-1], ge.MIN_GAP_SECONDS[ge.MODEL] - 1, places=0)
+        self.assertAlmostEqual(clock.slept[-1], gemini_client.MIN_GAP_SECONDS[quota.MODEL] - 1, places=0)
 
     def test_vocabulary_echo_is_stripped_and_retried_without_vocabulary(self):
         vocab = ["CNN", "RNN", "LSTM", "softmax", "ReLU", "dropout"]
         seen_vocabs: list[object] = []
         client = FakeClient(
             {
-                ge.MODEL: [
+                quota.MODEL: [
                     response("CNN RNN LSTM softmax ReLU dropout Está. Pero chicos"),
                     response("Está todo listo, chicos. Empecemos con el modelo."),
                 ]
@@ -344,11 +345,11 @@ class TranscriberTests(unittest.TestCase):
     def test_strip_vocabulary_echo_ignores_normal_speech(self):
         vocab = ["CNN", "RNN", "LSTM", "softmax", "ReLU"]
         normal = "Hoy vamos a comparar CNN y RNN en visión computacional."
-        self.assertEqual(ge.strip_vocabulary_echo(normal, vocab), (normal, False))
+        self.assertEqual(quality.strip_vocabulary_echo(normal, vocab), (normal, False))
         echoed = "CNN RNN LSTM softmax ReLU. Bueno chicos, empecemos."
-        self.assertEqual(ge.strip_vocabulary_echo(echoed, vocab), ("Bueno chicos, empecemos.", True))
+        self.assertEqual(quality.strip_vocabulary_echo(echoed, vocab), ("Bueno chicos, empecemos.", True))
         only_echo = "CNN RNN LSTM softmax ReLU"
-        self.assertEqual(ge.strip_vocabulary_echo(only_echo, vocab), ("", True))
+        self.assertEqual(quality.strip_vocabulary_echo(only_echo, vocab), ("", True))
 
     def test_transcribe_request_uses_language_mode_and_vocabulary(self):
         seen = {}
@@ -356,7 +357,7 @@ class TranscriberTests(unittest.TestCase):
         def capture(contents):
             return response("ok")
 
-        client = FakeClient({ge.MODEL: [capture]})
+        client = FakeClient({quota.MODEL: [capture]})
         original = client.generate_content
 
         def spy(model, contents, config):
@@ -381,17 +382,19 @@ class FakeTranscriber:
         self.fail_after = fail_after
         self.calls = 0
         self.rate_waits = 0
-        self.model = ge.MODEL
+
+    def max_seconds(self):
+        return gemini_client.MODEL_MAX_SECONDS[quota.MODEL]
 
     def transcribe(self, audio, log, cancel=None, seconds=None):
         self.calls += 1
         if self.fail_after is not None and self.calls > self.fail_after:
-            raise ge.GeminiDailyQuota(ge.QUOTA_MESSAGE)
+            raise quota.GeminiDailyQuota(quota.QUOTA_MESSAGE)
         text = self.outputs.pop(0) if self.outputs else " ".join(
             f"palabra{self.calls}_{i}" for i in range(self.default_words)
         )
         finish = "MAX_TOKENS" if text == "BUCLE" else "STOP"
-        return ge.ChunkResult("" if text == "BUCLE" else text, finish, 1, 1, 1, ge.MODEL)
+        return gemini_client.ChunkResult("" if text == "BUCLE" else text, finish, 1, 1, 1, quota.MODEL)
 
 
 class ClassTranscriptionTests(unittest.TestCase):
@@ -423,7 +426,7 @@ class ClassTranscriptionTests(unittest.TestCase):
     def test_resume_never_repeats_finished_pieces(self):
         fake = FakeTranscriber(fail_after=1)
         job, _ = self.make_job(fake)
-        with self.assertRaises(ge.GeminiDailyQuota):
+        with self.assertRaises(quota.GeminiDailyQuota):
             job.run()
         self.assertTrue(job.has_progress())
         again = FakeTranscriber()
@@ -458,13 +461,6 @@ class ClassTranscriptionTests(unittest.TestCase):
         self.assertTrue(job.stats["warnings"])
         self.assertTrue(any(line.startswith("[!] Revisa") for line in log))
 
-    def test_a_loop_never_reaches_the_txt(self):
-        looped = "Ok, ya está arriba. " + "¿Es un? " * 3000
-        fake = FakeTranscriber([looped, looped])
-        job, _ = self.make_job(fake, duration=400)
-        text = job.run()
-        self.assertEqual(text, "Ok, ya está arriba. ¿Es un?")
-
     def test_silent_pieces_are_not_sent_to_gemini(self):
         fake = FakeTranscriber()
         media = self.root / "clase.mp4"
@@ -496,7 +492,7 @@ class ClassTranscriptionTests(unittest.TestCase):
             text = job.run()
         self.assertNotIn("Helmholtz", text)
         self.assertEqual(fake.calls, 4)  # se reintentó una vez antes de descartar
-        self.assertTrue(any("inventado" in w for w in job.stats["warnings"]))
+        self.assertTrue(any("no corresponde al audio" in w for w in job.stats["warnings"]))
 
     def test_pieces_without_any_sound_are_skipped_even_with_noise_at_minus_35(self):
         media = self.root / "clase.mp4"
@@ -552,14 +548,14 @@ class QuotaMemoryTests(unittest.TestCase):
 
     def test_exhausted_models_expire_when_google_renews(self):
         store = StateStore(self.s)
-        ge.remember_exhausted(store, ge.MODEL, 3600, now=1000)
-        self.assertEqual(ge.exhausted_models(store, now=2000), {ge.MODEL})
-        self.assertEqual(ge.exhausted_models(store, now=5000), set())
-        self.assertTrue(ge.quota_available(store))
-        for model in ge.active_ladder():
-            ge.remember_exhausted(store, model, 3600)
-        self.assertFalse(ge.quota_available(store))
-        self.assertGreater(ge.quota_resume_time(store), 0)
+        quota.remember_exhausted(store, quota.MODEL, 3600, now=1000)
+        self.assertEqual(quota.exhausted_models(store, now=2000), {quota.MODEL})
+        self.assertEqual(quota.exhausted_models(store, now=5000), set())
+        self.assertTrue(quota.quota_available(store))
+        for model in quota.active_ladder():
+            quota.remember_exhausted(store, model, 3600)
+        self.assertFalse(quota.quota_available(store))
+        self.assertGreater(quota.quota_resume_time(store), 0)
 
 
 class PipelineTests(unittest.TestCase):
@@ -585,7 +581,7 @@ class PipelineTests(unittest.TestCase):
         folder.mkdir(parents=True, exist_ok=True)
         path = folder / f"{name}_Para_NotebookLM.txt"
         path.write_text("Texto de Gemini.\n", encoding="utf-8")
-        return path, {"pieces": 1, "words": 3, "models": {ge.MODEL: 1}, "warnings": []}
+        return path, {"pieces": 1, "words": 3, "models": {quota.MODEL: 1}, "warnings": []}
 
     def test_downloads_transcribes_and_completes_without_youtube(self):
         with (
@@ -607,19 +603,19 @@ class PipelineTests(unittest.TestCase):
             patch.object(pipeline, "load_gemini_api_key", return_value=""),
             patch.object(pipeline, "descargar_zoom") as download,
         ):
-            with self.assertRaises(ge.GeminiAuthError):
+            with self.assertRaises(gemini_client.GeminiAuthError):
                 self.run_pipe()
         download.assert_not_called()
 
     def test_exhausted_quota_stops_before_downloading_and_keeps_the_slot(self):
         store = StateStore(self.s)
-        for model in ge.active_ladder():
-            ge.remember_exhausted(store, model, 3600)
+        for model in quota.active_ladder():
+            quota.remember_exhausted(store, model, 3600)
         with (
             patch.object(pipeline, "load_gemini_api_key", return_value="AIzaFAKE"),
             patch.object(pipeline, "descargar_zoom") as download,
         ):
-            with self.assertRaisesRegex(ge.GeminiDailyQuota, "cuota gratuita diaria"):
+            with self.assertRaisesRegex(quota.GeminiDailyQuota, "cuota gratuita diaria"):
                 self.run_pipe()
         download.assert_not_called()
         from zoom2txt.workflow import WorkLedger
@@ -658,7 +654,7 @@ class PipelineTests(unittest.TestCase):
 
         def fake_pipeline(*args, **kwargs):
             calls.append(kwargs["job_key"])
-            raise ge.GeminiDailyQuota(ge.QUOTA_MESSAGE)
+            raise quota.GeminiDailyQuota(quota.QUOTA_MESSAGE)
 
         worker = workers.QueueWorker(items, "", self.s)
         logs = []
@@ -732,7 +728,7 @@ class Version32Tests(unittest.TestCase):
             "Outliers con IQR: Q1 y Q3. Métrica RMSE. Para entender y aprender, leer el material.",
             "Lasso y ridge en Python con scikit. IQR otra vez. RMSE otra vez. overfitting y outlier.",
         ]
-        vocab = ge.extract_vocabulary(slides)
+        vocab = vocabulary.extract_vocabulary(slides)
         for term in ("lasso", "ridge", "overfitting", "IQR", "RMSE"):
             self.assertIn(term, vocab)
         for spanish in ("entender", "aprender", "leer", "material", "DE", "Y"):
@@ -754,10 +750,10 @@ class Version32Tests(unittest.TestCase):
             db.execute("INSERT INTO knowledge_chunks(source_id, course_id, chunk_index, content) "
                        "VALUES(2, 'c1', 0, 'lazo lazo kakaw kakaw')")
             db.commit()
-        vocab = ge.course_vocabulary(store, "c1")
+        vocab = vocabulary.course_vocabulary(store, "c1")
         self.assertEqual(set(vocab), {"lasso", "ridge", "IQR"})
-        self.assertEqual(ge.course_vocabulary(store, ""), [])
-        self.assertEqual(ge.course_vocabulary(store, "otro"), [])
+        self.assertEqual(vocabulary.course_vocabulary(store, ""), [])
+        self.assertEqual(vocabulary.course_vocabulary(store, "otro"), [])
 
     def test_fallback_model_never_gets_more_than_15_minutes(self):
         media = self.root / "clase.mp4"
@@ -770,8 +766,8 @@ class Version32Tests(unittest.TestCase):
             return target
 
         class Lite(FakeTranscriber):
-            def ladder(self):
-                return [ge.FALLBACK_MODEL]
+            def max_seconds(self):
+                return gemini_client.GENERIC_MAX_SECONDS
 
         with (
             patch.object(ge, "analyze_audio", return_value=(2 * 1200.0, [], [])),
@@ -788,7 +784,7 @@ class Version32Tests(unittest.TestCase):
             job.run()
         self.assertEqual(lengths, [600, 600, 600, 600])  # dos tramos de 20 min → cuatro de 10
 
-    def test_fallback_model_splits_45_minute_pieces_down_to_under_15_minutes(self):
+    def test_an_old_45_minute_plan_is_split_for_the_generic_model(self):
         media = self.root / "clase.mp4"
         media.write_bytes(b"x")
         lengths = []
@@ -799,11 +795,11 @@ class Version32Tests(unittest.TestCase):
             return target
 
         class Lite(FakeTranscriber):
-            def ladder(self):
-                return [ge.FALLBACK_MODEL]
+            def max_seconds(self):
+                return gemini_client.GENERIC_MAX_SECONDS
 
         with (
-            patch.object(ge, "analyze_audio", return_value=(float(ge.CHUNK_SECONDS), [], [])),
+            patch.object(ge, "analyze_audio", return_value=(2700.0, [], [])),
             patch.object(ge, "cut_audio", side_effect=cut),
         ):
             job = ge.ClassTranscription(
@@ -812,21 +808,23 @@ class Version32Tests(unittest.TestCase):
                 Lite(default_words=1200),
                 lambda _t: None,
                 source_id="g45",
+                chunk_seconds=2700,
             )
             job.run()
         self.assertEqual(lengths, [675, 675, 675, 675])  # 45 min → 4 × 11.25 min (≤15 min)
-        self.assertTrue(all(length <= ge.GENERIC_MAX_SECONDS for length in lengths))
+        self.assertTrue(all(length <= gemini_client.GENERIC_MAX_SECONDS for length in lengths))
 
-    def test_transcribe_1_uses_45_minute_pieces_and_preserves_legacy_label(self):
-        self.assertEqual(ge.MODEL, "gemini-transcribe-1")
-        self.assertEqual(ge.MODEL_LABELS[ge.MODEL], "Gemini Transcribe 1")
-        self.assertEqual(ge.MODEL_LABELS[ge.LEGACY_TRANSCRIBE_MODEL], "Gemini 3.5 Transcribe")
-        self.assertEqual(ge.CHUNK_SECONDS, 2700)
-        pieces = ge.plan_pieces(112 * 60, [])
-        self.assertEqual(len(pieces), 3)  # 3 pedidos por clase de ~2 h
-        self.assertTrue(all(p.duration <= ge.CHUNK_SECONDS + ge.TAIL_ALLOWANCE for p in pieces))
+    def test_pieces_of_20_minutes_fit_both_transcription_models(self):
+        self.assertEqual(quota.MODEL, "gemini-transcribe-1")
+        self.assertEqual(quota.MODEL_LABELS[quota.MODEL], "Gemini Transcribe 1")
+        self.assertEqual(quota.MODEL_LABELS[quota.LEGACY_TRANSCRIBE_MODEL], "Gemini 3.5 Transcribe")
+        longest = audio.CHUNK_SECONDS + audio.TAIL_ALLOWANCE
+        self.assertTrue(all(longest <= m for m in gemini_client.MODEL_MAX_SECONDS.values()))
+        pieces = audio.plan_pieces(112 * 60, [])
+        self.assertEqual(len(pieces), 6)  # 6 pedidos por clase de ~2 h (hay 300 al día)
+        self.assertTrue(all(p.duration <= audio.CHUNK_SECONDS + audio.TAIL_ALLOWANCE for p in pieces))
 
-    def test_secondary_transcribe_fallback_splits_45_minute_pieces_to_under_23_minutes(self):
+    def test_an_old_45_minute_plan_is_split_for_the_transcription_models(self):
         media = self.root / "clase.mp4"
         media.write_bytes(b"x")
         lengths = []
@@ -837,20 +835,11 @@ class Version32Tests(unittest.TestCase):
             return target
 
         class Secondary(FakeTranscriber):
-            max_generic_seconds = None
-
-            def ladder(self):
-                return [ge.SECONDARY_TRANSCRIBE_MODEL, ge.FALLBACK_MODEL]
-
-            def max_seconds_for(self, model):
-                return (
-                    ge.MODEL_MAX_SECONDS.get(model)
-                    if "transcribe" in model
-                    else self.max_generic_seconds
-                )
+            def max_seconds(self):
+                return gemini_client.MODEL_MAX_SECONDS[quota.SECONDARY_TRANSCRIBE_MODEL]
 
         with (
-            patch.object(ge, "analyze_audio", return_value=(float(ge.CHUNK_SECONDS), [], [])),
+            patch.object(ge, "analyze_audio", return_value=(2700.0, [], [])),
             patch.object(ge, "cut_audio", side_effect=cut),
         ):
             job = ge.ClassTranscription(
@@ -859,10 +848,11 @@ class Version32Tests(unittest.TestCase):
                 Secondary(default_words=1500),
                 lambda _t: None,
                 source_id="g35",
+                chunk_seconds=2700,
             )
             job.run()
         self.assertEqual(lengths, [1350, 1350])  # 45 min → 2 × 22.5 min (≤23 min)
-        self.assertTrue(all(length <= ge.TRANSCRIBE_35_MAX_SECONDS for length in lengths))
+        self.assertTrue(all(length <= gemini_client.MODEL_MAX_SECONDS[quota.LEGACY_TRANSCRIBE_MODEL] for length in lengths))
 
     def test_thinking_level_depends_on_the_model(self):
         levels = {}
@@ -874,14 +864,14 @@ class Version32Tests(unittest.TestCase):
             return original(model=model, contents=contents, config=config)
 
         client.generate_content = spy
-        for model in (ge.FALLBACK_MODEL, "gemini-3.8-flash"):
+        for model in (quota.FALLBACK_MODEL, "gemini-3.8-flash"):
             tr, _ = transcriber(
                 client,
-                exhausted={ge.MODEL, ge.SECONDARY_TRANSCRIBE_MODEL},
+                exhausted={quota.MODEL, quota.SECONDARY_TRANSCRIBE_MODEL},
                 fallback_model=model,
             )
             tr.transcribe(Path(__file__), lambda _t: None, seconds=900)
-        self.assertEqual(levels, {ge.FALLBACK_MODEL: "MINIMAL", "gemini-3.8-flash": "LOW"})
+        self.assertEqual(levels, {quota.FALLBACK_MODEL: "MINIMAL", "gemini-3.8-flash": "LOW"})
 
 
 @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg no está instalado en este equipo")

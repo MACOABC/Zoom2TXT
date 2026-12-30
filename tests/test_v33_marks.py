@@ -9,6 +9,7 @@ import test_hardening as base
 from v33_cache_fixtures import ScriptedTranscriber, make_job, save_manifest, sentences, write_cache
 
 from zoom2txt.transcription import gemini_engine as ge
+from zoom2txt.transcription import quota, timing
 
 MARK = re.compile(r"\[~\d+:\d\d\]")
 
@@ -19,13 +20,13 @@ class MarksTests(unittest.TestCase):
 
     def test_five_minute_boundaries_and_original_words(self):
         original = sentences()
-        marked = ge.time_marks(original, 0, 1200, [])
+        marked = timing.approximate_marks(original, 0, 1200, [])
         expected = ["[~0:00]", "[~0:05]", "[~0:10]", "[~0:15]"]
         self.assertEqual(MARK.findall(marked), expected)
         self.assertEqual([p.split()[0] for p in marked.split("\n\n")], expected)
         self.assertEqual(MARK.sub("", marked).split(), original.split())
-        self.assertEqual(ge.spoken_word_count(marked), 200)
-        self.assertEqual(ge.time_marks("", 0, 1200, []), "")
+        self.assertEqual(timing.spoken_words(marked), 200)
+        self.assertEqual(timing.approximate_marks("", 0, 1200, []), "")
 
     def test_first_sentence_starts_at_first_voiced_interval_and_includes_offset(self):
         for start, silences, first in (
@@ -34,7 +35,7 @@ class MarksTests(unittest.TestCase):
             (3900, [], "[~1:05]"),
         ):
             with self.subTest(start=start, silences=silences):
-                result = ge.time_marks(sentences(), start, 1200, silences)
+                result = timing.approximate_marks(sentences(), start, 1200, silences)
                 self.assertTrue(result.startswith(first + " "), result[:70])
                 self.assertEqual(MARK.sub("", result).split(), sentences().split())
 
@@ -65,7 +66,7 @@ class MarksTests(unittest.TestCase):
         self.assertEqual(fake.calls, [])
         self.assertTrue(job.assembled.no_speech)
         with self.assertRaisesRegex(RuntimeError, "No se detectó voz"):
-            ge.finish_class(job.assembled, "Silencio", self.s.transcripts_dir, log.append)
+            ge.finish_class(job.assembled, "Silencio", self.s.transcripts_dir)
         self.assertEqual(list(self.s.transcripts_dir.rglob("*.txt")), [])
 
     def test_cleanup_can_be_deferred_and_repeated(self):
@@ -104,12 +105,12 @@ class MarksTests(unittest.TestCase):
         self.assertEqual(result.warnings, ["primer aviso", "otro aviso"])
         self.assertTrue(result.quality_known)
         self.assertFalse(result.no_speech)
-        self.assertEqual(result.stats["models"], {ge.MODEL: 2})
+        self.assertEqual(result.stats["models"], {quota.MODEL: 2})
         self.assertEqual(
             result.stats["piece_spans"],
             [
-                {"start": 0, "duration": 600, "words": 2, "models": [ge.MODEL]},
-                {"start": 600, "duration": 600, "words": 1, "models": [ge.MODEL]},
+                {"start": 0, "duration": 600, "words": 2, "models": [quota.MODEL]},
+                {"start": 600, "duration": 600, "words": 1, "models": [quota.MODEL]},
             ],
         )
         del manifest["done"]["1"]["warnings"]
@@ -163,7 +164,7 @@ class MarksTests(unittest.TestCase):
                 result = ge.assemble_cached(workspace)
                 self.assertFalse(result.no_speech)
                 with self.assertRaisesRegex(RuntimeError, "Gemini no devolvió texto"):
-                    ge.finish_class(result, "Clase", self.s.transcripts_dir, lambda _: None)
+                    ge.finish_class(result, "Clase", self.s.transcripts_dir)
                 self.assertEqual(list(self.s.transcripts_dir.rglob("*.txt")), [])
 
     def test_write_transcript_rejects_empty_and_backs_up_previous_text(self):

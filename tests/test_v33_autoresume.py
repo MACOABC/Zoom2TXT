@@ -15,7 +15,7 @@ from v33_ui_fixtures import class_item, window_for
 from zoom2txt import health
 from zoom2txt.gui import main_window
 from zoom2txt.storage import StateStore, digest
-from zoom2txt.transcription import gemini_engine as ge
+from zoom2txt.transcription import quota
 from zoom2txt.workflow import LOCAL_ZONE
 
 
@@ -82,7 +82,7 @@ class AutoResumeTests(unittest.TestCase):
             now = time.time()
             until = now + 3600
             store = StateStore(self.s)
-            for model in ge.active_ladder():
+            for model in quota.active_ladder():
                 store.put("gemini_quota", model, until=until)
             window._on_quota_paused([class_item()], now - 1)
             self.assertFalse(window._check_quota_resume(now=now))

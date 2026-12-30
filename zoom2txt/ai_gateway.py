@@ -14,7 +14,9 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from zoom2txt.ai_models import AUTO_MODEL, ModelRouter, classify_error, model_label
+from zoom2txt import background
+from zoom2txt.ai_models import AUTO_MODEL, ModelRouter, model_label, short_wait
+from zoom2txt.google_errors import classify_error
 from zoom2txt.security import redact
 
 EMBEDDING_MODEL = "gemini-embedding-001"
@@ -130,8 +132,9 @@ class GeminiGateway:
         except AIError:
             raise
         except Exception as exc:  # noqa: BLE001
-            if classify_error(exc).kind == "auth":
-                raise AIAuthError(_AUTH_MESSAGE) from exc
+            kind = classify_error(exc).kind
+            if kind in ("auth", "denied"):
+                raise AIAuthError(_AUTH_MESSAGE if kind == "auth" else _DENIED_MESSAGE) from exc
             if _is_timeout_error(exc):
                 raise AIUnavailableError(_TIMEOUT_MESSAGE) from exc
             raise AIError("No se pudo consultar la lista de modelos: " + redact(exc)) from exc
@@ -248,8 +251,9 @@ class GeminiGateway:
                     info = classify_error(exc)
                     if emitted and on_reset is not None:
                         on_reset()
-                    if info.kind == "auth":
-                        raise AIAuthError(_AUTH_MESSAGE) from exc
+                    if info.kind in ("auth", "denied"):
+                        message = _AUTH_MESSAGE if info.kind == "auth" else _DENIED_MESSAGE
+                        raise AIAuthError(message) from exc
                     if info.kind == "bad_request" and use_schema:
                         # Algunos modelos no admiten el esquema: se pide JSON sin él.
                         use_schema = False
@@ -260,7 +264,7 @@ class GeminiGateway:
                     if info.kind in ("rate_minute", "rate_day"):
                         all_daily = all_daily and info.kind == "rate_day"
                         if info.kind == "rate_minute":
-                            waits.append(info.retry_after)
+                            waits.append(short_wait(info))
                         seen.add("rate")
                     elif timed_out:
                         seen.add("timeout")
@@ -411,27 +415,19 @@ def _run_within(seconds: float, action: Callable):
 
     El SDK limita cada lectura por separado; con una red que responde a cuentagotas
     la operación entera podría no acabar nunca."""
-    outcome: dict = {}
-
-    def run() -> None:
-        try:
-            outcome["value"] = action()
-        except BaseException as exc:  # noqa: BLE001 — se relanza en quien espera
-            outcome["error"] = exc
-
-    worker = threading.Thread(target=run, name="gemini-probe", daemon=True)
-    worker.start()
-    worker.join(seconds)
-    if worker.is_alive():
-        raise AIUnavailableError(_TIMEOUT_MESSAGE)
-    if "error" in outcome:
-        raise outcome["error"]
-    return outcome["value"]
+    try:
+        return background.call(action, timeout=seconds)
+    except TimeoutError as exc:
+        raise AIUnavailableError(_TIMEOUT_MESSAGE) from exc
 
 
 _AUTH_MESSAGE = (
     "La clave API no es válida o fue revocada. Copia la clave completa desde "
     "Google AI Studio (aistudio.google.com/apikey) y pégala en Configuración de IA."
+)
+_DENIED_MESSAGE = (
+    "Google no permite usar la API de Gemini con el proyecto de esta clave. Crea una clave nueva "
+    "en Google AI Studio (aistudio.google.com/apikey) y pégala en Configuración de IA."
 )
 _TIMEOUT_MESSAGE = (
     "Se agotó el tiempo de espera al conectar con Google Gemini. "

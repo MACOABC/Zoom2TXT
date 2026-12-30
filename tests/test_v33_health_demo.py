@@ -8,7 +8,7 @@ import test_hardening as base
 
 from zoom2txt import config, demo, health
 from zoom2txt.storage import StateStore
-from zoom2txt.transcription import gemini_engine as ge
+from zoom2txt.transcription import audio, quota
 
 
 class HealthDemoTests(unittest.TestCase):
@@ -25,11 +25,11 @@ class HealthDemoTests(unittest.TestCase):
             patch.object(health, "credentials_status", return_value=[]),
             patch.object(config, "load_gemini_api_key", return_value="clave-ficticia-123"),
             patch("google.genai.Client") as gemini,
-            patch.object(ge, "ffmpeg_path", return_value=None),
+            patch.object(audio, "ffmpeg_path", return_value=None),
             patch.object(health, "yt_dlp_path", return_value=None),
         ):
             campus.return_value.is_logged_in.return_value = True
-            gemini.return_value.models.get.return_value = SimpleNamespace(display_name=ge.MODEL)
+            gemini.return_value.models.get.return_value = SimpleNamespace(display_name=quota.MODEL)
             with self.subTest(quota="libre"):
                 results = health.full_health(self.s)
                 by_key = {r.key: r for r in results}
@@ -37,7 +37,7 @@ class HealthDemoTests(unittest.TestCase):
                 self.assertIn("gemini_quota", health.HEALTH_ORDER)
                 keys = [r.key for r in results]
                 self.assertEqual(keys.index("gemini_quota"), keys.index("youtube") + 1)
-            ge.remember_exhausted(StateStore(self.s), ge.MODEL, 3600)
+            quota.remember_exhausted(StateStore(self.s), quota.MODEL, 3600)
             by_key = {r.key: r for r in health.full_health(self.s)}
             self.assertEqual(by_key["gemini_quota"].status, "warning")
             self.assertEqual(

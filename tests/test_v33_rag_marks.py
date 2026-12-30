@@ -59,6 +59,19 @@ class RagMarksTests(unittest.TestCase):
         paragraphs = [f"[1:05:30] {varied('primera', 279)}", varied("después", 280)]
         self.check_minutes(paragraphs, [65, 67], target_words=270, max_words=300, overlap_words=0)
 
+    def test_exact_marks_are_cited_without_the_estimate_sign(self):
+        text = "\n\n".join(
+            [
+                f"[0:00] {varied('inicio', 700)}",
+                f"[~0:35] {varied('estimado', 700)}",
+                f"[1:05] {varied('exacto', 700)}",
+                varied("sigue", 700),
+            ]
+        )
+        chunks = rag.chunk_text(text, is_transcript=True, overlap_words=0)
+        labels = [rag._locator(c.metadata, "transcript") for c in chunks]
+        self.assertEqual(labels, ["min 0", "min ~35", "1 h 05 min", "~1 h 10 min"])
+
     def test_metrics_count_only_spoken_words_and_prompts_describe_transcription(self):
         path = self.root / "Clase.txt"
         text = "[~0:00] uno dos\n\n[~1:05] tres cuatro cinco.\n"

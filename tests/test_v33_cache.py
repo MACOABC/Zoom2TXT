@@ -12,6 +12,7 @@ from test_gemini_engine import varied
 from v33_cache_fixtures import ScriptedTranscriber, make_job, read_manifest, save_manifest
 
 from zoom2txt.transcription import gemini_engine as ge
+from zoom2txt.transcription import quota
 
 
 class CacheTests(unittest.TestCase):
@@ -69,7 +70,7 @@ class CacheTests(unittest.TestCase):
         resumed.run()
         self.assertEqual(second.calls, [400])
         self.assertTrue(
-            any("salida bucle" in w and "0:00:00–0:06:40" in w for w in resumed.stats["warnings"]),
+            any("repitiendo una frase" in w and "0:00:00–0:06:40" in w for w in resumed.stats["warnings"]),
             resumed.stats["warnings"],
         )
 
@@ -79,7 +80,7 @@ class CacheTests(unittest.TestCase):
             with self.subTest(reason=reason):
                 fallback = reason == "respaldo"
                 prefix = [] if fallback else ["", ""]
-                fake = ScriptedTranscriber(model=ge.FALLBACK_MODEL if fallback else ge.MODEL)
+                fake = ScriptedTranscriber(model=quota.FALLBACK_MODEL if fallback else quota.MODEL)
                 job, _ = make_job(self, fake, key=key)
 
                 def check_split_saved_before_first_child(
@@ -92,9 +93,9 @@ class CacheTests(unittest.TestCase):
                     return a
 
                 fake.steps.extend(
-                    [*prefix, check_split_saved_before_first_child, ge.GeminiDailyQuota("cuota")]
+                    [*prefix, check_split_saved_before_first_child, quota.GeminiDailyQuota("cuota")]
                 )
-                with self.assertRaises(ge.GeminiDailyQuota):
+                with self.assertRaises(quota.GeminiDailyQuota):
                     job.run()
                 self.assertEqual(fake.calls, [1200] * len(prefix) + [600, 600])
                 manifest = read_manifest(job.workspace)
@@ -113,15 +114,15 @@ class CacheTests(unittest.TestCase):
                 self.assertEqual(data.decode("utf-8").strip(), a)
                 self.assertEqual(entry["warnings"], [])
                 self.assertIs(entry["sent"], True)
-                second = ScriptedTranscriber(b, model=ge.MODEL)
+                second = ScriptedTranscriber(b, model=quota.MODEL)
                 resumed, _ = make_job(self, second, key=key)
                 self.assertEqual(resumed.run(), a + "\n\n" + b)
                 self.assertEqual(second.calls, [600])
 
     def test_fallback_split_with_no_saved_half_is_discarded(self):
-        first = ScriptedTranscriber(ge.GeminiDailyQuota("cuota"), model=ge.FALLBACK_MODEL)
+        first = ScriptedTranscriber(quota.GeminiDailyQuota("cuota"), model=quota.FALLBACK_MODEL)
         job, _ = make_job(self, first)
-        with self.assertRaises(ge.GeminiDailyQuota):
+        with self.assertRaises(quota.GeminiDailyQuota):
             job.run()
         self.assertEqual(first.calls, [600])
         parent = ge.span_key(0, 1200)
@@ -129,7 +130,7 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(manifest["splits"][parent]["reason"], "respaldo")
         self.assertFalse(manifest.get("spans"))
         good = varied("completa", 1300)
-        second = ScriptedTranscriber(good, model=ge.MODEL)
+        second = ScriptedTranscriber(good, model=quota.MODEL)
         resumed, _ = make_job(self, second)
         self.assertEqual(resumed.run(), good)
         self.assertEqual(second.calls, [1200])
@@ -137,14 +138,14 @@ class CacheTests(unittest.TestCase):
 
     def test_resume_retries_only_pending_candidate_and_preserves_better_sparse_text(self):
         useful = varied("aprovechable", 60)
-        first = ScriptedTranscriber(useful, ge.GeminiDailyQuota("cuota durante la repetición"))
+        first = ScriptedTranscriber(useful, quota.GeminiDailyQuota("cuota durante la repetición"))
         job, _ = make_job(self, first)
         with patch.object(ge, "measure_voice_seconds", return_value=700):
-            with self.assertRaises(ge.GeminiDailyQuota):
+            with self.assertRaises(quota.GeminiDailyQuota):
                 job.run()
             self.assertEqual(first.calls, [1200, 1200])
-            second = ScriptedTranscriber("BUCLE")
+            second = ScriptedTranscriber("BUCLE", "", "")
             resumed, _ = make_job(self, second)
             self.assertEqual(resumed.run(), useful)
-        self.assertEqual(second.calls, [1200])
-        self.assertTrue(any("escaso" in w for w in resumed.stats["warnings"]))
+        self.assertEqual(second.calls, [1200, 600, 600])
+        self.assertTrue(any("poco texto" in w for w in resumed.stats["warnings"]))

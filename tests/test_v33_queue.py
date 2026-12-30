@@ -12,7 +12,7 @@ from v33_ui_fixtures import class_item
 from zoom2txt.blackboard.client import BlackboardClient
 from zoom2txt.gui import workers
 from zoom2txt.storage import StateStore
-from zoom2txt.transcription import gemini_engine as ge
+from zoom2txt.transcription import gemini_client, quota
 
 
 def observe(signal):
@@ -32,7 +32,7 @@ class QueueTests(unittest.TestCase):
         paused = observe(worker.quota_paused)
         finished = observe(worker.item_finished)
         done = observe(worker.all_done)
-        with patch.object(workers, "run_pipeline", side_effect=ge.GeminiDailyQuota("Cuota")) as run:
+        with patch.object(workers, "run_pipeline", side_effect=quota.GeminiDailyQuota("Cuota")) as run:
             worker.run()
         run.assert_called_once()
         self.assertEqual(len(paused), 1)
@@ -45,11 +45,11 @@ class QueueTests(unittest.TestCase):
     def test_quota_uses_recorded_renewal_for_the_two_models(self):
         until = time.time() + 3600
         store = StateStore(self.s)
-        for model in ge.active_ladder():
+        for model in quota.active_ladder():
             store.put("gemini_quota", model, until=until)
         worker = workers.QueueWorker([class_item()], "", self.s)
         paused = observe(worker.quota_paused)
-        with patch.object(workers, "run_pipeline", side_effect=ge.GeminiDailyQuota("Cuota")):
+        with patch.object(workers, "run_pipeline", side_effect=quota.GeminiDailyQuota("Cuota")):
             worker.run()
         self.assertEqual(len(paused), 1)
         self.assertAlmostEqual(paused[0][1], until, delta=5)
@@ -57,8 +57,8 @@ class QueueTests(unittest.TestCase):
     def test_interrupt_auth_and_unavailability_stop_before_the_second_class(self):
         for error, failures in (
             (InterruptedError("Pausa"), 0),
-            (ge.GeminiAuthError("Clave inválida"), 1),
-            (ge.GeminiUnavailable("Servicio caído"), 0),
+            (gemini_client.GeminiAuthError("Clave inválida"), 1),
+            (gemini_client.GeminiUnavailable("Servicio caído"), 0),
         ):
             with self.subTest(error=type(error).__name__):
                 worker = workers.QueueWorker([class_item(1), class_item(2)], "", self.s)
@@ -68,7 +68,7 @@ class QueueTests(unittest.TestCase):
                     worker.run()
                 run.assert_called_once()
                 self.assertEqual(done, [(0, failures)])
-                if isinstance(error, ge.GeminiUnavailable):
+                if isinstance(error, gemini_client.GeminiUnavailable):
                     self.assertIn("La tanda se detiene", "\n".join(msg for (msg,) in logs))
 
     def test_cancel_during_pipeline_does_not_count_as_a_failure(self):
@@ -118,7 +118,7 @@ class QueueTests(unittest.TestCase):
 
         def add_and_stop(*args, **kwargs):
             accepted.append(worker.enqueue(items[1:], 1))
-            raise ge.GeminiDailyQuota("Cuota")
+            raise quota.GeminiDailyQuota("Cuota")
 
         with patch.object(workers, "run_pipeline", side_effect=add_and_stop):
             worker.run()
@@ -138,7 +138,7 @@ class QueueTests(unittest.TestCase):
 
         def quota_at_barrier(*args, **kwargs):
             barrier.wait()
-            raise ge.GeminiDailyQuota("Cuota")
+            raise quota.GeminiDailyQuota("Cuota")
 
         with patch.object(workers, "run_pipeline", side_effect=quota_at_barrier):
             thread = threading.Thread(target=worker.run, daemon=True)

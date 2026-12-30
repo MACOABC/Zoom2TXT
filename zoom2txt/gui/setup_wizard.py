@@ -77,7 +77,7 @@ class WelcomePage(QWizardPage):
             "1. Acceso a Blackboard y sesión reutilizable\n"
             "2. Tu clave gratuita de Gemini (Google AI Studio)\n"
             "3. Carpetas para videos y transcripciones\n\n"
-            "El audio de cada clase se envía a Gemini en tramos de unos 45 minutos "
+            "El audio de cada clase se envía a Gemini en tramos de unos 20 minutos "
             "y la app pide a Google borrarlo al terminar cada tramo."
         )
         pasos.setWordWrap(True)
@@ -585,9 +585,9 @@ class GeminiKeyPage(QWizardPage):
         if nueva_efectiva and nueva_efectiva != anterior_efectiva:
             try:
                 from zoom2txt.storage import StateStore
-                from zoom2txt.transcription import gemini_engine
+                from zoom2txt.transcription import quota
 
-                gemini_engine.clear_exhausted(StateStore(self._settings))
+                quota.clear_exhausted(StateStore(self._settings))
             except Exception:  # noqa: BLE001, S110 — limpiar cuota no debe impedir continuar
                 pass
         return True

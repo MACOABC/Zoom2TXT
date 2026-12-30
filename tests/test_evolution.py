@@ -27,13 +27,13 @@ from zoom2txt.ai_gateway import (
 from zoom2txt.ai_models import (
     AUTO_MODEL,
     ModelRouter,
-    classify_error,
     describe,
     is_valid_model_id,
     model_label,
 )
 from zoom2txt.blackboard.registry import Registry, recording_key
 from zoom2txt.download.zoom_downloader import parse_progress
+from zoom2txt.google_errors import classify_error
 from zoom2txt.gui.health_view import HealthView
 from zoom2txt.gui.main_window import PAGE_ASSISTANT, PAGE_CLASSES, PAGE_HOME, MainWindow
 from zoom2txt.processes import run_process
@@ -248,7 +248,7 @@ class ModelRoutingTests(Case):
 
     def test_error_classification(self):
         cases = {
-            "429 RESOURCE_EXHAUSTED. Please retry in 21.2s": ("rate_minute", 22),
+            "429 RESOURCE_EXHAUSTED. Please retry in 21.2s": ("rate_minute", 21.2),
             "429 quota GenerateRequestsPerDayPerProjectPerModel-FreeTier": ("rate_day", 30),
             "404 NOT_FOUND models/gemini-9 is not found": ("missing", 30),
             "400 API key not valid. Please pass a valid API key.": ("auth", 30),

@@ -713,7 +713,7 @@ class MainWindow(QMainWindow):
 
         bottom = QHBoxLayout()
         bottom.setSpacing(8)
-        self.delete_chk = QCheckBox("Transcribir con Gemini Transcribe 1 (tramos de 45 min)")
+        self.delete_chk = QCheckBox("Transcribir con Gemini Transcribe 1")
         self.delete_chk.setChecked(True)
         self.delete_chk.setEnabled(False)
         self.delete_chk.setToolTip(
@@ -2141,7 +2141,7 @@ class MainWindow(QMainWindow):
         from zoom2txt.ai_models import next_pacific_midnight
         from zoom2txt.health import pipeline_blockers
         from zoom2txt.storage import StateStore
-        from zoom2txt.transcription.gemini_engine import quota_available, quota_resume_time
+        from zoom2txt.transcription.quota import quota_available, quota_resume_time
 
         store = StateStore(self.settings)
         if wait.get("namespace") != store.namespace:
