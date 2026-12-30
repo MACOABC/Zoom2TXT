@@ -6,11 +6,11 @@ import re
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from zoom2txt.blackboard.registry import short_name_for
 from zoom2txt.config import Settings
-from zoom2txt.storage import StateStore
+from zoom2txt.storage import StateStore, file_ok
 from zoom2txt.transcription.timing import spoken_words
 
 TXT_SUFFIX = "_Para_NotebookLM.txt"
@@ -185,6 +185,31 @@ def word_count(path: Path) -> int:
     if key not in _word_counts:
         _word_counts[key] = spoken_words(path.read_text(encoding="utf-8", errors="replace"))
     return _word_counts[key]
+
+
+def relink_transcripts(settings: Settings, store: StateStore | None = None) -> int:
+    """Vuelve a encontrar los TXT que cambiaron de lugar (otra PC, un respaldo o la carpeta
+    movida). Solo acepta el mismo nombre con la misma huella. Devuelve cuántas clases arregló."""
+    store = store or StateStore(settings)
+    lost = [
+        (kind, row["id"], name, row[name], row[checksum])
+        for kind, name, checksum in (("job", "txt", "txt_hash"), ("recording", "path", "checksum"))
+        for row in store.list(kind)
+        if row.get(name) and row.get(checksum) and not file_ok(row[name])
+    ]
+    if not lost:
+        return 0
+    here: dict[str, list[Path]] = {}
+    for path in settings.transcripts_dir.rglob(f"*{TXT_SUFFIX}"):
+        here.setdefault(path.name, []).append(path)
+    fixed = 0
+    for kind, key, name, old, checksum in lost:
+        candidates = here.get(PureWindowsPath(old).name, ())  # entiende rutas de ambos sistemas
+        path = next((path for path in candidates if file_ok(path, checksum)), None)
+        if path:
+            store.put(kind, key, **{name: str(path)})
+            fixed += kind == "job"
+    return fixed
 
 
 def scan_library(settings: Settings, cancelled=lambda: False) -> LibraryStats:

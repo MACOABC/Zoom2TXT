@@ -10,7 +10,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 import test_hardening as base
-from PySide6.QtWidgets import QCheckBox, QMessageBox
 
 from zoom2txt import config
 from zoom2txt.core import pipeline
@@ -115,17 +114,10 @@ class NotebookLMTests(unittest.TestCase):
         )
         self.assertIs(config.Settings.load().notebooklm_compendium, False)
         dialog = SettingsDialog(self.s)
-        self.addCleanup(dialog.close)
-        (checkbox,) = [
-            b
-            for b in dialog.findChildren(QCheckBox)
-            if "NotebookLM" in b.text() and "compendio" in b.text().lower()
-        ]
-        self.assertFalse(checkbox.isChecked())
-        checkbox.setChecked(True)
-        with patch.object(QMessageBox, "warning") as warning:
-            dialog._save()
-        warning.assert_not_called()
+        self.addCleanup(dialog.deleteLater)
+        self.assertFalse(dialog.compendium_chk.isChecked())
+        dialog.compendium_chk.setChecked(True)
+        dialog._save()
         self.assertIs(config.Settings.load().notebooklm_compendium, True)
 
     def test_disabled_or_unavailable_destination_writes_nothing(self):
@@ -160,7 +152,22 @@ class NotebookLMTests(unittest.TestCase):
         )
         return txt
 
-    def test_course_update_reads_only_intact_finished_txts_of_the_active_profile(self):
+    def test_two_courses_with_the_same_name_keep_separate_files(self):
+        from zoom2txt.notebooklm_bridge import update_course_compendium
+
+        self.s.notebooklm_compendium = True
+        self.s.drive_dir = str(self.root)
+        store = StateStore(self.s)
+        names = {}
+        for course, text in (("_900_1", "ciclo anterior"), ("_1200_1", "ciclo nuevo")):
+            store.put("course", course, name=COURSE)
+            self.add_job(store, course, "Clase", text, course=course)
+            (names[course],) = update_course_compendium(self.s, store, course, lambda _: None)
+        self.assertEqual(names["_900_1"].name, "NotebookLM_Curso X.txt")
+        self.assertEqual(names["_1200_1"].name, "NotebookLM_Curso X _1200_1.txt")
+        self.assertIn("ciclo anterior", names["_900_1"].read_text(encoding="utf-8"))
+
+    def test_course_update_reads_the_finished_txts_of_the_active_profile(self):
         from zoom2txt.notebooklm_bridge import update_course_compendium
 
         self.s.notebooklm_compendium = True
@@ -171,8 +178,8 @@ class NotebookLMTests(unittest.TestCase):
         self.add_job(store, "final", "Sin fecha", "apéndice válido", status="sync_pending")
         self.add_job(store, "otro", "Curso diferente", "curso excluido", course="c2")
         self.add_job(store, "borrado", "Ausente", "ausente").unlink()
-        damaged = self.add_job(store, "cambio", "Modificado", "versión verificada")
-        damaged.write_text("cambio sin verificar", encoding="utf-8")
+        edited = self.add_job(store, "editada", "Curso_Semana03_2026-09-15_cccc", "versión inicial")
+        edited.write_text("nombres corregidos", encoding="utf-8")
         self.add_job(store, "espera", "En proceso", "trabajo pendiente", status="transcribing")
         self.add_job(
             StateStore(replace(self.s, zoom_user="otro")), "ajeno", "Otro perfil", "texto ajeno"
@@ -180,7 +187,10 @@ class NotebookLMTests(unittest.TestCase):
         files = update_course_compendium(self.s, store, "c1", lambda _: None)
         self.assertEqual(files, [self.root / "NotebookLM" / "NotebookLM_Curso X.txt"])
         words = body_words(files[0].read_text(encoding="utf-8"))
-        self.assertEqual(words, "antes del examen después del examen apéndice válido".split())
+        self.assertEqual(
+            words,
+            "antes del examen después del examen nombres corregidos apéndice válido".split(),
+        )
 
     def test_storage_failure_does_not_propagate_from_the_compendium(self):
         from zoom2txt.notebooklm_bridge import update_course_compendium
@@ -250,7 +260,7 @@ class NotebookLMTests(unittest.TestCase):
             patch.object(pipeline, "transcribir_con_gemini") as transcribe,
             patch("zoom2txt.rag_engine.auto_ingest_transcript"),
         ):
-            result, _ = pipeline.run_pipeline(
+            result = pipeline.run_pipeline(
                 "",
                 "",
                 "Clase 1",

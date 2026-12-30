@@ -1,41 +1,21 @@
-"""Course isolation, durable daily admission and honest weekly reporting."""
+"""Lo que Blackboard publica, el inventario por curso y un avance semanal honesto."""
 
-import threading
 import unittest
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
 from datetime import UTC, datetime
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import test_hardening as base
 
 from zoom2txt.blackboard import client as bc
 from zoom2txt.blackboard import registry as reg
-from zoom2txt.core import pipeline
-from zoom2txt.gui import workers
-from zoom2txt.storage import StateStore, atomic_write
-from zoom2txt.workflow import DailyLimitReached, WorkLedger
-
-
-def _daily_six(test):
-    """La lógica del cupo es la misma; estas pruebas se escribieron para 6 clases."""
-    import zoom2txt.gui.workers as workers_module
-    import zoom2txt.workflow as workflow_module
-
-    for module in (workflow_module, workers_module):
-        patcher = patch.object(module, "DAILY_LIMIT", 6)
-        patcher.start()
-        test.addCleanup(patcher.stop)
+from zoom2txt.storage import atomic_write
+from zoom2txt.workflow import WorkLedger
 
 
 class WorkflowTests(unittest.TestCase):
-    def setUp(self):
-        base.HardeningTests.setUp(self)
-        _daily_six(self)
-
+    setUp = base.HardeningTests.setUp
     tearDown = base.HardeningTests.tearDown
     client = base.HardeningTests.client
-    _pipeline_stubs = base.HardeningTests._pipeline_stubs
 
     def test_denied_access_is_not_missing_video(self):
         for code in (401, 403, 429, 500):
@@ -132,38 +112,6 @@ class WorkflowTests(unittest.TestCase):
                 ),
             )
 
-    def test_six_per_day_persists_and_retry_is_free(self):
-        ledger = WorkLedger(self.s)
-        for n in range(6):
-            self.assertTrue(ledger.admit(str(n)))
-        self.assertFalse(WorkLedger(self.s).admit("seventh"))
-        self.assertTrue(WorkLedger(self.s).admit("0"))
-        self.assertEqual(ledger.daily()["used"], 6)
-
-    def test_midnight_is_lima_not_utc(self):
-        ledger = WorkLedger(self.s)
-        before = datetime(2026, 4, 2, 4, 59, tzinfo=UTC)
-        after = datetime(2026, 4, 2, 5, 0, tzinfo=UTC)
-        for n in range(6):
-            ledger.admit(str(n), before)
-        self.assertEqual(ledger.daily(before)["day"], "2026-04-01")
-        self.assertEqual(ledger.daily(before)["remaining"], 0)
-        self.assertEqual(ledger.daily(after)["remaining"], 6)
-        self.assertTrue(ledger.admit("tomorrow", after))
-
-    def test_concurrent_admission_cannot_exceed_six(self):
-        ledger = WorkLedger(self.s)
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            admitted = list(pool.map(lambda n: ledger.admit(str(n)), range(12)))
-        self.assertEqual(sum(admitted), 6)
-        self.assertEqual(ledger.daily()["used"], 6)
-
-    def test_daily_admission_is_per_profile(self):
-        ledger = WorkLedger(self.s)
-        for n in range(6):
-            ledger.admit(str(n))
-        self.assertEqual(WorkLedger(replace(self.s, zoom_user="other")).daily()["remaining"], 6)
-
     def seed(self, now=None):
         ledger = WorkLedger(self.s)
         ledger.remember_courses([{"id": "c", "name": "Curso largo / 753"}])
@@ -240,6 +188,33 @@ class WorkflowTests(unittest.TestCase):
         self.assertIsNone(ledger.weekly(monday)[0]["missing"])
         self.assertEqual(len(ledger.pending()), 2)
 
+    def test_an_incomplete_list_withdraws_nothing(self):
+        ledger = self.seed()
+        ledger.remember_course("c", "Curso largo / 753", [], complete=False)
+        self.assertEqual(len(ledger.pending()), 2)
+        self.assertIn("fecha válida", ledger.courses()[0]["error"])
+        ledger.remember_course("c", "Curso largo / 753", [])
+        self.assertEqual(ledger.pending(), [])
+
+    def test_the_summary_counts_each_class_once(self):
+        now = datetime(2026, 4, 9, 18, tzinfo=UTC)
+        ledger = self.seed(now)
+        path = self.s.transcripts_dir / "class.txt"
+        atomic_write(path, base.VTT)
+        reg.Registry(self.s).mark_done("c", "m", "Class", path)
+        summary = ledger.overview(now)
+        self.assertEqual((summary["inventory"], summary["transcribed"]), (2, 1))
+        self.assertEqual([row["meeting_id"] for row in summary["pending"]], ["week2"])
+        self.assertEqual(summary["by_week"], {1: (1, 0), 2: (1, 1)})
+        self.assertEqual(summary["current_week"], 2)
+
+    def test_the_week_changes_at_midnight_in_lima(self):
+        ledger = self.seed()
+        before = datetime(2026, 4, 6, 4, 59, tzinfo=UTC)
+        after = datetime(2026, 4, 6, 5, 0, tzinfo=UTC)
+        self.assertEqual(ledger.overview(before)["current_week"], 1)
+        self.assertEqual(ledger.overview(after)["current_week"], 2)
+
     def test_expectations_do_not_leak_into_other_term(self):
         now = datetime(2026, 4, 9, 18, tzinfo=UTC)
         ledger = self.seed(now)
@@ -255,122 +230,6 @@ class WorkflowTests(unittest.TestCase):
                 ledger.set_expected("c", count)
         ledger.set_expected("c", 0)
         self.assertEqual(ledger.store.get("weekly_plan", "c")["count"], 0)
-
-    def fake_scan(self, fail_first=False, ranges=None, hour=17):
-        sessions = []
-
-        class Fake:
-            def __init__(self, *args):
-                self.cookie_course = None
-                self.session = Mock()
-                sessions.append(self)
-
-            def is_logged_in(self):
-                return True
-
-            def get_current_courses(self):
-                return [{"id": str(i), "name": f"Course {i}"} for i in range(4)]
-
-            def find_zoom_content(self, cid):
-                return "content"
-
-            def open_zoom_portal(self, cid, content):
-                self.cookie_course = cid
-                return "origin", cid, {}
-
-            def list_recordings(self, origin, scid, headers, cid, name):
-                return [
-                    bc.Recording(
-                        cid,
-                        name,
-                        f"{cid}-{i}",
-                        "T",
-                        "",
-                        extra={
-                            "startTime": f"2026-04-0{i + 1} {hour:02d}:00:00",
-                            "duration": 90,
-                        },
-                    )
-                    for i in range(3)
-                ]
-
-            def recording_detail(self, origin, scid, headers, rec):
-                if self.cookie_course != rec.course_id or scid != rec.course_id:
-                    raise bc.BlackboardError("Course session mismatch")
-                if fail_first and rec.meeting_id == "0-0":
-                    raise bc.BlackboardError("HTTP 403")
-                rec.play_url = "https://zoom.us/rec/play/test"
-                return rec
-
-            def export_cookies(self, path):
-                pass
-
-        items, errors = [], []
-        with patch.object(bc, "BlackboardClient", Fake):
-            worker = workers.ScanWorker(self.s, ranges)
-            worker.found.connect(items.append)
-            worker.failed.connect(errors.append)
-            worker.run()
-        self.assertFalse(errors)
-        for client in sessions:
-            client.session.close.assert_called_once()
-        return worker, items[0]
-
-    def test_each_course_keeps_own_session(self):
-        worker, items = self.fake_scan()
-        self.assertEqual(len(items), 6)
-        self.assertEqual(len(worker.all_pending), 12)
-        self.assertFalse(worker.partial_errors)
-        self.assertEqual(WorkLedger(self.s).daily()["used"], 0)
-        self.assertTrue(all(not any(k.startswith("_") for k in i) for i in items))
-
-    def test_failed_file_does_not_use_batch_slot(self):
-        worker, items = self.fake_scan(fail_first=True)
-        self.assertEqual(len(items), 6)
-        self.assertEqual(len(worker.partial_errors), 1)
-        self.assertEqual(len(WorkLedger(self.s).pending()), 12)
-
-    def test_inventory_contains_all_weeks_not_only_filter(self):
-        worker, items = self.fake_scan(ranges=[("2026-04-01", "2026-04-01")])
-        self.assertEqual(len(items), 4)
-        self.assertEqual(len(worker.all_pending), 4)
-        self.assertEqual(len(WorkLedger(self.s).pending()), 12)
-
-    def test_scan_full_day_keeps_backlog_not_false_all_done(self):
-        ledger = WorkLedger(self.s)
-        for n in range(6):
-            ledger.admit(str(n))
-        worker, items = self.fake_scan()
-        self.assertEqual(items, [])
-        self.assertEqual(len(worker.all_pending), 12)
-        self.assertEqual(len(ledger.pending()), 12)
-
-    def test_scan_remaining_two_not_six_after_restart(self):
-        ledger = WorkLedger(self.s)
-        for n in range(4):
-            ledger.admit(str(n))
-        worker, items = self.fake_scan()
-        self.assertEqual(len(items), 2)
-        self.assertEqual(len(worker.all_pending), 12)
-
-    def test_backlog_ui_and_startup_notice(self):
-        self.seed()
-        with patch.object(base.MainWindow, "_setup_tray"):
-            window = base.MainWindow(self.s)
-            window._refresh_backlog_notice()
-            self.assertIn("2 pendientes", window.backlog_notice.text())
-            window._navigate(4)
-            self.assertEqual(window.backlog.pending_table.rowCount(), 2)
-            self.assertFalse(window.body_widget.isVisible())
-            self.assertLess(window.minimumSizeHint().width(), 1180)
-            window.close()
-            window.deleteLater()
-        base.APP.processEvents()
-
-    def test_utc_without_suffix_converts_before_grouping_days(self):
-        _, items = self.fake_scan(hour=1)
-        self.assertEqual(items[0]["start_time"], "2026-03-31 20:00:00")
-        self.assertTrue(all(i["start_time"].endswith("20:00:00") for i in items))
 
     def test_incomplete_recording_page_is_not_a_successful_inventory(self):
         client = self.client()
@@ -397,26 +256,6 @@ class WorkflowTests(unittest.TestCase):
             },
         )
         self.assertEqual(client.list_recordings("origin", "scid", {}, "c", "Course"), [])
-
-    def test_cancelled_before_start_does_not_use_daily_allowance(self):
-        cancel = threading.Event()
-        cancel.set()
-        with patch.object(pipeline, "descargar_zoom") as download:
-            self.assertEqual(
-                pipeline.run_pipeline(
-                    "https://zoom.us/rec/play/test",
-                    "",
-                    "Class",
-                    self.s,
-                    lambda _: None,
-                    lambda _: None,
-                    cancel,
-                ),
-                (None, None),
-            )
-        download.assert_not_called()
-        self.assertEqual(WorkLedger(self.s).daily()["used"], 0)
-
 
 if __name__ == "__main__":
     unittest.main()

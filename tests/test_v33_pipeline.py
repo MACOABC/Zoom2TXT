@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import test_hardening as base
-from v33_cache_fixtures import save_manifest, write_cache
+from cache_fixtures import save_manifest, write_cache
 
 from zoom2txt.core import pipeline
 from zoom2txt.storage import StateStore, digest
@@ -81,7 +81,6 @@ class PipelineTests(unittest.TestCase):
                 "zoom2txt.core.pipeline.descargar_zoom",
                 "zoom2txt.core.pipeline.transcribir_con_gemini",
                 "zoom2txt.core.pipeline.quota_available",
-                "zoom2txt.workflow.WorkLedger.admit",
             ):
                 stack.enter_context(
                     patch(target, side_effect=AssertionError(f"Cierre local llamó a {target}"))
@@ -95,10 +94,10 @@ class PipelineTests(unittest.TestCase):
 
     def test_edit_adopted_once_and_original_hash_retained(self):
         with self.normal() as tr:
-            (txt, _), _, _ = self.run_pipe()
+            txt, _, _ = self.run_pipe()
             original = digest(txt)
             txt.write_text("Edición hecha después de clase.\n", encoding="utf-8")
-            (again, _), _, log = self.run_pipe()
+            again, _, log = self.run_pipe()
         self.assertEqual(tr.call_count, 1)
         self.assertEqual(again, txt)
         self.assertEqual(txt.read_text(encoding="utf-8"), "Edición hecha después de clase.\n")
@@ -129,9 +128,8 @@ class PipelineTests(unittest.TestCase):
             patch.object(ge, "cleanup_workspace", side_effect=check_cleanup) as cleanup,
             patch.object(pipeline, "cleanup_workspace", cleanup, create=True),
         ):
-            (txt, video_id), _, log = self.run_pipe(zoom_url="")
+            txt, _, log = self.run_pipe(zoom_url="")
         cleanup.assert_called_once()
-        self.assertIsNone(video_id)
         text = txt.read_text(encoding="utf-8")
         self.assertIn("primera clase", text)
         self.assertIn("repaso final", text)
@@ -152,7 +150,7 @@ class PipelineTests(unittest.TestCase):
                     self.local(),
                     patch.object(pipeline, "read_private_json", side_effect=exc("ilegible")),
                 ):
-                    (txt, _), _, _ = self.run_pipe(key, zoom_url="")
+                    txt, _, _ = self.run_pipe(key, zoom_url="")
                 self.assertTrue(txt.is_file())
                 self.assertEqual(store.get("job", key)["status"], "done")
                 self.assertFalse(workspace.exists())
@@ -212,7 +210,7 @@ class PipelineTests(unittest.TestCase):
             outputs = list(self.s.transcripts_dir.rglob("*.txt"))
             self.assertEqual(len(outputs), 1)
             original = outputs[0].read_bytes()
-            (txt, _), _, _ = self.run_pipe(zoom_url="")
+            txt, _, _ = self.run_pipe(zoom_url="")
         self.assertEqual(txt.read_bytes(), original)
         self.assertEqual(StateStore(self.s).get("job", KEY)["status"], "done")
         self.assertFalse(workspace.exists())
@@ -248,12 +246,12 @@ class PipelineTests(unittest.TestCase):
         cancel.set()
         with self.local():
             result, _, _ = self.run_pipe(zoom_url="", cancel=cancel)
-        self.assertEqual(result, (None, None))
+        self.assertIsNone(result)
         self.assertTrue(StateStore(self.s).get("job", KEY)["paused"])
         key = "b" * 24
         with self.normal(lambda *args, **kwargs: (None, {})):
             result, _, _ = self.run_pipe(key)
-        self.assertEqual(result, (None, None))
+        self.assertIsNone(result)
         self.assertTrue(StateStore(self.s).get("job", key)["paused"])
 
     def test_auto_delete_requires_positive_quality_and_matching_video(self):
@@ -288,7 +286,7 @@ class PipelineTests(unittest.TestCase):
         drive.mkdir()
         self.s.drive_dir = str(drive)
         with self.normal() as tr:
-            (txt, _), _, _ = self.run_pipe()
+            txt, _, _ = self.run_pipe()
             old = txt.read_bytes()
             self.assertEqual((drive / txt.name).read_bytes(), old)
             video = Path(StateStore(self.s).get("job", KEY)["video"])

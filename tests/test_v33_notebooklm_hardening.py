@@ -1,4 +1,4 @@
-"""F103 · Reintento automático de NotebookLM, entorno mínimo, temporal privado y marcas en sync_contract."""
+"""NotebookLM: reintento automático, entorno mínimo, temporales privados y marcas de tiempo."""
 
 from __future__ import annotations
 
@@ -7,21 +7,18 @@ import os
 import subprocess
 import tempfile
 import threading
-import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 import test_hardening as base
+from cache_fixtures import write_cache
 from PySide6.QtGui import QCloseEvent
-from PySide6.QtWidgets import QMessageBox
-from v33_cache_fixtures import write_cache
-from v33_ui_fixtures import window_for
+from ui_fixtures import wait_until, window_for
 
 from zoom2txt import backup, config
 from zoom2txt import notebooklm_upload as nlm
 from zoom2txt.core import pipeline
-from zoom2txt.gui.workers import CleanupWorker
 from zoom2txt.housekeeping import sweep_stale_secrets
 from zoom2txt.storage import StateStore, digest
 from zoom2txt.sync_contract import portable_class_record
@@ -29,7 +26,7 @@ from zoom2txt.transcription import quota
 
 
 class FakeNotebookLMRunner:
-    """Doble determinista de subprocess.run que registra args, env y ruta temporal."""
+    """Doble de ``run_process`` que registra argumentos, entorno y archivo temporal."""
 
     def __init__(self, handler=None):
         self.calls: list[dict] = []
@@ -105,15 +102,6 @@ class NotebookLMHardeningTests(unittest.TestCase):
             notebooklm_pending=True,
         )
         return txt
-
-    def _wait_worker(self, worker, timeout: float = 5.0) -> None:
-        deadline = time.monotonic() + timeout
-        while worker is not None and worker.isRunning() and time.monotonic() < deadline:
-            base.APP.processEvents()
-            time.sleep(0.01)
-        if worker is not None:
-            self.assertTrue(worker.wait(5000))
-        base.APP.processEvents()
 
     def test_cli_receives_minimal_env_without_api_keys_tokens_or_secrets(self):
         cli, home = self._bridge_paths()
@@ -225,106 +213,60 @@ class NotebookLMHardeningTests(unittest.TestCase):
         self.assertFalse(stale.exists())
         self.assertTrue(recent.exists())
 
-    def test_main_window_periodic_timer_retries_pending_only_when_enabled(self):
-        cli, home = self._bridge_paths()
-        self.s.notebooklm_cli = cli
-        self.s.notebooklm_home = home
+    def enable(self, upload=True):
+        self.s.notebooklm_upload = upload
+        self.s.notebooklm_cli, self.s.notebooklm_home = self._bridge_paths()
+
+    def test_the_window_retries_pending_uploads_only_when_enabled(self):
         store = StateStore(self.s)
         self._add_pending_job(store, "p1", "Semana 1 · Pendiente", "texto clase uno")
+        for upload, commands in ((False, []), (True, ["create", "source"])):
+            with self.subTest(upload=upload):
+                self.enable(upload)
+                runner = FakeNotebookLMRunner()
+                with (
+                    window_for(self.s) as window,
+                    patch.object(nlm, "run_process", side_effect=runner),
+                    patch.object(window._copy_timer, "start"),
+                ):
+                    window.retry_copies()
+                    self.assertEqual(window._maintenance is not None, upload)
+                    if upload:
+                        self.assertTrue(wait_until(window._maintenance.isFinished))
+                        first = window._maintenance
+                        window.retry_copies()  # ya no queda nada: no abre otro hilo
+                        self.assertIs(window._maintenance, first)
+                self.assertEqual([call["args"][1] for call in runner.calls], commands)
+        row = store.get("job", "p1")
+        self.assertEqual(row["notebooklm_source_id"], "src-1")
+        self.assertFalse(row["notebooklm_pending"])
 
-        # Opción desactivada: el temporizador periódico no lanza worker ni invoca CLI
-        self.s.notebooklm_upload = False
-        runner_off = FakeNotebookLMRunner()
-        with (
-            window_for(self.s) as window,
-            patch.object(nlm.subprocess, "run", side_effect=runner_off),
-        ):
-            self.assertFalse(hasattr(window, "_cleanup_timer"))
-            window._backlog_timer.timeout.emit()
-            base.APP.processEvents()
-            self.assertIsNone(window.cleanup_worker)
-            self.assertEqual(runner_off.calls, [])
-
-        # Opción activa: el temporizador periódico lanza CleanupWorker en segundo plano y sube
-        self.s.notebooklm_upload = True
-        runner_on = FakeNotebookLMRunner()
-        with (
-            window_for(self.s) as window,
-            patch.object(nlm.subprocess, "run", side_effect=runner_on),
-        ):
-            window._backlog_timer.timeout.emit()
-            self.assertIsNotNone(window.cleanup_worker)
-            self._wait_worker(window.cleanup_worker)
-            row = store.get("job", "p1")
-            self.assertEqual(row["notebooklm_source_id"], "src-1")
-            self.assertFalse(row.get("notebooklm_pending"))
-            self.assertEqual([c["args"][1] for c in runner_on.calls], ["create", "source"])
-
-            # En el siguiente ciclo ya no hay pendientes: no crea un segundo worker
-            prev_worker = window.cleanup_worker
-            window._backlog_timer.timeout.emit()
-            base.APP.processEvents()
-            self.assertIs(window.cleanup_worker, prev_worker)
-            self.assertEqual(len(runner_on.calls), 2)
-
-    def test_periodic_worker_respects_cancel_without_blocking_ui(self):
-        cli, home = self._bridge_paths()
-        self.s.notebooklm_upload = True
-        self.s.notebooklm_cli = cli
-        self.s.notebooklm_home = home
+    def test_closing_the_window_stops_between_uploads(self):
+        self.enable()
         store = StateStore(self.s)
-        self._add_pending_job(store, "p1", "Pendiente 1", "texto uno")
-        self._add_pending_job(store, "p2", "Pendiente 2", "texto dos")
+        for key in ("p1", "p2"):
+            self._add_pending_job(store, key, f"Pendiente {key}", f"texto {key}")
+        started, release = threading.Event(), threading.Event()
 
-        started_first = threading.Event()
-        release_first = threading.Event()
-        base_runner = FakeNotebookLMRunner()
+        def slow_upload(args, kwargs):
+            if args[1] == "source":
+                started.set()
+                release.wait(5)
+            return runner._default_handler(args, kwargs)
 
-        def blocking_handler(args, kwargs):
-            if len(args) > 2 and args[1] == "source" and args[2] == "add":
-                started_first.set()
-                release_first.wait(5)
-            return base_runner._default_handler(args, kwargs)
-
-        runner = FakeNotebookLMRunner(blocking_handler)
-
-        with (
-            window_for(self.s) as window,
-            patch.object(nlm.subprocess, "run", side_effect=runner),
-        ):
-            window._backlog_timer.timeout.emit()
-            worker = window.cleanup_worker
-            self.assertIsNotNone(worker)
-            # La señal retornó sin bloquear la interfaz mientras el hilo espera
-            self.assertTrue(started_first.wait(5))
-            self.assertTrue(worker.isRunning())
-
-            # Cancelar al cerrar la ventana usa el mismo cancel_event del worker
+        runner = FakeNotebookLMRunner(slow_upload)
+        with window_for(self.s) as window, patch.object(nlm, "run_process", side_effect=runner):
+            window.retry_copies()
+            self.assertTrue(started.wait(5))
             event = QCloseEvent()
-            with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
-                window.closeEvent(event)
-            self.assertFalse(event.isAccepted())
-            self.assertTrue(worker.cancel_event.is_set())
-
-            release_first.set()
-            self._wait_worker(worker)
-
-            # La segunda clase pendiente no llegó a subirse tras la cancelación
-            add_calls = [c for c in runner.calls if len(c["args"]) > 2 and c["args"][1] == "source"]
-            self.assertEqual(len(add_calls), 1)
-            uploaded = [
-                k for k in ("p1", "p2") if store.get("job", k).get("notebooklm_source_id")
-            ]
-            remaining = [k for k in ("p1", "p2") if store.get("job", k).get("notebooklm_pending")]
-            self.assertEqual(len(uploaded), 1)
-            self.assertEqual(len(remaining), 1)
-
-        # Un CleanupWorker ya cancelado antes de arrancar no invoca el runner
-        cancelled_runner = FakeNotebookLMRunner()
-        pre_cancelled = CleanupWorker(self.s, runner=cancelled_runner)
-        pre_cancelled.cancel()
-        pre_cancelled.run()
-        self.assertEqual(cancelled_runner.calls, [])
+            window.closeEvent(event)
+            self.assertFalse(event.isAccepted())  # espera sin congelar la ventana
+            self.assertTrue(window._maintenance.cancel_event.is_set())
+            release.set()
+            self.assertTrue(wait_until(window._maintenance.isFinished))
+        rows = [store.get("job", key) for key in ("p1", "p2")]
+        self.assertEqual(sum(bool(row.get("notebooklm_source_id")) for row in rows), 1)
+        self.assertEqual(sum(bool(row.get("notebooklm_pending")) for row in rows), 1)
 
     def test_sync_contract_reflects_time_marks_from_confirmed_transcript(self):
         store = StateStore(self.s)

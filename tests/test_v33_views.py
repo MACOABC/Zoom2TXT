@@ -6,8 +6,8 @@ from unittest.mock import patch
 
 import test_hardening as base
 from PySide6.QtWidgets import QLabel
-from v33_cache_fixtures import write_cache
-from v33_ui_fixtures import class_item, save_inventory
+from cache_fixtures import write_cache
+from ui_fixtures import class_item, save_inventory
 
 from zoom2txt import work_items
 from zoom2txt.core import pipeline

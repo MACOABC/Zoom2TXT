@@ -117,6 +117,7 @@ def prepare_data(settings, imported: dict | None) -> None:
     """Pone al día lo que dejaron versiones anteriores o un cierre brusco."""
     from zoom2txt.blackboard.registry import Registry
     from zoom2txt.housekeeping import sweep_stale_secrets
+    from zoom2txt.library import relink_transcripts
 
     try:
         sweep_stale_secrets(settings)
@@ -125,6 +126,7 @@ def prepare_data(settings, imported: dict | None) -> None:
     if imported:
         clean_old_transcripts(settings)
     Registry(settings)  # el historial antiguo queda asociado a esta cuenta antes de cambiarla
+    relink_transcripts(settings)
 
 
 def clean_old_transcripts(settings) -> None:

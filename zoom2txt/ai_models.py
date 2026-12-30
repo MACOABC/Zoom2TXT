@@ -310,8 +310,3 @@ class ModelRouter:
             for model, state in self.store.get_many("ai_model_state").items()
             if float(state.get("exhausted_until", 0)) > now
         ]
-
-    def seconds_until_any_usable(self) -> int:
-        now = self.clock()
-        waits = [until - now for until in self._minute_cooldown.values() if until > now]
-        return max(5, int(min(waits))) if waits else 30

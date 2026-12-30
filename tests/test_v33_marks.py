@@ -6,7 +6,7 @@ import re
 import unittest
 
 import test_hardening as base
-from v33_cache_fixtures import ScriptedTranscriber, make_job, save_manifest, sentences, write_cache
+from cache_fixtures import ScriptedTranscriber, make_job, save_manifest, sentences, write_cache
 
 from zoom2txt.transcription import gemini_engine as ge
 from zoom2txt.transcription import quota, timing

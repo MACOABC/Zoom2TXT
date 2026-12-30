@@ -1,4 +1,4 @@
-"""Integración de course_name entre cola Blackboard, pipeline, T22, T23, T09 y T19."""
+"""El nombre del curso llega a la clase, al compendio, a NotebookLM, al respaldo y al contrato."""
 
 import json
 import subprocess
@@ -15,9 +15,10 @@ from zoom2txt import notebooklm_bridge as bridge
 from zoom2txt import notebooklm_upload as nlm
 from zoom2txt.blackboard.registry import recording_key
 from zoom2txt.core import pipeline
-from zoom2txt.gui import workers
+from zoom2txt.gui.queue_worker import QueueWorker
 from zoom2txt.storage import StateStore, digest
 from zoom2txt.sync_contract import portable_class_record
+from zoom2txt.work_items import item_from_job
 from zoom2txt.workflow import WorkLedger
 
 
@@ -83,7 +84,7 @@ class CourseNameIntegrationTests(unittest.TestCase):
         store.put("job", key, **fields)
         return txt
 
-    def test_queue_worker_propagates_course_name_to_job_t22_t23_t19_and_t09(self):
+    def test_the_queue_carries_the_course_name_everywhere(self):
         drive, cli, _ = self._enable_notebooklm()
         store = StateStore(self.s)
         cid = "_98765_1"
@@ -112,19 +113,19 @@ class CourseNameIntegrationTests(unittest.TestCase):
             patch.object(pipeline, "descargar_zoom") as download,
             patch.object(pipeline, "transcribir_con_gemini") as transcribe,
             patch("zoom2txt.rag_engine.auto_ingest_transcript"),
-            patch.object(nlm.subprocess, "run", side_effect=runner),
+            patch.object(nlm, "run_process", side_effect=runner),
         ):
-            workers.QueueWorker([item], "", self.s).run()
+            QueueWorker([item], self.s).run()
 
         download.assert_not_called()
         transcribe.assert_not_called()
 
-        # (1) Fila 'job' persiste course_name
+        # Fila 'job' persiste course_name
         job = store.get("job", key)
         self.assertEqual(job.get("course_name"), cname)
         self.assertEqual(job.get("status"), "done")
 
-        # (2) T22 escribe el compendio con el nombre legible del curso, no el ID crudo
+        # escribe el compendio con el nombre legible del curso, no el ID crudo
         compendium = drive / "NotebookLM" / f"NotebookLM_{cname}.txt"
         raw_compendium = drive / "NotebookLM" / f"NotebookLM_{cid}.txt"
         self.assertTrue(compendium.is_file())
@@ -135,24 +136,24 @@ class CourseNameIntegrationTests(unittest.TestCase):
             )
         )
 
-        # (3) T23 crea cuaderno con nombre legible del curso y lo registra en 'notebooklm_notebook'
+        # crea cuaderno con nombre legible del curso y lo registra en 'notebooklm_notebook'
         self.assertEqual(runner.calls[0], [cli, "create", f"{cname} · Zoom2TXT", "--json"])
         nb = store.get("notebooklm_notebook", cid)
         self.assertEqual(nb.get("title"), f"{cname} · Zoom2TXT")
         self.assertEqual(nb.get("course_name"), cname)
 
-        # (4) T19 contrato portátil recibe el nombre del curso directamente desde 'job'
+        # contrato portátil recibe el nombre del curso directamente desde 'job'
         portable = portable_class_record(job, campus_host="example.invalid", job_key=key)
         self.assertEqual(portable["course_name"], cname)
 
-        # (5) T09 respaldo ZIP conserva course_name en 'job' al exportar y restaurar
+        # respaldo ZIP conserva course_name en 'job' al exportar y restaurar
         archive = backup.export_history(self.s, self.root / "respaldo.zip")
         dest_settings = replace(self.s, zoom_user="restaurado")
         backup.restore_history(dest_settings, archive)
         restored_job = StateStore(dest_settings).get("job", key)
         self.assertEqual(restored_job.get("course_name"), cname)
 
-    def test_queue_worker_resolves_course_name_from_store_when_item_omits_it(self):
+    def test_the_queue_finds_the_course_name_when_the_item_omits_it(self):
         drive, cli, _ = self._enable_notebooklm()
         store = StateStore(self.s)
         cid = "_11223_1"
@@ -180,15 +181,15 @@ class CourseNameIntegrationTests(unittest.TestCase):
             patch.object(pipeline, "descargar_zoom"),
             patch.object(pipeline, "transcribir_con_gemini"),
             patch("zoom2txt.rag_engine.auto_ingest_transcript"),
-            patch.object(nlm.subprocess, "run", side_effect=runner),
+            patch.object(nlm, "run_process", side_effect=runner),
         ):
-            workers.QueueWorker([item], "", self.s).run()
+            QueueWorker([item], self.s).run()
 
         self.assertEqual(store.get("job", key).get("course_name"), cname)
         self.assertTrue((drive / "NotebookLM" / f"NotebookLM_{cname}.txt").is_file())
         self.assertEqual(runner.calls[0], [cli, "create", f"{cname} · Zoom2TXT", "--json"])
 
-    def test_recovery_worker_backfills_course_name_from_catalog_or_course(self):
+    def test_a_class_reopened_from_history_recovers_its_course_name(self):
         drive, cli, _ = self._enable_notebooklm()
         store = StateStore(self.s)
         cid = "_55443_1"
@@ -217,15 +218,15 @@ class CourseNameIntegrationTests(unittest.TestCase):
             patch.object(pipeline, "descargar_zoom"),
             patch.object(pipeline, "transcribir_con_gemini"),
             patch("zoom2txt.rag_engine.auto_ingest_transcript"),
-            patch.object(nlm.subprocess, "run", side_effect=runner),
+            patch.object(nlm, "run_process", side_effect=runner),
         ):
-            workers.RecoveryWorker(self.s, job).run()
+            QueueWorker([item_from_job(job)], self.s).run()
 
         self.assertEqual(store.get("job", key).get("course_name"), cname)
         self.assertTrue((drive / "NotebookLM" / f"NotebookLM_{cname}.txt").is_file())
         self.assertEqual(runner.calls[0], [cli, "create", f"{cname} · Zoom2TXT", "--json"])
 
-    def test_legacy_jobs_without_course_name_resolve_in_t22_t23_and_retry_copies(self):
+    def test_old_classes_without_course_name_find_it_later(self):
         drive, cli, _ = self._enable_notebooklm()
         store = StateStore(self.s)
 
@@ -243,11 +244,11 @@ class CourseNameIntegrationTests(unittest.TestCase):
         store.put("catalog", key_b, course_id=cid_b, course_name=cname_b, meeting_id="m-b")
         self._seed_verified_txt(store, key_b, course_id=cid_b, status="done")
 
-        # T22 directo sobre fila legacy resuelta por 'catalog'
+        # Directo sobre fila legacy resuelta por 'catalog'
         written_b = bridge.update_course_compendium(self.s, store, cid_b, lambda _: None)
         self.assertEqual(written_b, [drive / "NotebookLM" / f"NotebookLM_{cname_b}.txt"])
 
-        # T23 directo sobre fila legacy resuelta por 'catalog'
+        # Directo sobre fila legacy resuelta por 'catalog'
         runner_b = _FakeNotebookLMRunner()
         self.assertTrue(nlm.upload_class(self.s, store, key_b, lambda _: None, runner=runner_b))
         self.assertEqual(runner_b.calls[0], [cli, "create", f"{cname_b} · Zoom2TXT", "--json"])
@@ -257,7 +258,7 @@ class CourseNameIntegrationTests(unittest.TestCase):
         # retry_pending_copies sobre fila legacy 'sync_pending' resuelta por 'course'
         store.put("job", key_a, notebooklm_pending=True)
         runner_a = _FakeNotebookLMRunner()
-        with patch.object(nlm.subprocess, "run", side_effect=runner_a):
+        with patch.object(nlm, "run_process", side_effect=runner_a):
             pipeline.retry_pending_copies(self.s, lambda _: None, threading.Event())
 
         self.assertEqual(store.get("job", key_a).get("status"), "done")

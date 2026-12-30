@@ -1,9 +1,5 @@
-"""Credenciales de Zoom en el keyring del sistema operativo.
-
-La contraseña nunca se escribe en archivos ni en el código fuente:
-se guarda cifrada por el SO (Credential Manager en Windows,
-Secret Service/KWallet en Linux) para el usuario actual.
-"""
+"""La contraseña del campus, en el almacén seguro del sistema (Administrador de credenciales
+en Windows, Secret Service o KWallet en Linux). Nunca se escribe en un archivo."""
 
 from __future__ import annotations
 
@@ -41,10 +37,6 @@ def delete_blackboard_password(base_url, user):
         pass
 
 
-def set_zoom_password(user: str, password: str) -> None:
-    secure_keyring().set_password(_SERVICE, user, password)
-
-
 def get_zoom_password(user: str) -> str | None:
     if not user:
         return None
@@ -52,10 +44,3 @@ def get_zoom_password(user: str) -> str | None:
         return secure_keyring().get_password(_SERVICE, user)
     except (KeyringError, RuntimeError):
         return None
-
-
-def delete_zoom_password(user: str) -> None:
-    try:
-        secure_keyring().delete_password(_SERVICE, user)
-    except (KeyringError, RuntimeError):
-        pass

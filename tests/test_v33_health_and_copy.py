@@ -9,7 +9,7 @@ from unittest.mock import DEFAULT, MagicMock, patch
 import test_hardening as base
 from PySide6 import QtWidgets
 from PySide6.QtCore import QTimer
-from v33_ui_fixtures import window_for
+from ui_fixtures import window_for
 
 import main as entrypoint
 from zoom2txt import config, health

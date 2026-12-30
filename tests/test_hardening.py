@@ -179,7 +179,6 @@ def check_network_attempts() -> None:
 
 
 with patch("socket.has_ipv6", False):
-    import httplib2
     import requests
 
 if not _is_guard_wrapper(requests.sessions.Session.request):
@@ -188,24 +187,19 @@ if not _is_guard_wrapper(requests.sessions.Session.request):
         "request",
         _forbid_http("requests", "LIVE HTTP FORBIDDEN", NETWORK_ATTEMPTS),
     ).start()
-if not _is_guard_wrapper(httplib2.Http.request):
-    patch.object(
-        httplib2.Http,
-        "request",
-        _forbid_http("httplib2", "LIVE GOOGLE HTTP FORBIDDEN", NETWORK_ATTEMPTS),
-    ).start()
 
+from PySide6.QtCore import QEvent
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from zoom2txt import config, security
 from zoom2txt.blackboard import client as bc
 from zoom2txt.blackboard import registry as reg
 from zoom2txt.core import pipeline
-from zoom2txt.gui import workers
+from zoom2txt.gui import queue_worker, workers
 from zoom2txt.gui.main_window import MainWindow
 from zoom2txt.security import read_private_json, redact, write_private_json
 from zoom2txt.storage import StateStore, atomic_write, safe_name
-from zoom2txt.transcription import youtube_engine as yt
+from zoom2txt.work_items import item_from_job, pending_items
 
 APP = QApplication.instance() or QApplication([])
 VTT = b"WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nHola, clase de prueba.\n"
@@ -239,16 +233,13 @@ class HardeningTests(unittest.TestCase):
                 "request",
                 side_effect=_forbid_http("requests", "LIVE HTTP FORBIDDEN"),
             ),
-            patch.object(
-                httplib2.Http,
-                "request",
-                side_effect=_forbid_http("httplib2", "LIVE GOOGLE HTTP FORBIDDEN"),
-            ),
         ]
         for p in self.patches:
             p.start()
 
     def tearDown(self):
+        # Sin un bucle de eventos, lo marcado con deleteLater() seguiría vivo en la prueba siguiente.
+        APP.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         for p in reversed(self.patches):
             p.stop()
         self.temp.cleanup()
@@ -286,39 +277,6 @@ class HardeningTests(unittest.TestCase):
                 "https://user:" + "pass" + chr(64) + "campus.example.edu"
             )[0]
         )
-
-    def test_invalid_oauth_shapes(self):
-        p = self.root / "client.json"
-        for data in (
-            None,
-            [],
-            {"installed": None},
-            {"installed": {"client_id": "", "client_secret": ""}},
-        ):
-            atomic_write(p, json.dumps(data))
-            self.assertFalse(config.validate_client_secrets(p)[0])
-
-    def test_valid_desktop_client(self):
-        p = self.root / "client.json"
-        atomic_write(
-            p,
-            json.dumps(
-                {
-                    "installed": {
-                        "client_id": "test.apps.googleusercontent.com",
-                        "client_secret": "fake",
-                        "auth_uri": "https://accounts.google.com/o/oauth2/auth",
-                        "token_uri": "https://oauth2.googleapis.com/token",
-                    }
-                }
-            ),
-        )
-        self.assertTrue(config.validate_client_secrets(p)[0])
-
-    def test_scopes_are_not_credentials(self):
-        p = self.root / "token.json"
-        atomic_write(p, json.dumps({"scopes": yt.SCOPES}))
-        self.assertFalse(yt.token_is_valid(p))
 
     def test_encrypted_json_round_trip(self):
         p = self.root / "token.json"
@@ -364,17 +322,6 @@ class HardeningTests(unittest.TestCase):
             list(pool.map(put, range(30)))
         self.assertEqual(len(StateStore(self.s).list("test")), 30)
 
-    def test_claim_is_unique(self):
-        store = StateStore(self.s)
-        self.assertTrue(store.claim("job", "one", status="new"))
-        self.assertFalse(store.claim("job", "one", status="new"))
-
-    def test_atomic_quota_reservation(self):
-        store = StateStore(self.s)
-        with ThreadPoolExecutor(max_workers=6) as pool:
-            results = list(pool.map(lambda _: store.reserve("today", 50, 100), range(10)))
-        self.assertEqual(sum(results), 2)
-
     def test_corrupt_database_has_clear_error(self):
         p = self.root / "bad.sqlite3"
         atomic_write(p, b"not a database")
@@ -412,16 +359,6 @@ class HardeningTests(unittest.TestCase):
         r.mark_done("c", "x", "X", p)
         atomic_write(p, "different")
         self.assertFalse(r.is_processed("c", "x"))
-
-    def test_vtt_validation(self):
-        self.assertTrue(yt.validate_vtt(VTT))
-        for data in (
-            b"",
-            b"WEBVTT",
-            b"<html>Login</html>",
-            b"WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n",
-        ):
-            self.assertFalse(yt.validate_vtt(data))
 
     def test_youtube_progressive_vtt_matches_studio_text(self):
         from zoom2txt.cleaning.subtitle_cleaner import (
@@ -468,83 +405,6 @@ Repite.
         self.assertEqual(old.read_text(), "Hola clase de prueba.\n\nRepite. Repite.")
         self.assertEqual(normal.read_text(), "Texto que no debe cambiar.")
 
-    def test_stale_vtt_not_accepted(self):
-        atomic_write(self.s.transcripts_dir / "Clase.es.vtt", VTT)
-        with (
-            patch.object(yt, "yt_dlp_path", return_value="fake"),
-            patch.object(yt, "youtube_js_args", return_value=[]),
-            patch.object(yt, "run_process", return_value=NS(returncode=1, stderr="failure")),
-        ):
-            result = yt.descargar_subtitulos(
-                "vid",
-                "Clase",
-                self.s.transcripts_dir,
-                log=lambda _: None,
-                max_attempts=1,
-            )
-        self.assertIsNone(result)
-
-    def test_public_subtitles_are_consolidated(self):
-        def fake(args, **kwargs):
-            base = Path(args[args.index("-o") + 1])
-            atomic_write(Path(str(base) + ".es.vtt"), VTT)
-            return NS(returncode=0, stderr="")
-
-        with (
-            patch.object(yt, "yt_dlp_path", return_value="fake"),
-            patch.object(yt, "youtube_js_args", return_value=[]),
-            patch.object(yt, "run_process", side_effect=fake),
-        ):
-            result = yt.descargar_subtitulos(
-                "vid",
-                "Clase",
-                self.s.transcripts_dir,
-                log=lambda _: None,
-                max_attempts=1,
-            )
-        self.assertEqual(result.read_text(encoding="utf-8"), "Hola, clase de prueba.")
-
-    def test_empty_subtitles_fail_preserve_good_txt(self):
-        good = self.s.transcripts_dir / "Clase_Para_NotebookLM.txt"
-        atomic_write(good, VTT)
-
-        def fake(args, **kwargs):
-            atomic_write(Path(args[args.index("-o") + 1] + ".es.vtt"), b"")
-            return NS(returncode=0, stderr="")
-
-        with (
-            patch.object(yt, "yt_dlp_path", return_value="fake"),
-            patch.object(yt, "youtube_js_args", return_value=[]),
-            patch.object(yt, "run_process", side_effect=fake),
-        ):
-            with self.assertRaises(RuntimeError):
-                yt.descargar_subtitulos(
-                    "vid",
-                    "Clase",
-                    self.s.transcripts_dir,
-                    log=lambda _: None,
-                    max_attempts=1,
-                )
-        self.assertEqual(good.read_bytes(), VTT)
-
-    def test_cancel_subtitle_before_request(self):
-        cancel = threading.Event()
-        cancel.set()
-        with (
-            patch.object(yt, "yt_dlp_path", return_value="fake"),
-            patch.object(yt, "run_process") as run,
-        ):
-            self.assertIsNone(
-                yt.descargar_subtitulos(
-                    "vid",
-                    "Clase",
-                    self.s.transcripts_dir,
-                    cancel=cancel,
-                    log=lambda _: None,
-                )
-            )
-            run.assert_not_called()
-
     def test_drive_failure_retains_video_and_txt(self):
         self.s.drive_dir = str(self.root / "absent")
         self.s.delete_local_video = True
@@ -577,15 +437,6 @@ Repite.
         atomic_write(vid, b"video")
         pipeline._post_proceso(txt, vid, self.s, lambda _: None)
         self.assertTrue(vid.exists())
-
-    def _pipeline_stubs(self):
-        video = self.s.videos_dir / "fixture.mp4"
-        atomic_write(video, b"video")
-        youtube = Mock()
-        youtube.videos.return_value.list.return_value.execute.return_value = {
-            "items": [{"status": {"privacyStatus": "unlisted"}}]
-        }
-        return video, youtube
 
     def client(self):
         c = bc.BlackboardClient.__new__(bc.BlackboardClient)
@@ -664,38 +515,6 @@ Repite.
             )
         self.assertEqual(dest.read_bytes(), b"%PDF-old")
 
-    def test_oauth_pair_rollback(self):
-        from zoom2txt import oauth_storage as oauth
-
-        client = self.root / "client.json"
-        token = self.root / "token.json"
-        candidate = self.root / "pending-client.json"
-        candidate_token = self.root / "pending-token.json"
-        for p, data in (
-            (client, "old-client"),
-            (token, "old-token"),
-            (candidate, "new-client"),
-            (candidate_token, "new-token"),
-        ):
-            atomic_write(p, data)
-        original = oauth.atomic_write
-
-        def fail(path, data):
-            if path == token and data == b"new-token":
-                raise OSError("disk full")
-            original(path, data)
-
-        with (
-            patch.object(oauth, "DATA_DIR", self.root),
-            patch.object(oauth, "CLIENT_SECRETS_FILE", client),
-            patch.object(oauth, "TOKEN_FILE", token),
-            patch.object(oauth, "atomic_write", side_effect=fail),
-        ):
-            with self.assertRaises(OSError):
-                oauth.commit_oauth_change(candidate, candidate_token)
-        self.assertEqual(client.read_text(), "old-client")
-        self.assertEqual(token.read_text(), "old-token")
-
     def test_settings_layout_fits(self):
         from zoom2txt.gui import style
         from zoom2txt.gui.settings_dialog import SettingsDialog
@@ -729,7 +548,7 @@ Repite.
 
         class Fake:
             def __init__(self, *a):
-                pass
+                self.session = NS(close=lambda: events.append("cerrada"))
 
             def is_logged_in(self):
                 return True
@@ -755,24 +574,23 @@ Repite.
             def export_cookies(self, *a):
                 events.append("cookies")
 
-        items = []
-        errors = []
+        problems, errors = [], []
         with patch.object(bc, "BlackboardClient", Fake):
             worker = workers.ScanWorker(self.s)
-            worker.found.connect(items.append)
+            worker.done.connect(problems.append)
             worker.failed.connect(errors.append)
             worker.run()
         self.assertFalse(errors)
-        self.assertEqual(len(items[0]), 1)
+        self.assertEqual(problems, [[]])
+        # Se propone la más larga del día, sin registrar la otra como omitida.
+        self.assertEqual([item["meeting_id"] for item in pending_items(self.s)], ["long"])
         self.assertEqual(reg.Registry(self.s).records(), [])
-        self.assertEqual(events, ["portal", "detail", "cookies"])
+        # Buscar solo lee la lista: el permiso de cada grabación se pide al transcribirla.
+        self.assertEqual(events, ["cerrada", "portal", "cerrada"])
         p = self.s.transcripts_dir / "existing.txt"
         atomic_write(p, VTT)
         reg.Registry(self.s).mark_done("c", "long", "Long", p)
-        items.clear()
-        with patch.object(bc, "BlackboardClient", Fake):
-            worker.run()
-        self.assertEqual(items, [[]])
+        self.assertEqual(pending_items(self.s), [])
 
     def test_queue_deduplicates_selection(self):
         target = self.s.transcripts_dir / "good.txt"
@@ -783,28 +601,10 @@ Repite.
             name="Clase",
             play_url="https://example.invalid/r",
         )
-        with patch.object(workers, "run_pipeline", return_value=(target, None)) as run:
-            worker = workers.QueueWorker([item, item], "", self.s, False)
-            worker.run()
+        item["job_key"] = reg.recording_key("c", "m")
+        with patch.object(queue_worker, "run_pipeline", return_value=target) as run:
+            queue_worker.QueueWorker([item, item], self.s).run()
         self.assertEqual(run.call_count, 1)
-
-    def test_private_captions_are_consolidated(self):
-        youtube = Mock()
-        youtube.captions.return_value.list.return_value.execute.return_value = {
-            "items": [{"id": "track", "snippet": {"language": "es", "status": "serving"}}]
-        }
-        youtube.captions.return_value.download.return_value.execute.return_value = VTT
-        result = yt.descargar_subtitulos(
-            "vid",
-            "Private",
-            self.s.transcripts_dir,
-            youtube=youtube,
-            private=True,
-            store=StateStore(self.s),
-            max_attempts=1,
-            log=lambda _: None,
-        )
-        self.assertEqual(result.read_text(encoding="utf-8"), "Hola, clase de prueba.")
 
     def test_encrypted_cookie_export(self):
         c = self.client()
@@ -820,7 +620,8 @@ Repite.
 
         class Fake:
             def __init__(self, *a):
-                self.coverage = []
+                self.coverage, self.material_issues = [], []
+                self.session = NS(close=lambda: None)
 
             def is_logged_in(self):
                 return True
@@ -834,7 +635,7 @@ Repite.
         results = []
         with patch.object(bc, "BlackboardClient", Fake):
             worker = workers.MaterialScanWorker(self.s)
-            worker.found.connect(results.append)
+            worker.found.connect(lambda rows, missing: results.append((rows, missing)))
             worker.run()
             item = results[-1][1][0]
             atomic_write(item["dest"], b"%PDF-fixture")
@@ -858,11 +659,13 @@ Repite.
         self.assertFalse(hasattr(MainWindow, "_start_bot"))
 
     def test_rejected_close_does_not_stop_services(self):
-        fake = NS(_busy=lambda: True, _closing=False)
+        fake = Mock(_closing=False, _may_close=lambda: False)
         event = Mock()
-        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
-            MainWindow.closeEvent(fake, event)
+        MainWindow.closeEvent(fake, event)
         event.ignore.assert_called_once()
+        event.accept.assert_not_called()
+        fake._stop_all.assert_not_called()
+        fake._begin_closing.assert_not_called()
 
     def test_contrast_aa(self):
         from zoom2txt.gui.style import PALETTES
@@ -937,10 +740,9 @@ Repite.
             patch.object(
                 credentials, "get_zoom_password", return_value="dummy-password"
             ) as password,
-            patch.object(workers, "run_pipeline", return_value=(None, None)) as process,
+            patch.object(queue_worker, "run_pipeline", return_value=None) as process,
         ):
-            worker = workers.RecoveryWorker(self.s, job)
-            worker.run()
+            queue_worker.QueueWorker([item_from_job(job)], self.s).run()
             password.assert_called_once_with("test")
             self.assertEqual(process.call_args.args[1], "dummy-password")
         self.assertNotIn("dummy-password", path.read_text())

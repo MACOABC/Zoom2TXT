@@ -175,8 +175,6 @@ def portable_payload(kind: str, key: str, payload: dict) -> dict | None:
                 "txt_hash",
                 "txt_hash_original",
                 "video_hash",
-                "deferred_until",
-                "video_id",
             ),
             path_fields=("txt",),
             num_fields=("updated",),
@@ -185,8 +183,6 @@ def portable_payload(kind: str, key: str, payload: dict) -> dict | None:
                 "paused",
                 "txt_edited",
                 "quality_known",
-                "retry_authorized",
-                "cleanup_pending",
             ),
         )
         if "gemini_stats" in payload:
@@ -309,10 +305,8 @@ def export_history(settings, destination: Path) -> Path:
             "contains": ["historial", "cola", "planificación", "estado de trabajos"],
             "excluded": [
                 "contraseñas",
-                "tokens OAuth",
+                "clave de Gemini",
                 "cookies",
-                "client_secrets",
-                "contadores diarios",
                 "conversaciones",
                 "fragmentos de fuentes",
                 "mazos de estudio",

@@ -121,13 +121,3 @@ def migrar_transcripciones_anteriores(carpeta: Path, *, recursive: bool = True) 
             # El archivo queda intacto gracias a atomic_write y puede revisarse.
             continue
     return convertidas
-
-
-def limpiar_vtt_a_txt(vtt_file: Path, txt_file: Path, log: Log = print) -> Path:
-    """Punto compatible para llamadas que todavía proporcionan un VTT."""
-
-    log("[*] Consolidando subtítulos para NotebookLM…")
-    atomic_write(txt_file, vtt_a_texto(Path(vtt_file).read_bytes()))
-    log(f"[+] Archivo de texto listo: {txt_file}")
-    Path(vtt_file).unlink(missing_ok=True)
-    return Path(txt_file)

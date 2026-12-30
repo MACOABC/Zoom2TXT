@@ -18,7 +18,7 @@ from urllib.parse import urlparse
 from platformdirs import user_data_dir
 
 from zoom2txt import APP_NAME
-from zoom2txt.ai_models import AUTO_MODEL, CATALOG_IDS, is_valid_model_id
+from zoom2txt.ai_models import AUTO_MODEL, is_valid_model_id
 from zoom2txt.storage import atomic_write
 
 DATA_DIR = Path(
@@ -39,7 +39,6 @@ DEFAULT_BLACKBOARD_URL = ""
 AI_STUDIO_APIKEY_URL = "https://aistudio.google.com/apikey"
 # «auto» deja que la app elija el modelo según la tarea y la cuota disponible.
 DEFAULT_GEMINI_MODEL = AUTO_MODEL
-FREE_TIER_MODELS = CATALOG_IDS
 EMBEDDING_MODEL = "gemini-embedding-001"
 AI_GROUNDING_MODES = ("strict", "tutor")
 MAX_BATCH = 40
@@ -270,16 +269,6 @@ class Settings:
     notebooklm_upload: bool = False
     notebooklm_cli: str = ""
     notebooklm_home: str = ""
-
-    def effective_notebooklm_bridge(self) -> tuple[str, str]:
-        """Devuelve (cli, home) configurados, o la detección automática si ambos están vacíos."""
-        cli = str(self.notebooklm_cli or "").strip()
-        home = str(self.notebooklm_home or "").strip()
-        if not cli and not home:
-            from zoom2txt.notebooklm_upload import detect_bridge
-
-            return detect_bridge()
-        return cli, home
 
     def save(self) -> None:
         DATA_DIR.mkdir(parents=True, exist_ok=True)

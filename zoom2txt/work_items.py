@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from pathlib import Path
 
 from zoom2txt.config import credentials_status
-from zoom2txt.storage import StateStore
 from zoom2txt.workflow import WorkLedger
 
 _SETUP = {"blackboard": "tu cuenta de Blackboard", "gemini": "tu clave de Gemini"}
@@ -59,15 +57,6 @@ def item_from_job(job: dict) -> dict:
             if job.get(name)
         },
     }
-
-
-def saved_on_disk(settings, store: StateStore, job: dict) -> bool:
-    """¿Hay algo ya hecho en esta PC (video, tramos o TXT) que se aproveche al continuar?"""
-    from zoom2txt.core.pipeline import has_partial_transcription
-
-    return any(
-        job.get(name) and Path(job[name]).is_file() for name in ("video", "txt")
-    ) or has_partial_transcription(settings, job.get("id", ""), store=store)
 
 
 # (texto, tono) de cada estado guardado; el tono es un color del tema.

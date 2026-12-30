@@ -6,7 +6,8 @@
 
 Cada módulo (o cada clase, en los módulos grandes) corre en su propio proceso y con
 su propia carpeta de datos: ninguno depende de otro ni toca los datos reales de la
-aplicación. Falla si un grupo no termina, no tiene casos o deja alguno fuera."""
+aplicación. Falla si un grupo no termina, no tiene casos, deja alguno fuera o intenta usar
+la red."""
 
 from __future__ import annotations
 
@@ -18,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unittest
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -53,7 +55,7 @@ def run(target: str) -> tuple[str, int, int, int, float, str]:
         )
         try:
             done = subprocess.run(  # noqa: S603 — el propio intérprete
-                [sys.executable, "-m", "unittest", "-q", target],
+                [sys.executable, str(Path(__file__).resolve()), "--one", target],
                 cwd=ROOT, env=env, capture_output=True, encoding="utf-8", errors="replace",
                 timeout=TIMEOUT_SECONDS,
             )  # fmt: skip
@@ -68,15 +70,31 @@ def run(target: str) -> tuple[str, int, int, int, float, str]:
     )  # fmt: skip
 
 
+def run_one(target: str) -> int:
+    """Corre un grupo en este proceso; falla también si alguna prueba intentó usar la red."""
+    result = unittest.main(module=None, argv=["unittest", "-q", target], exit=False).result
+    attempts = getattr(sys.modules.get("test_hardening"), "NETWORK_ATTEMPTS", ())
+    if attempts:
+        print("Una prueba intentó usar la red: " + ", ".join(attempts), file=sys.stderr)
+    return 0 if result.wasSuccessful() and not attempts else 1
+
+
 def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     parser.add_argument("modules", nargs="*", help="módulos concretos (por defecto, todos)")
     parser.add_argument("-j", "--jobs", type=int, default=max(1, min(7, (os.cpu_count() or 2) - 1)))
+    parser.add_argument("--one", help=argparse.SUPPRESS)
     options = parser.parse_args()
+    if options.one:
+        return run_one(options.one)
 
     modules = options.modules or sorted(p.stem for p in TESTS.glob("test_*.py"))
+    absent = [name for name in modules if not (TESTS / f"{name}.py").is_file()]
+    if absent:
+        print("No existe " + ", ".join(f"tests/{name}.py" for name in absent))
+        return 1
     expected: dict[str, int] = {}
     for module in modules:
         classes = test_classes(module)
@@ -95,7 +113,7 @@ def main() -> int:
             total += ran
             skipped += omitted
             slowest.append((round(seconds, 1), target))
-            if code or ran < expected[target]:
+            if code or ran < max(1, expected[target]):
                 broken.append(target)
                 print(f"--- FALLA {target} (código {code}, {ran} casos)\n{output[-4000:]}\n")
     print("Más lentas: " + ", ".join(f"{name} {sec} s" for sec, name in sorted(slowest, reverse=True)[:4]))

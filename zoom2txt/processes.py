@@ -11,7 +11,7 @@ class ProcessTimeout(RuntimeError):
     """El programa externo tardó más de lo permitido y se detuvo."""
 
 
-def run_process(args, cancel=None, timeout=3600, on_line=None):
+def run_process(args, cancel=None, timeout=3600, on_line=None, env=None):
     """Ejecuta un proceso hijo con cancelación cooperativa y límite de tiempo.
 
     Con ``on_line`` la salida estándar se entrega línea a línea mientras el
@@ -19,7 +19,12 @@ def run_process(args, cancel=None, timeout=3600, on_line=None):
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     started = time.monotonic()
     with subprocess.Popen(
-        args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags
+        args,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        creationflags=flags,
+        env=env,
     ) as proc:
         try:
             if on_line is not None:

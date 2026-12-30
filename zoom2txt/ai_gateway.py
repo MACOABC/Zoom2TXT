@@ -23,6 +23,7 @@ EMBEDDING_MODEL = "gemini-embedding-001"
 EMBEDDING_DIMENSIONS = 768
 EMBEDDING_BATCH = 48
 REQUEST_TIMEOUT_MS = 300_000
+MISSING_KEY = "Falta tu clave de Gemini. Agrégala en Ajustes → Cuentas."
 PROBE_TIMEOUT_MS = 30_000
 
 
@@ -107,16 +108,10 @@ class GeminiGateway:
     def api_key(self) -> str:
         return (self._key_getter() or "").strip()
 
-    def has_key(self) -> bool:
-        return bool(self.api_key())
-
     def client(self, timeout_ms: int = REQUEST_TIMEOUT_MS):
         key = self.api_key()
         if not key:
-            raise AIAuthError(
-                "Configura tu GEMINI_API_KEY gratuita de Google AI Studio "
-                "(aistudio.google.com/apikey) para usar el asistente."
-            )
+            raise AIAuthError(MISSING_KEY)
         from google import genai
 
         return genai.Client(api_key=key, http_options={"timeout": int(timeout_ms)})

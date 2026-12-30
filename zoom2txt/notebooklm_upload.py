@@ -1,9 +1,9 @@
 """Subida automática opcional y experimental de clases a NotebookLM.
 
-Usa la CLI comunitaria no oficial ``notebooklm-py`` como proceso externo
-aislado (``subprocess.run`` sin ``shell=True``). La aplicación nunca importa
-``notebooklm-py`` ni ``playwright``, no agrega dependencias y nunca lee, copia
-ni registra las cookies ni el contenido de ``storage_state.json``.
+Usa la CLI comunitaria no oficial ``notebooklm-py`` como proceso externo aislado y sin
+consola. La aplicación nunca importa ``notebooklm-py`` ni ``playwright``, no agrega
+dependencias y nunca lee, copia ni registra las cookies ni el contenido de
+``storage_state.json``.
 """
 
 from __future__ import annotations
@@ -12,16 +12,15 @@ import json
 import os
 import re
 import shutil
-import subprocess
-import sys
 import tempfile
 import threading
-from collections.abc import Callable
-from contextlib import suppress
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 
-from zoom2txt import config
+from zoom2txt.housekeeping import private_temp_dir
+from zoom2txt.processes import ProcessTimeout, run_process
 from zoom2txt.security import redact
 from zoom2txt.storage import file_ok, resolve_course_name, safe_name
 
@@ -144,37 +143,30 @@ def _is_notebook_missing_error(exc: NotebookLMError) -> bool:
 
 
 class NotebookLMBridge:
-    """Puente aislado hacia la CLI externa ``notebooklm`` mediante ``subprocess.run``."""
+    """Puente aislado hacia la CLI externa ``notebooklm``."""
 
-    def __init__(self, cli: str, home: str, runner=subprocess.run) -> None:
+    def __init__(
+        self, cli: str, home: str, runner=None, cancel: threading.Event | None = None
+    ) -> None:
         self.cli = str(cli or "").strip()
         self.home = str(home or "").strip()
-        self._runner = runner
+        self._runner = runner or run_process
+        self._cancel = cancel
 
     def _run(self, args: list[str], *, timeout: int) -> dict:
-        """Ejecuta la CLI con ``NOTEBOOKLM_HOME``, sin shell y devolviendo el JSON parseado."""
+        """Ejecuta la CLI con su propia sesión y devuelve el JSON que respondió."""
         if not self.cli:
             raise NotebookLMError("Falta la ruta del ejecutable de NotebookLM.")
         if not self.home:
             raise NotebookLMError("Falta la carpeta de sesión de NotebookLM.")
-
-        env = _minimal_cli_env(self.home)
-        kwargs: dict = {
-            "stdin": subprocess.DEVNULL,
-            "capture_output": True,
-            "text": True,
-            "encoding": "utf-8",
-            "errors": "replace",
-            "timeout": timeout,
-            "env": env,
-        }
-        if sys.platform == "win32":
-            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-
-        cmd = [self.cli, *args]
         try:
-            result = self._runner(cmd, **kwargs)
-        except subprocess.TimeoutExpired as exc:
+            result = self._runner(
+                [self.cli, *args],
+                cancel=self._cancel,
+                timeout=timeout,
+                env=_minimal_cli_env(self.home),
+            )
+        except ProcessTimeout as exc:
             raise NotebookLMError(
                 f"La CLI de NotebookLM tardó más de {timeout} s y se canceló."
             ) from exc
@@ -182,26 +174,19 @@ class NotebookLMBridge:
             raise NotebookLMError(
                 "No se encontró el ejecutable de notebooklm-py. Revisa la ruta en Ajustes."
             ) from exc
+        except InterruptedError:
+            raise  # pausa del estudiante: no es una falla de la CLI
         except OSError as exc:
             detail = _sanitize_cli_text(exc, self.home)
-            raise NotebookLMError(
-                f"No se pudo ejecutar la CLI de NotebookLM: {detail}"
-            ) from exc
+            raise NotebookLMError(f"No se pudo ejecutar la CLI de NotebookLM: {detail}") from exc
 
-        stdout = _decode_output(getattr(result, "stdout", ""))
-        stderr = _decode_output(getattr(result, "stderr", ""))
-        returncode = getattr(result, "returncode", 1)
-        if returncode != 0:
+        stdout, stderr = _decode_output(result.stdout), _decode_output(result.stderr)
+        if result.returncode != 0:
             detail = _sanitize_cli_text(stderr.strip() or stdout.strip(), self.home)
-            if detail:
-                raise NotebookLMError(
-                    f"La CLI de NotebookLM falló (código {returncode}): {detail}"
-                )
             raise NotebookLMError(
-                f"La CLI de NotebookLM falló (código {returncode}). "
-                "Verifica que la sesión siga activa."
+                f"La CLI de NotebookLM falló (código {result.returncode})"
+                + (f": {detail}" if detail else ". Verifica que la sesión siga activa.")
             )
-
         try:
             parsed = json.loads(stdout)
         except (ValueError, TypeError) as exc:
@@ -209,9 +194,7 @@ class NotebookLMBridge:
                 "La CLI de NotebookLM devolvió una respuesta JSON inválida."
             ) from exc
         if not isinstance(parsed, dict):
-            raise NotebookLMError(
-                "La CLI de NotebookLM devolvió un formato inesperado."
-            )
+            raise NotebookLMError("La CLI de NotebookLM devolvió un formato inesperado.")
         return parsed
 
     def list_notebooks(self) -> list[dict]:
@@ -254,11 +237,10 @@ class NotebookLMBridge:
                 "No se encontró el archivo de transcripción para subir a NotebookLM."
             )
 
-        private_tmp = Path(config.DATA_DIR) / "tmp"
-        private_tmp.mkdir(mode=0o700, parents=True, exist_ok=True)
-        temp_name = f"{safe_name(title)}.txt"
-        with tempfile.TemporaryDirectory(prefix="zoom2txt-nlm-", dir=str(private_tmp)) as temp_dir:
-            temp_file = Path(temp_dir) / temp_name
+        with tempfile.TemporaryDirectory(
+            prefix="zoom2txt-nlm-", dir=str(private_temp_dir())
+        ) as temp_dir:
+            temp_file = Path(temp_dir) / f"{safe_name(title)}.txt"
             shutil.copyfile(source_path, temp_file)
             data = self._run(
                 [
@@ -290,6 +272,7 @@ def test_notebooklm_connection(
     home: str = "",
     *,
     runner=None,
+    cancel: threading.Event | None = None,
 ) -> tuple[bool, str]:
     """Comprueba la sesión de NotebookLM llamando a ``list_notebooks``."""
     resolved_cli = str(cli or "").strip()
@@ -303,9 +286,7 @@ def test_notebooklm_connection(
             "Indica ambas rutas o instala el puente primero.",
         )
     try:
-        bridge = NotebookLMBridge(
-            resolved_cli, resolved_home, runner=runner or subprocess.run
-        )
+        bridge = NotebookLMBridge(resolved_cli, resolved_home, runner, cancel)
         notebooks = bridge.list_notebooks()
     except NotebookLMError as exc:
         return False, str(exc)
@@ -314,192 +295,134 @@ def test_notebooklm_connection(
     return True, f"Conectado: {len(notebooks)} cuadernos"
 
 
+# ── Subida de clases ──────────────────────────────────────────────
+_ONE_AT_A_TIME = threading.Lock()
+
+
+@contextmanager
+def _turn(cancel: threading.Event | None) -> Iterator[None]:
+    """Una subida a la vez: la cola y el reintento de copias pueden coincidir en una clase."""
+    while not _ONE_AT_A_TIME.acquire(timeout=0.2):
+        if cancel is not None and cancel.is_set():
+            raise InterruptedError("Subida cancelada.")
+    try:
+        yield
+    finally:
+        _ONE_AT_A_TIME.release()
+
+
+def _bridge_for(settings) -> tuple[str, str]:
+    """``(cli, sesión)`` si la subida automática está activa y el puente existe."""
+    return resolve_bridge_paths(settings) if settings.notebooklm_upload else ("", "")
+
+
+def _uploadable(row: dict) -> bool:
+    """La clase tiene TXT y todavía no está en NotebookLM."""
+    return not row.get("notebooklm_source_id") and bool(row.get("txt")) and file_ok(row["txt"])
+
+
+def _upload(store, key: str, bridge: NotebookLMBridge) -> str:
+    """Sube el TXT al cuaderno del curso, que se crea si hace falta. Devuelve su título."""
+    row = store.get("job", key)
+    course_id = str(row.get("course_id") or "").strip()
+    known_name = resolve_course_name(
+        store, course_id, key, course_name=str(row.get("course_name") or "").strip()
+    )
+    course = known_name or course_id or "Sin curso"
+    notebook_key = course_id or "_sin_curso"
+    title = str(row.get("display_name") or row.get("name") or Path(row["txt"]).stem).strip()
+
+    def new_notebook() -> str:
+        name = f"{course} · Zoom2TXT"
+        created = bridge.create_notebook(name)
+        store.put(
+            "notebooklm_notebook", notebook_key, notebook_id=created, title=name,
+            course_name=course,
+        )  # fmt: skip
+        return created
+
+    saved = str(store.get("notebooklm_notebook", notebook_key).get("notebook_id") or "")
+    notebook = saved or new_notebook()
+    try:
+        source = bridge.add_file(notebook, Path(row["txt"]), title)
+    except NotebookLMError as exc:
+        if not saved or not _is_notebook_missing_error(exc):
+            raise
+        notebook = new_notebook()  # el estudiante borró el cuaderno en NotebookLM
+        source = bridge.add_file(notebook, Path(row["txt"]), title)
+    fields = {
+        "notebooklm_source_id": source,
+        "notebooklm_notebook_id": notebook,
+        "notebooklm_uploaded_at": datetime.now(UTC).isoformat(),
+        "notebooklm_pending": False,
+    }
+    if known_name and not row.get("course_name"):
+        fields["course_name"] = known_name
+    store.put("job", key, **fields)
+    return title
+
+
 def upload_class(
     settings,
     store,
     job_key: str,
-    log: Callable[[str], None] | None,
+    log: Callable[[str], None],
     *,
     runner=None,
     cancel: threading.Event | None = None,
 ) -> bool:
-    """Sube una clase verificada al cuaderno de su curso en NotebookLM.
+    """Sube una clase terminada al cuaderno de su curso en NotebookLM.
 
-    Es idempotente, nunca lanza excepciones y, ante cualquier fallo, registra un
-    aviso saneado con ``NotebookLM``, marca ``notebooklm_pending=True`` y devuelve ``False``.
-    """
-    home = ""
+    Repetirla no la duplica y nunca lanza errores: lo que no se complete, también por una
+    pausa, queda marcado para el siguiente intento."""
+    cli, home = _bridge_for(settings)
+    if not cli or not home:
+        return False
     try:
-        if cancel is not None and cancel.is_set():
-            return False
-        if not getattr(settings, "notebooklm_upload", False):
-            return False
-        cli, home = resolve_bridge_paths(settings)
-        if not cli or not home:
-            return False
-
-        row = store.get("job", job_key)
-        if not isinstance(row, dict) or not row:
-            return False
-        if str(row.get("notebooklm_source_id") or "").strip():
-            if row.get("notebooklm_pending"):
-                with suppress(Exception):
+        with _turn(cancel):
+            row = store.get("job", job_key)
+            if row.get("notebooklm_source_id"):
+                if row.get("notebooklm_pending"):
                     store.put("job", job_key, notebooklm_pending=False)
-            return True
-
-        txt_raw = str(row.get("txt") or "").strip()
-        txt_hash = str(row.get("txt_hash") or "").strip()
-        if not (txt_raw and file_ok(txt_raw, txt_hash)):
-            return False
-
-        raw_course_id = str(row.get("course_id") or "").strip()
-        course_id = raw_course_id or "_sin_curso"
-        resolved_name = resolve_course_name(
-            store,
-            raw_course_id,
-            job_key,
-            course_name=str(row.get("course_name") or "").strip(),
-        )
-        course_name = resolved_name or ("Sin curso" if course_id == "_sin_curso" else course_id)
-        title = str(
-            row.get("display_name") or row.get("name") or Path(txt_raw).stem or job_key
-        ).strip()
-        notebook_title = f"{course_name} · Zoom2TXT"
-
-        bridge = NotebookLMBridge(cli, home, runner=runner or subprocess.run)
-        nb_record = store.get("notebooklm_notebook", course_id)
-        notebook_id = (
-            str(nb_record.get("notebook_id") or "").strip()
-            if isinstance(nb_record, dict)
-            else ""
-        )
-        created_now = False
-        if not notebook_id:
-            if cancel is not None and cancel.is_set():
+                return True
+            if not _uploadable(row):
                 return False
-            notebook_id = bridge.create_notebook(notebook_title)
-            store.put(
-                "notebooklm_notebook",
-                course_id,
-                notebook_id=notebook_id,
-                title=notebook_title,
-                course_name=course_name,
-            )
-            created_now = True
-
-        if cancel is not None and cancel.is_set():
-            return False
-        try:
-            source_id = bridge.add_file(notebook_id, Path(txt_raw), title)
-        except NotebookLMError as exc:
-            if not created_now and _is_notebook_missing_error(exc):
-                if cancel is not None and cancel.is_set():
-                    return False
-                notebook_id = bridge.create_notebook(notebook_title)
-                store.put(
-                    "notebooklm_notebook",
-                    course_id,
-                    notebook_id=notebook_id,
-                    title=notebook_title,
-                    course_name=course_name,
-                )
-                if cancel is not None and cancel.is_set():
-                    return False
-                source_id = bridge.add_file(notebook_id, Path(txt_raw), title)
-            else:
-                raise
-
-        job_updates: dict = {
-            "notebooklm_source_id": source_id,
-            "notebooklm_notebook_id": notebook_id,
-            "notebooklm_uploaded_at": datetime.now(UTC).isoformat(),
-            "notebooklm_pending": False,
-        }
-        if resolved_name and not str(row.get("course_name") or "").strip():
-            job_updates["course_name"] = resolved_name
-        store.put("job", job_key, **job_updates)
-        if callable(log):
-            with suppress(Exception):
-                log(f"[+] NotebookLM: clase subida ({_sanitize_cli_text(title, home)}).")
+            if cancel is not None and cancel.is_set():
+                raise InterruptedError("Subida cancelada.")
+            title = _upload(store, job_key, NotebookLMBridge(cli, home, runner, cancel))
+        log(f"[+] NotebookLM: clase subida ({_sanitize_cli_text(title, home)}).")
         return True
     except Exception as exc:  # noqa: BLE001 — un fallo de NotebookLM nunca afecta a la clase
         with suppress(Exception):
-            store.put("job", job_key, notebooklm_pending=True)
-        if callable(log):
-            with suppress(Exception):
-                log(
-                    "[!] NotebookLM: no se pudo subir la clase: "
-                    + _sanitize_cli_text(exc, home)
-                )
+            if _uploadable(store.get("job", job_key)):
+                store.put("job", job_key, notebooklm_pending=True)
+        if not isinstance(exc, InterruptedError):
+            log("[!] NotebookLM: no se pudo subir la clase: " + _sanitize_cli_text(exc, home))
         return False
+
+
+def _pending(settings, store) -> list[str]:
+    """Las clases marcadas para subir que ya se pueden subir."""
+    if not all(_bridge_for(settings)):
+        return []
+    return [
+        row["id"]
+        for row in store.list("job")
+        if row.get("notebooklm_pending") and _uploadable(row)
+    ]
 
 
 def has_pending_uploads(settings, store) -> bool:
-    """Indica si hay clases marcadas con ``notebooklm_pending`` listas para reintentar."""
-    if not getattr(settings, "notebooklm_upload", False):
-        return False
-    cli, home = resolve_bridge_paths(settings)
-    if not cli or not home:
-        return False
-    for row in store.list("job"):
-        if not isinstance(row, dict) or not row.get("notebooklm_pending"):
-            continue
-        if not str(row.get("id") or "").strip():
-            continue
-        if str(row.get("notebooklm_source_id") or "").strip():
-            continue
-        txt_raw = str(row.get("txt") or "").strip()
-        txt_hash = str(row.get("txt_hash") or "").strip()
-        if txt_raw and file_ok(txt_raw, txt_hash):
-            return True
-    return False
+    return bool(_pending(settings, store))
 
 
 def retry_pending_uploads(
-    settings,
-    store,
-    log: Callable[[str], None] | None,
-    cancel: threading.Event | None,
-    *,
-    runner=None,
+    settings, store, log: Callable[[str], None], cancel: threading.Event, *, runner=None
 ) -> int:
-    """Reintenta las clases marcadas con ``notebooklm_pending`` cuyo TXT siga íntegro.
-
-    Devuelve cuántas clases logró subir y nunca propaga excepciones.
-    """
-    home = ""
-    try:
-        if not getattr(settings, "notebooklm_upload", False):
-            return 0
-        cli, home = resolve_bridge_paths(settings)
-        if not cli or not home:
-            return 0
-
-        uploaded = 0
-        for row in store.list("job"):
-            if cancel is not None and cancel.is_set():
-                break
-            if not isinstance(row, dict) or not row.get("notebooklm_pending"):
-                continue
-            key = str(row.get("id") or "").strip()
-            if not key:
-                continue
-            if str(row.get("notebooklm_source_id") or "").strip():
-                with suppress(Exception):
-                    store.put("job", key, notebooklm_pending=False)
-                continue
-            txt_raw = str(row.get("txt") or "").strip()
-            txt_hash = str(row.get("txt_hash") or "").strip()
-            if not (txt_raw and file_ok(txt_raw, txt_hash)):
-                continue
-            if upload_class(settings, store, key, log, runner=runner, cancel=cancel):
-                uploaded += 1
-        return uploaded
-    except Exception as exc:  # noqa: BLE001 — nunca afecta a las copias
-        if callable(log):
-            with suppress(Exception):
-                log(
-                    "[!] NotebookLM: no se pudieron reintentar las subidas pendientes: "
-                    + _sanitize_cli_text(exc, home)
-                )
-        return 0
+    """Reintenta las subidas pendientes; devuelve cuántas clases logró subir."""
+    uploaded = 0
+    for key in _pending(settings, store):
+        if cancel.is_set():
+            break
+        uploaded += upload_class(settings, store, key, log, runner=runner, cancel=cancel)
+    return uploaded

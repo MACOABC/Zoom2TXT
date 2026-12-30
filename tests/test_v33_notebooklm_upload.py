@@ -1,4 +1,4 @@
-"""T23. Subida automática experimental a NotebookLM mediante CLI aislada (sin red ni procesos reales)."""
+"""Subida automática experimental a NotebookLM mediante una CLI aislada, sin red ni procesos reales."""
 
 import ast
 import json
@@ -11,19 +11,22 @@ from pathlib import Path
 from unittest.mock import patch
 
 import test_hardening as base
-from PySide6.QtWidgets import QCheckBox, QDialog, QLabel, QMessageBox, QPushButton
+from PySide6.QtWidgets import QDialog
+from ui_fixtures import observe, wait_until
 
 from zoom2txt import config
 from zoom2txt import notebooklm_upload as nlm
 from zoom2txt.core import pipeline
+from zoom2txt.gui import settings_dialog
 from zoom2txt.gui.settings_dialog import NotebookLMConnectionTestWorker, SettingsDialog
+from zoom2txt.processes import ProcessTimeout
 from zoom2txt.storage import StateStore, digest, safe_name
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 class FakeRunner:
-    """Doble de subprocess.run que registra cada invocación y responde JSON simulado."""
+    """Doble de ``run_process`` que registra cada invocación y responde JSON simulado."""
 
     def __init__(self, handler=None):
         self.calls: list[dict] = []
@@ -76,10 +79,10 @@ class FakeRunner:
 
 
 class BlockedNotebookLMWorker(NotebookLMConnectionTestWorker):
-    """Hilo de prueba controlado para verificar cierre diferido del diálogo (H33)."""
+    """Una prueba de conexión que no termina hasta que la suelten."""
 
-    def __init__(self, parent=None):
-        super().__init__("", "", parent)
+    def __init__(self, cli, home, parent=None):
+        super().__init__(cli, home, parent)
         self.release = threading.Event()
 
     def run(self):
@@ -150,7 +153,7 @@ class NotebookLMUploadTests(unittest.TestCase):
         for name in modules:
             self.assertFalse(any(name == f or name.startswith(f + ".") for f in forbidden), name)
 
-    def test_list_create_add_exact_args_env_timeouts_and_windows_flag(self):
+    def test_list_create_and_add_use_exact_arguments_session_and_timeouts(self):
         cli, home = self._bridge_paths()
         runner = FakeRunner()
         bridge = nlm.NotebookLMBridge(cli, home, runner=runner)
@@ -202,20 +205,60 @@ class NotebookLMUploadTests(unittest.TestCase):
         for call in runner.calls:
             kw = call["kwargs"]
             self.assertEqual(kw["env"]["NOTEBOOKLM_HOME"], home)
-            self.assertFalse(kw.get("shell", False))
-            self.assertEqual(kw["stdin"], subprocess.DEVNULL)
-            self.assertTrue(kw["capture_output"])
-            if sys.platform == "win32":
-                self.assertEqual(kw["creationflags"], subprocess.CREATE_NO_WINDOW)
+            self.assertNotIn("shell", kw)
 
-        # También verifica CREATE_NO_WINDOW explícitamente simulando win32 en cualquier plataforma.
-        win_runner = FakeRunner()
-        with (
-            patch.object(nlm.sys, "platform", "win32"),
-            patch.object(nlm.subprocess, "CREATE_NO_WINDOW", 0x08000000, create=True),
-        ):
-            nlm.NotebookLMBridge(cli, home, runner=win_runner).list_notebooks()
-        self.assertEqual(win_runner.calls[0]["kwargs"]["creationflags"], 0x08000000)
+    def test_a_pause_stops_the_external_program_and_keeps_the_class_pending(self):
+        _, home = self._bridge_paths()
+        cancel = threading.Event()
+        slow = "import time; time.sleep(60)"
+        bridge = nlm.NotebookLMBridge(sys.executable, home, cancel=cancel)
+        threading.Timer(0.4, cancel.set).start()
+        started = time.monotonic()
+        with self.assertRaises(InterruptedError):
+            bridge._run(["-c", slow], timeout=60)
+        self.assertLess(time.monotonic() - started, 15)
+
+        self.s.notebooklm_upload = True
+        self.s.notebooklm_cli, self.s.notebooklm_home = sys.executable, home
+        store = StateStore(self.s)
+        self._add_job(store, "k1", "Clase 1", "texto")
+        runner, logs = FakeRunner(), []
+        self.assertFalse(
+            nlm.upload_class(self.s, store, "k1", logs.append, runner=runner, cancel=cancel)
+        )
+        self.assertEqual((runner.calls, logs), ([], []))
+        self.assertTrue(nlm.has_pending_uploads(self.s, store))
+
+    def test_two_uploads_at_once_never_duplicate_a_class_nor_its_notebook(self):
+        self.s.notebooklm_upload = True
+        self.s.notebooklm_cli, self.s.notebooklm_home = self._bridge_paths()
+        store = StateStore(self.s)
+        self._add_job(store, "k1", "Clase 1", "texto uno")
+        self._add_job(store, "k2", "Clase 2", "texto dos")
+        runner = FakeRunner()
+
+        def slow(args, kwargs):
+            time.sleep(0.05)
+            return runner._default_handler(args, kwargs)
+
+        runner.handler = slow
+        results = []
+        threads = [
+            threading.Thread(
+                target=lambda key=key: results.append(
+                    nlm.upload_class(self.s, store, key, lambda _: None, runner=runner)
+                )
+            )
+            for key in ("k1", "k1", "k2")
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+        self.assertEqual(results, [True, True, True])
+        self.assertEqual(
+            sorted(call["args"][1] for call in runner.calls), ["create", "source", "source"]
+        )
 
     def test_add_file_cleans_temp_copy_even_on_failure(self):
         cli, home = self._bridge_paths()
@@ -266,8 +309,8 @@ class NotebookLMUploadTests(unittest.TestCase):
             bridge2.list_notebooks()
 
         # Timeout
-        def timeout_handler(args, kwargs):
-            raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+        def timeout_handler(_args, _kwargs):
+            raise ProcessTimeout("La operación tardó demasiado.")
 
         bridge3 = nlm.NotebookLMBridge(cli, home, runner=FakeRunner(timeout_handler))
         with self.assertRaises(nlm.NotebookLMError):
@@ -420,7 +463,7 @@ class NotebookLMUploadTests(unittest.TestCase):
         self.assertNotIn(home, joined)
         self.assertNotIn("TOKEN_SECRETO", joined)
 
-    def test_retry_pending_uploads_uploads_intact_pending_and_respects_cancel(self):
+    def test_retry_uploads_what_is_pending_also_if_it_was_edited_and_respects_cancel(self):
         cli, home = self._bridge_paths()
         self.s.notebooklm_upload = True
         self.s.notebooklm_cli = cli
@@ -428,20 +471,22 @@ class NotebookLMUploadTests(unittest.TestCase):
         store = StateStore(self.s)
         self._add_job(store, "p1", "Pendiente 1", "texto uno", pending=True)
         self._add_job(store, "p2", "Pendiente 2", "texto dos", pending=True)
-        bad_txt = self._add_job(store, "danada", "Dañada", "original", pending=True)
-        bad_txt.write_text("alterado sin hash", encoding="utf-8")
+        edited = self._add_job(store, "editada", "Editada", "original", pending=True)
+        edited.write_text("nombres corregidos", encoding="utf-8")
+        self._add_job(store, "perdida", "Perdida", "ya no está", pending=True).unlink()
         self._add_job(store, "normal", "Sin pendiente", "no tocar", pending=False)
 
         runner = FakeRunner()
         logs: list[str] = []
         cancel = threading.Event()
         count = nlm.retry_pending_uploads(self.s, store, logs.append, cancel, runner=runner)
-        self.assertEqual(count, 2)
+        self.assertEqual(count, 3)
+        self.assertIn("nombres corregidos", [call["uploaded_text"] for call in runner.calls])
         self.assertTrue(store.get("job", "p1")["notebooklm_source_id"])
         self.assertFalse(store.get("job", "p1").get("notebooklm_pending"))
         self.assertTrue(store.get("job", "p2")["notebooklm_source_id"])
         self.assertFalse(store.get("job", "p2").get("notebooklm_pending"))
-        self.assertFalse(store.get("job", "danada").get("notebooklm_source_id"))
+        self.assertFalse(store.get("job", "perdida").get("notebooklm_source_id"))
         self.assertFalse(store.get("job", "normal").get("notebooklm_source_id"))
 
         # Con cancel activo no sube nada
@@ -477,7 +522,7 @@ class NotebookLMUploadTests(unittest.TestCase):
         self.assertIs(loaded.notebooklm_upload, True)
         self.assertEqual(loaded.notebooklm_cli, cli)
         self.assertEqual(loaded.notebooklm_home, home)
-        self.assertEqual(loaded.effective_notebooklm_bridge(), (cli, home))
+        self.assertEqual(nlm.resolve_bridge_paths(loaded), (cli, home))
 
     def test_detect_bridge_with_temporary_home(self):
         fake_home = self.root / "fake_user_home"
@@ -497,7 +542,7 @@ class NotebookLMUploadTests(unittest.TestCase):
 
             # Settings con ambos textos vacíos usa detect_bridge()
             empty_settings = config.Settings(notebooklm_cli="", notebooklm_home="")
-            self.assertEqual(empty_settings.effective_notebooklm_bridge(), (str(cli), str(sesion)))
+            self.assertEqual(nlm.resolve_bridge_paths(empty_settings), (str(cli), str(sesion)))
 
     def test_pipeline_calls_upload_and_tolerates_failure_and_retry_copies_runs_pending(self):
         cli, home = self._bridge_paths()
@@ -518,9 +563,9 @@ class NotebookLMUploadTests(unittest.TestCase):
             patch.object(pipeline, "descargar_zoom") as download,
             patch.object(pipeline, "transcribir_con_gemini") as transcribe,
             patch("zoom2txt.rag_engine.auto_ingest_transcript"),
-            patch.object(nlm.subprocess, "run", side_effect=failing_runner),
+            patch.object(nlm, "run_process", side_effect=failing_runner),
         ):
-            result, _ = pipeline.run_pipeline(
+            result = pipeline.run_pipeline(
                 "",
                 "",
                 "Clase 1",
@@ -540,7 +585,7 @@ class NotebookLMUploadTests(unittest.TestCase):
 
         # retry_pending_copies reintenta las subidas pendientes al final
         runner = FakeRunner()
-        with patch.object(nlm.subprocess, "run", side_effect=runner):
+        with patch.object(nlm, "run_process", side_effect=runner):
             pipeline.retry_pending_copies(self.s, lambda _: None, threading.Event())
         job_after = store.get("job", "clase1")
         self.assertEqual(job_after["notebooklm_source_id"], "src-1")
@@ -553,7 +598,7 @@ class NotebookLMUploadTests(unittest.TestCase):
             patch.object(pipeline, "descargar_zoom"),
             patch.object(pipeline, "transcribir_con_gemini"),
             patch("zoom2txt.rag_engine.auto_ingest_transcript"),
-            patch.object(nlm.subprocess, "run") as proc_run,
+            patch.object(nlm, "run_process") as proc_run,
         ):
             pipeline.run_pipeline(
                 "",
@@ -568,70 +613,39 @@ class NotebookLMUploadTests(unittest.TestCase):
             pipeline.retry_pending_copies(self.s, lambda _: None, threading.Event())
         proc_run.assert_not_called()
 
-    def test_settings_dialog_notebooklm_section_saves_and_waits_for_worker_on_close(self):
+    def test_settings_saves_the_paths_and_waits_for_the_connection_test_on_close(self):
         self.s.blackboard_url = "https://example.invalid"
         cli, home = self._bridge_paths()
-        dialog = SettingsDialog(self.s)
-        self.addCleanup(dialog.close)
-
-        labels_text = "\n".join(lbl.text() for lbl in dialog.findChildren(QLabel))
-        self.assertIn("NotebookLM (experimental, no oficial)", labels_text)
-        self.assertIn("notebooklm-py", dialog.notebooklm_warning_lbl.text())
-        self.assertIn("notebooklm login --browser msedge", dialog.notebooklm_warning_lbl.text())
-        self.assertIn("NOTEBOOKLM_HOME", dialog.notebooklm_warning_lbl.text())
-
-        checkboxes = [
-            cb
-            for cb in dialog.findChildren(QCheckBox)
-            if cb.text() == "Subir cada clase a NotebookLM automáticamente"
-        ]
-        self.assertEqual(len(checkboxes), 1)
-        self.assertFalse(checkboxes[0].isChecked())
-
-        examinar_btns = [b for b in dialog.findChildren(QPushButton) if "Examinar" in b.text()]
-        self.assertGreaterEqual(len(examinar_btns), 2)
-
-        # Guardar ajustes de NotebookLM
-        dialog.notebooklm_upload_chk.setChecked(True)
-        dialog.notebooklm_cli_edit.setText(cli)
-        dialog.notebooklm_home_edit.setText(home)
-        with patch.object(QMessageBox, "warning") as warning:
-            dialog._save()
-        warning.assert_not_called()
+        dialog = SettingsDialog(self.s, section="notebooklm")
+        self.addCleanup(dialog.deleteLater)
+        self.assertFalse(dialog.upload_chk.isChecked())
+        dialog.upload_chk.setChecked(True)
+        dialog.nlm_cli.edit.setText(cli)
+        dialog.nlm_home.edit.setText(home)
+        dialog._save()
         loaded = config.Settings.load()
         self.assertTrue(loaded.notebooklm_upload)
-        self.assertEqual(loaded.notebooklm_cli, cli)
-        self.assertEqual(loaded.notebooklm_home, home)
+        self.assertEqual((loaded.notebooklm_cli, loaded.notebooklm_home), (cli, home))
 
-        # Probar conexión con test_notebooklm_connection simulado
-        runner = FakeRunner()
-        ok, msg = nlm.test_notebooklm_connection(cli, home, runner=runner)
-        self.assertTrue(ok)
-        self.assertEqual(msg, "Conectado: 1 cuadernos")
+        ok, message = nlm.test_notebooklm_connection(cli, home, runner=FakeRunner())
+        self.assertEqual((ok, message), (True, "Conectado: 1 cuadernos"))
 
-        # Cierre diferido mientras el hilo de prueba está vivo (H33)
-        dialog2 = SettingsDialog(self.s)
-        worker = BlockedNotebookLMWorker(dialog2)
-        dialog2._notebooklm_test_worker = worker
-        finished = []
-        dialog2.finished.connect(finished.append)
-        dialog2.show()
-        worker.start()
+        dialog = SettingsDialog(self.s, section="notebooklm")
+        self.addCleanup(dialog.deleteLater)
+        finished = observe(dialog.finished)
+        with patch.object(settings_dialog, "NotebookLMConnectionTestWorker", BlockedNotebookLMWorker):
+            dialog.show()
+            dialog.nlm_test_btn.click()
+        worker = dialog.findChild(BlockedNotebookLMWorker)
         try:
-            dialog2.reject()
-            self.assertTrue(dialog2.isVisible())
+            dialog.reject()
             self.assertEqual(finished, [])
             worker.release.set()
-            deadline = time.monotonic() + 3
-            while dialog2.isVisible() and time.monotonic() < deadline:
-                base.APP.processEvents()
-                time.sleep(0.01)
-            self.assertFalse(dialog2.isVisible())
-            self.assertEqual(finished, [QDialog.DialogCode.Rejected])
+            self.assertTrue(wait_until(lambda: finished))
+            self.assertEqual(finished, [(QDialog.DialogCode.Rejected,)])
         finally:
             worker.release.set()
             worker.wait(5000)
-            dialog2.hide()
 
     def test_proposal_documents_notebooklm_py_experiment(self):
         doc = (ROOT / "docs" / "PROPUESTA_NOTEBOOKLM.md").read_text(encoding="utf-8-sig")

@@ -1,4 +1,4 @@
-"""F104 · Aislamiento de materiales por perfil, DATA_DIR dinámico y cuota por huella de clave."""
+"""Materiales separados por perfil y cuota por huella de la clave."""
 
 from __future__ import annotations
 
@@ -14,8 +14,7 @@ from unittest.mock import patch
 
 import test_hardening as base
 
-from zoom2txt import config, rag_engine, work_items
-from zoom2txt.security import write_private_json
+from zoom2txt import rag_engine
 from zoom2txt.storage import StateStore
 from zoom2txt.transcription import quota
 
@@ -86,61 +85,6 @@ class MaterialNamespaceIsolationTests(unittest.TestCase):
             sid = rag_engine.ingest_file(self.s, foreign_doc, course_id="c1", course_name="Curso A")
         self.assertIsNone(sid)
         self.assertEqual(opened_direct, [])
-
-
-class WorkItemsDynamicDataDirTests(unittest.TestCase):
-    setUp = base.HardeningTests.setUp
-    tearDown = base.HardeningTests.tearDown
-
-    def _seed_job(self, data_dir: Path, key: str, url: str) -> Path:
-        with patch.object(config, "DATA_DIR", data_dir):
-            store = StateStore(self.s)
-            store.put("job", key, status="uploading", video_id="vid-1")
-            write_private_json(
-                data_dir / "jobs" / store.namespace / f"{key}.json",
-                {"zoom_url": url},
-            )
-            cookies = data_dir / "sessions" / store.namespace / f"{key}.json"
-            cookies.parent.mkdir(parents=True, exist_ok=True)
-            cookies.write_text("{}", encoding="utf-8")
-            return cookies
-
-    def test_continuation_data_resolves_config_data_dir_dynamically_and_supports_override(self):
-        key = "job-f104"
-        dir_a = self.root / "data_a"
-        dir_b = self.root / "data_b"
-        dir_a.mkdir()
-        dir_b.mkdir()
-
-        cookies_a = self._seed_job(dir_a, key, "https://campus.example.invalid/rec/a")
-        cookies_b = self._seed_job(dir_b, key, "https://campus.example.invalid/rec/b")
-
-        with patch.object(config, "DATA_DIR", dir_a):
-            self.assertEqual(work_items.DATA_DIR, dir_a)
-            data_a = work_items.continuation_data(self.s, key)
-            self.assertEqual(data_a["play_url"], "https://campus.example.invalid/rec/a")
-            self.assertEqual(data_a["cookies_file"], str(cookies_a))
-
-            # Compatibilidad con pruebas existentes que parchean work_items.DATA_DIR.
-            with patch.object(work_items, "DATA_DIR", dir_b):
-                self.assertEqual(work_items.DATA_DIR, dir_b)
-                data_override = work_items.continuation_data(self.s, key)
-                self.assertEqual(data_override["play_url"], "https://campus.example.invalid/rec/b")
-                self.assertEqual(data_override["cookies_file"], str(cookies_b))
-
-            # Al salir del parche sobre work_items.DATA_DIR vuelve a seguir a config.DATA_DIR.
-            self.assertEqual(work_items.DATA_DIR, dir_a)
-            data_after = work_items.continuation_data(self.s, key)
-            self.assertEqual(data_after["play_url"], "https://campus.example.invalid/rec/a")
-
-        with patch.object(config, "DATA_DIR", dir_b):
-            self.assertEqual(work_items.DATA_DIR, dir_b)
-            data_b = work_items.continuation_data(self.s, key)
-            self.assertEqual(data_b["play_url"], "https://campus.example.invalid/rec/b")
-            self.assertEqual(data_b["cookies_file"], str(cookies_b))
-
-        with self.assertRaises(AttributeError):
-            _ = work_items.ATRIBUTO_INEXISTENTE
 
 
 class QuotaCredentialFingerprintTests(unittest.TestCase):

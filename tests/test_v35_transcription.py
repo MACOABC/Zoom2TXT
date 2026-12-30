@@ -23,7 +23,7 @@ from test_gemini_engine import (
     transcriber,
     varied,
 )
-from v33_cache_fixtures import ScriptedTranscriber, make_job, read_manifest
+from cache_fixtures import ScriptedTranscriber, make_job, read_manifest
 
 from zoom2txt import background
 from zoom2txt.google_errors import classify_error

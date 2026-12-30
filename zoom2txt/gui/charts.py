@@ -1,40 +1,12 @@
-"""Gráficos ligeros dibujados con QPainter (sin dependencias externas), en el
-lenguaje visual del tema: tarjeta KPI clásica y barras con valores."""
+"""Barras con valores, dibujadas con los colores del tema y sin otra dependencia."""
 
 from __future__ import annotations
 
 from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPen
-from PySide6.QtWidgets import QFrame, QLabel, QSizePolicy, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QSizePolicy, QWidget
 
 from zoom2txt.gui import style
-
-
-class StatCard(QFrame):
-    """Tarjeta KPI: número grande + etiqueta + subtítulo opcional."""
-
-    def __init__(self, value: str, label: str, sub: str = "", accent: str | None = None):
-        super().__init__()
-        self.setObjectName("metric")
-        self.setMinimumHeight(88)
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(0, 8, 12, 8)
-        lay.setSpacing(4)
-        num = QLabel(value)
-        num.setObjectName("kpiValue")
-        if accent:
-            num.setStyleSheet(f"color: {accent};")
-        lbl = QLabel(label)
-        lbl.setObjectName("kpiLabel")
-        lbl.setWordWrap(True)
-        lay.addWidget(num)
-        lay.addWidget(lbl)
-        if sub:
-            s = QLabel(sub)
-            s.setWordWrap(True)
-            s.setObjectName("faint")
-            lay.addWidget(s)
-        lay.addStretch()
 
 
 class BarChart(QWidget):

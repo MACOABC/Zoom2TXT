@@ -5,7 +5,7 @@ from __future__ import annotations
 import unittest
 
 import test_hardening as base
-from test_gemini_engine import varied
+from cache_fixtures import varied
 
 from zoom2txt import library
 from zoom2txt import rag_engine as rag
@@ -76,6 +76,6 @@ class RagMarksTests(unittest.TestCase):
         path = self.root / "Clase.txt"
         text = "[~0:00] uno dos\n\n[~1:05] tres cuatro cinco.\n"
         path.write_text(text, encoding="utf-8")
-        self.assertEqual(library.text_metrics(path), (5, len(text)))
+        self.assertEqual(library.word_count(path), 5)
         for prompt in (rag.STRICT_SYSTEM_PROMPT, rag.TUTOR_SYSTEM_PROMPT):
             self.assertNotIn("subtítulos automáticos", prompt.lower())

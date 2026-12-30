@@ -114,14 +114,6 @@ class Registry:
             if self._row_processed(row)
         }
 
-    def next_number(self, course_id):
-        return 1 + len(
-            [r for r in self.records() if r["course_id"] == course_id and r.get("status") == "done"]
-        )
-
-    def used_names(self, course_id):
-        return {r["name"] for r in self.records() if r["course_id"] == course_id}
-
     def mark_skipped(self, course_id, meeting_id, note, name=""):
         self.store.put(
             "recording",

@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import test_hardening as base
 from test_gemini_engine import varied
-from v33_cache_fixtures import ScriptedTranscriber, make_job, read_manifest
+from cache_fixtures import ScriptedTranscriber, make_job, read_manifest
 
 from zoom2txt.transcription import gemini_client, quality, quota
 from zoom2txt.transcription import gemini_engine as ge

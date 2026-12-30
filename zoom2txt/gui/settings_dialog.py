@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -27,7 +28,7 @@ from PySide6.QtWidgets import (
 from zoom2txt.ai_models import AUTO_MODEL, ModelRouter
 from zoom2txt.auth.credentials import delete_blackboard_password
 from zoom2txt.backup import export_history, restore_history
-from zoom2txt.config import BB_COOKIES_FILE, DATA_DIR, MAX_BATCH, Settings
+from zoom2txt.config import BB_COOKIES_FILE, DATA_DIR, MAX_BATCH, Settings, detect_drive_dir
 from zoom2txt.gui import files, widgets
 from zoom2txt.gui.blackboard_login import AccountForm
 from zoom2txt.gui.gemini_key import GeminiKeyField
@@ -47,11 +48,16 @@ class NotebookLMConnectionTestWorker(QThread):
         super().__init__(parent)
         self._cli = cli
         self._home = home
+        self._cancel = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel.set()
 
     def run(self) -> None:
         from zoom2txt.notebooklm_upload import test_notebooklm_connection
 
-        self.finished_test.emit(*test_notebooklm_connection(self._cli, self._home))
+        result = test_notebooklm_connection(self._cli, self._home, cancel=self._cancel)
+        self.finished_test.emit(*result)
 
 
 class _Page(QScrollArea):
@@ -218,6 +224,15 @@ class SettingsDialog(widgets.WaitForWorkers, QDialog):
         )
         self.drive = PathField(self.settings.drive_dir, "Opcional")
         _form(cloud).addRow("Carpeta", self.drive)
+        find = widgets.button(
+            "Usar mi Google Drive", "hard-drive", "ghost",
+            "Busca Google Drive para escritorio y prepara una carpeta para tus transcripciones.",
+        )  # fmt: skip
+        find.clicked.connect(self._use_google_drive)
+        row = QHBoxLayout()
+        row.addStretch()
+        row.addWidget(find)
+        cloud.body.addLayout(row)
 
     def _build_transcription(self, page: _Page) -> None:
         settings = self.settings
@@ -382,6 +397,23 @@ class SettingsDialog(widgets.WaitForWorkers, QDialog):
         data.body.addLayout(row)
 
     # ── Acciones ──────────────────────────────────────────────────
+    def _use_google_drive(self) -> None:
+        folder = detect_drive_dir()
+        if not folder:
+            QMessageBox.information(
+                self,
+                "Google Drive",
+                "No encontré Google Drive para escritorio en esta PC. Instálalo e inicia sesión, "
+                "o elige otra carpeta.",
+            )
+            return
+        try:
+            Path(folder).mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            QMessageBox.warning(self, "No se pudo preparar la carpeta", redact(exc))
+            return
+        self.drive.edit.setText(folder)
+
     def _forget_session(self) -> None:
         answer = QMessageBox.question(
             self,

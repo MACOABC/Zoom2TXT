@@ -111,9 +111,6 @@ TOOLS: dict[str, StudyTool] = {
     )
 }
 
-# Compatibilidad con los botones rápidos anteriores (etiqueta, ayuda, prompt).
-QUICK_TOOL_KEYS = ("resumen", "quiz", "conceptos", "fechas")
-
 FLASHCARDS_SCHEMA = {
     "type": "object",
     "properties": {

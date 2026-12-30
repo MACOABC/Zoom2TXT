@@ -11,6 +11,7 @@ from PySide6.QtCore import (
     QEvent,
     QPoint,
     QPropertyAnimation,
+    QRect,
     QRectF,
     QSize,
     Qt,
@@ -18,13 +19,14 @@ from PySide6.QtCore import (
     QTimer,
     Signal,
 )
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractButton,
     QFrame,
     QGraphicsOpacityEffect,
     QHBoxLayout,
     QLabel,
+    QLayout,
     QLineEdit,
     QPushButton,
     QSizePolicy,
@@ -263,21 +265,6 @@ class NavButton(QAbstractButton):
 
 
 # ── Stepper del pipeline ──────────────────────────────────────────
-class _StageHandle:
-    """Compatibilidad con ``stage_rows[i].set_state(...)`` de versiones previas."""
-
-    def __init__(self, stepper: PipelineStepper, index: int):
-        self._stepper = stepper
-        self._index = index
-
-    def set_state(self, state: str) -> None:
-        self._stepper.set_state(self._index, state)
-
-    @property
-    def state(self) -> str:
-        return self._stepper.state(self._index)
-
-
 class PipelineStepper(QWidget):
     """Los pasos de una clase en una línea: video → audio → transcripción →
     verificación. El paso activo late y puede mostrar un avance real (0-1)."""
@@ -295,7 +282,6 @@ class PipelineStepper(QWidget):
         self._timer.timeout.connect(self._tick)
         self.setMinimumHeight(92)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.rows = [_StageHandle(self, i) for i in range(len(stages))]
         style.on_theme_change(self.update)
 
     def sizeHint(self) -> QSize:
@@ -975,12 +961,6 @@ class WeekStrip(QWidget):
         painter.end()
 
 
-def rounded_path(rect: QRectF, radius: float) -> QPainterPath:
-    path = QPainterPath()
-    path.addRoundedRect(rect, radius, radius)
-    return path
-
-
 # ── Tablas ────────────────────────────────────────────────────────
 from collections.abc import Sequence  # noqa: E402
 
@@ -1106,7 +1086,7 @@ class StatusDelegate(QStyledItemDelegate):
 
 # ── Diálogos ──────────────────────────────────────────────────────
 class WaitForWorkers:
-    """Para diálogos con hilos: al cerrarse esperan a que terminen, sin congelar la ventana.
+    """Para diálogos con hilos: al cerrarse los cancelan y esperan, sin congelar la ventana.
 
     Va antes de la clase de Qt: ``class MiDialogo(WaitForWorkers, QDialog)``."""
 
@@ -1115,6 +1095,9 @@ class WaitForWorkers:
     def done(self, result: int) -> None:
         if self._closing_with is None:
             self._closing_with = result
+            for worker in self.findChildren(QThread):
+                if hasattr(worker, "cancel"):
+                    worker.cancel()
             self._close_when_idle()
 
     def _close_when_idle(self) -> None:
@@ -1128,10 +1111,6 @@ class WaitForWorkers:
 
 
 # ── Layout fluido ─────────────────────────────────────────────────
-from PySide6.QtCore import QRect  # noqa: E402
-from PySide6.QtWidgets import QLayout  # noqa: E402
-
-
 class FlowLayout(QLayout):
     """Coloca los widgets en fila y salta de línea cuando no caben (chips)."""
 

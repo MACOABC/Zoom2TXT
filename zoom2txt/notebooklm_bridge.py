@@ -10,9 +10,9 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
-from contextlib import suppress
 from pathlib import Path
 
+from zoom2txt.library import friendly_title
 from zoom2txt.security import redact
 from zoom2txt.storage import atomic_write, file_ok, resolve_course_name, safe_name
 
@@ -154,81 +154,68 @@ def _entry_sort_key(row: dict) -> tuple[int, str, str]:
     return (1, "", label)
 
 
+def _file_label(store, course_id: str, course_name: str) -> str:
+    """Nombre del compendio. Si dos cursos se llaman igual, el más nuevo lleva su
+    identificador para que uno no reemplace al otro."""
+    wanted = safe_name(course_name).casefold()
+    same_name = {
+        str(row["id"])
+        for row in store.list("course")
+        if safe_name(str(row.get("name") or "")).casefold() == wanted
+    } | {course_id}
+    oldest = min(same_name, key=lambda key: (len(key), key))
+    return course_name if course_id == oldest else f"{course_name} {course_id}"
+
+
 def update_course_compendium(
-    settings,
-    store,
-    course_id: str,
-    log: Callable[[str], None] | None,
-    course_name: str = "",
+    settings, store, course_id: str, log: Callable[[str], None], course_name: str = ""
 ) -> list[Path]:
-    """Reconstruye el compendio de un curso a partir de sus TXT verificados del perfil activo.
+    """Reconstruye el compendio de un curso con los TXT que hay en la biblioteca.
 
-    Nunca propaga excepciones: cualquier error se registra saneado con ``redact()``
-    y la función devuelve ``[]``.
+    Si corregiste un TXT, se usa tu versión. Nunca lanza errores: los anota y devuelve ``[]``.
     """
+    if not settings.notebooklm_compendium or not course_id:
+        return []
     try:
-        if not getattr(settings, "notebooklm_compendium", False):
+        if not settings.drive_dir or not Path(settings.drive_dir).is_dir():
+            log(
+                "[!] Compendio para NotebookLM omitido: la carpeta de copia no está "
+                "configurada o no está disponible."
+            )
             return []
-        drive_raw = str(getattr(settings, "drive_dir", "") or "").strip()
-        if not drive_raw or not Path(drive_raw).is_dir():
-            if callable(log):
-                log(
-                    "[!] Compendio para NotebookLM omitido: la carpeta de copia no está "
-                    "configurada o no está disponible."
-                )
+        classes = sorted(
+            (
+                row
+                for row in store.list("job")
+                if str(row.get("course_id") or "").strip() == course_id
+                and row.get("status") in ("done", "sync_pending")
+                and file_ok(row.get("txt"))
+            ),
+            key=_entry_sort_key,
+        )
+        if not classes:
             return []
-        cid = str(course_id or "").strip()
-        if not cid:
-            return []
-
-        rows = store.list("job")
-        matched: list[dict] = []
-        resolved_course = str(course_name or "").strip()
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            if str(row.get("course_id") or "").strip() != cid:
-                continue
-            if not resolved_course:
-                candidate = str(row.get("course_name") or "").strip()
-                if candidate:
-                    resolved_course = candidate
-            if row.get("status") not in ("done", "sync_pending"):
-                continue
-            txt_raw = str(row.get("txt") or "").strip()
-            txt_hash = str(row.get("txt_hash") or "").strip()
-            if not (txt_raw and txt_hash and file_ok(txt_raw, txt_hash)):
-                continue
-            matched.append(row)
-
-        if not matched:
-            return []
-        matched.sort(key=_entry_sort_key)
-
-        entries: list[tuple[str, str]] = []
-        for row in matched:
-            title = str(
-                row.get("display_name") or row.get("name") or row.get("id") or "Clase"
-            ).strip()
-            text = Path(row["txt"]).read_text(encoding="utf-8-sig")
-            entries.append((title, text))
-
-        if not resolved_course:
-            resolved_course = resolve_course_name(store, cid)
-        if not resolved_course:
-            for row in matched:
-                resolved_course = resolve_course_name(store, cid, str(row.get("id") or ""))
-                if resolved_course:
-                    break
-        resolved_course = resolved_course or cid
-        parts = build_compendium(resolved_course, entries)
-        written = write_compendium(Path(drive_raw) / "NotebookLM", resolved_course, parts)
-        if written and callable(log):
-            names = ", ".join(path.name for path in written)
-            log(f"[+] Compendio para NotebookLM actualizado: {names}")
+        name = course_name.strip() or next(
+            (str(row["course_name"]) for row in classes if row.get("course_name")), ""
+        )
+        name = name or next(
+            filter(None, (resolve_course_name(store, course_id, row["id"]) for row in classes)),
+            course_id,
+        )
+        entries = [
+            (
+                friendly_title(row.get("display_name") or row.get("name") or "Clase"),
+                Path(row["txt"]).read_text(encoding="utf-8-sig"),
+            )
+            for row in classes
+        ]
+        written = write_compendium(
+            Path(settings.drive_dir) / "NotebookLM",
+            _file_label(store, course_id, name),
+            build_compendium(name, entries),
+        )
+        log("[+] Compendio para NotebookLM actualizado: " + ", ".join(p.name for p in written))
         return written
     except Exception as exc:  # noqa: BLE001 — un fallo del compendio nunca afecta a la clase
-        if callable(log):
-            with suppress(Exception):
-                log(f"[!] No se pudo actualizar el compendio para NotebookLM: {redact(exc)}")
+        log(f"[!] No se pudo actualizar el compendio para NotebookLM: {redact(exc)}")
         return []

@@ -32,7 +32,7 @@ from pathlib import Path
 import numpy as np
 
 from zoom2txt.ai_gateway import (
-    EMBEDDING_MODEL,  # noqa: F401 — reexportado para compatibilidad
+    MISSING_KEY,
     AIError,
     GeminiGateway,
     RateLimitExceededError,
@@ -1504,14 +1504,6 @@ class RAGEngine:
         return "\n".join(parts)
 
     @staticmethod
-    def format_context_block(chunks: list[RetrievedChunk]) -> str:
-        """Compatibilidad: bloque de fuentes a partir de fragmentos recuperados."""
-        return RAGEngine.format_sources_block(RAGEngine.passages_from_chunks(chunks))
-
-    def _model_fallback_chain(self, preferred_model: str | None = None, task: str = "chat") -> list[str]:
-        return self.router.chain(preferred_model or self.settings.gemini_model, task)
-
-    @staticmethod
     def _history_contents(history: list[dict] | None) -> list[dict]:
         contents: list[dict] = []
         for message in (history or [])[-HISTORY_TURNS:]:
@@ -1611,9 +1603,7 @@ class RAGEngine:
             )
 
         if not api_key:
-            raise RuntimeError(
-                "Configura tu GEMINI_API_KEY gratuita de Google AI Studio (aistudio.google.com/apikey) para generar respuestas."
-            )
+            raise RuntimeError(MISSING_KEY)
 
         def run(current: ContextPlan):
             closing = (
@@ -1697,9 +1687,7 @@ class RAGEngine:
         if tool.kind not in ("flashcards", "quiz"):
             raise ValueError("Esta herramienta se genera en la conversación.")
         if not load_gemini_api_key():
-            raise RuntimeError(
-                "Configura tu GEMINI_API_KEY gratuita de Google AI Studio (aistudio.google.com/apikey) para generar respuestas."
-            )
+            raise RuntimeError(MISSING_KEY)
         plan = self.build_context(
             focus or tool.label, course_id, all_courses, active_source_ids, weeks,
             context_mode="auto", task="deep",

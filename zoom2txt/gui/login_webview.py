@@ -135,7 +135,7 @@ class BlackboardLoginDialog(QDialog):
             return
         if user != self._user:
             self._hint.setText(
-                "Para cambiar de cuenta institucional, usa Ajustes → Usuario institucional. Así se mantiene separado el historial de cada cuenta."
+                "Para cambiar de cuenta institucional, usa Ajustes → Cuentas. Así se mantiene separado el historial de cada cuenta."
             )
             return
         self._store_and_connect(user, password)

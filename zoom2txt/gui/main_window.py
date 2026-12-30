@@ -46,7 +46,7 @@ from zoom2txt.gui.reader_dialog import ReaderDialog
 from zoom2txt.gui.settings_dialog import SettingsDialog
 from zoom2txt.gui.workers import MaintenanceWorker
 from zoom2txt.health import pipeline_blockers
-from zoom2txt.library import friendly_title
+from zoom2txt.library import friendly_title, relink_transcripts
 from zoom2txt.storage import StateStore
 from zoom2txt.work_items import missing_setup, setup_notice
 from zoom2txt.workflow import WorkLedger
@@ -527,6 +527,7 @@ class MainWindow(QMainWindow):
             view.scan()
 
     def _apply_settings(self) -> None:
+        relink_transcripts(self.settings)
         for part in (self.queue, self.classes, self.manual, self.material,
                      self.library, self.assistant):  # fmt: skip
             part.settings_changed()

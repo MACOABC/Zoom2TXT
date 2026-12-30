@@ -252,7 +252,7 @@ class MaterialDocumentTests(unittest.TestCase):
         results = []
         with patch.object(bc, "BlackboardClient", return_value=client):
             worker = workers.MaterialScanWorker(self.s)
-            worker.found.connect(results.append)
+            worker.found.connect(lambda rows, missing: results.append((rows, missing)))
             worker.run()
             rows, missing = results[-1]
             self.assertTrue(rows[0]["error"])
@@ -267,7 +267,7 @@ class MaterialDocumentTests(unittest.TestCase):
                 checksum=digest(pending["dest"]),
             )
             worker.run()
-        self.assertEqual(results[-1][0][0]["have"], 1)
+        self.assertEqual((results[-1][0][0]["total"], results[-1][0][0]["missing"]), (1, 0))
         self.assertEqual(results[-1][1], [])
         self.assertNotIn("TEST_SIGNATURE", json.dumps(StateStore(self.s).list("material")))
 

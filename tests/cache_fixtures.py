@@ -1,19 +1,24 @@
-"""Cachés y transcriptores sintéticos para las pruebas sin red de la edición 3.3."""
+"""Cachés y transcriptores sintéticos: clases a medias o completas sin usar la red."""
 
 from __future__ import annotations
 
 import hashlib
 import json
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
 import test_hardening as base  # noqa: F401 — aísla los directorios antes de cargar la app
-from test_gemini_engine import varied
 
 from zoom2txt.core import pipeline
 from zoom2txt.storage import StateStore
 from zoom2txt.transcription import gemini_client, quota
 from zoom2txt.transcription import gemini_engine as ge
+
+
+def varied(tag: str, n: int = 1500) -> str:
+    """Texto sin repeticiones: el detector de bucles no lo confunde."""
+    return " ".join(f"{tag}{i}" for i in range(n))
 
 
 def save_manifest(workspace, manifest):
@@ -62,6 +67,43 @@ def write_cache(settings, key, texts, *, source="fuente-sintetica", warnings=Non
         }
     save_manifest(workspace, manifest)
     return workspace, manifest
+
+
+TEXTS = ("Primera parte de la clase sintética.", "Segunda parte con un ejemplo distinto.")
+
+
+def saved_class(settings, item):
+    """Una clase con todos sus tramos en esta PC y sin video: solo falta escribir su TXT."""
+    source = hashlib.sha256(b"video sintetico ya retirado").hexdigest()
+    StateStore(settings).put(
+        "job",
+        item["job_key"],
+        course_id=item["course_id"],
+        meeting_id=item["meeting_id"],
+        name=item["name"],
+        display_name=item["name"],
+        status="transcribing",
+        video_hash=source,
+    )
+    folder, _ = write_cache(settings, item["job_key"], TEXTS, source=source)
+    return item, folder
+
+
+@contextmanager
+def without_network():
+    """Falla si el pipeline intenta descargar un video o pedir una transcripción."""
+    with (
+        patch.object(
+            pipeline, "descargar_zoom", side_effect=AssertionError("Descarga inesperada")
+        ) as download,
+        patch.object(
+            pipeline, "transcribir_con_gemini", side_effect=AssertionError("Pedido inesperado")
+        ) as transcribe,
+        patch("zoom2txt.rag_engine.auto_ingest_transcript"),
+    ):
+        yield
+        download.assert_not_called()
+        transcribe.assert_not_called()
 
 
 class ScriptedTranscriber:

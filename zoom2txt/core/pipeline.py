@@ -222,16 +222,9 @@ def _open_class(settings, key, title, log, on_stage, cancel) -> _Class:
 def _finished_text(job: _Class) -> Path | None:
     """El TXT de la clase si puede darse por hecho con lo que ya hay en esta PC."""
     row = job.row()
-    known = row.get("txt_hash", "")
     txt = Path(row["txt"]) if row.get("txt") else None
     if txt and file_ok(txt):
-        if known and (current := digest(txt)) != known:
-            job.save(
-                txt_hash=current,
-                txt_hash_original=row.get("txt_hash_original") or known,
-                txt_edited=True,
-                error="",
-            )
+        if _accept_edit(job.store, job.key, row):
             job.log(
                 "[i] El TXT de esta clase cambió desde que se transcribió (¿lo editaste?). "
                 "Se conserva tal cual y no se gasta cuota. Para una transcripción nueva, "
@@ -254,6 +247,18 @@ def _finished_text(job: _Class) -> Path | None:
         "[+] Se completó la clase con los tramos ya guardados: sin descargar ni pedir a Gemini."
     )
     return txt
+
+
+def _accept_edit(store: StateStore, key: str, row: dict) -> bool:
+    """Si corregiste el TXT después de transcribir, tu versión pasa a ser la buena."""
+    known, current = row.get("txt_hash", ""), digest(Path(row["txt"]))
+    if not known or current == known:
+        return False
+    original = row.get("txt_hash_original") or known
+    store.put(
+        "job", key, txt_hash=current, txt_hash_original=original, txt_edited=True, error=""
+    )
+    return True
 
 
 def _confirm_transcript(job: _Class, txt: Path, stats: dict) -> None:
@@ -654,10 +659,12 @@ def retry_pending_copies(settings: Settings, log: Log, cancel: threading.Event) 
             return completed
         if row.get("status") != "sync_pending":
             continue
-        txt = Path(row.get("txt", ""))
-        if not file_ok(txt, row.get("txt_hash", "")):
+        if not file_ok(row.get("txt")):
             log("[!] Falta la transcripción local de " + row.get("display_name", "clase"))
             continue
+        txt = Path(row["txt"])
+        if _accept_edit(store, row["id"], row):
+            row = store.get("job", row["id"])
         own_file = row.get("source") == "local"
         if not _post_proceso(
             txt,

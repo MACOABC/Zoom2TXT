@@ -14,6 +14,7 @@ from types import SimpleNamespace as NS
 from unittest.mock import patch
 
 import test_hardening as base
+from cache_fixtures import varied
 
 from zoom2txt import edition_import
 from zoom2txt.core import pipeline
@@ -21,7 +22,6 @@ from zoom2txt.google_errors import classify_error
 from zoom2txt.storage import StateStore, digest
 from zoom2txt.transcription import audio, gemini_client, quality, quota, vocabulary
 from zoom2txt.transcription import gemini_engine as ge
-from zoom2txt.workflow import DailyLimitReached
 
 SILENCE_LOG = """
 Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'clase.mp4':
@@ -34,11 +34,6 @@ Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'clase.mp4':
 [silencedetect @ 0x1] silence_end: 906.0 | silence_duration: 1.0
 [silencedetect @ 0x1] silence_start: 6700
 """
-
-
-def varied(tag: str, n: int = 1500) -> str:
-    """Texto sin repeticiones: el detector de bucles no lo confunde."""
-    return " ".join(f"{tag}{i}" for i in range(n))
 
 
 class APIError(Exception):
@@ -258,7 +253,7 @@ class TranscriberTests(unittest.TestCase):
         all_down, _ = transcriber(
             FakeClient({model: [per_day()] for model in quota.active_ladder()})
         )
-        with self.assertRaises(DailyLimitReached):  # la cola lo trata como cupo diario
+        with self.assertRaises(quota.GeminiDailyQuota):
             all_down.transcribe(self.audio, self.log.append)
         blocked, _ = transcriber(FakeClient(), exhausted=set(quota.active_ladder()))
         with self.assertRaises(quota.GeminiDailyQuota):
@@ -583,15 +578,14 @@ class PipelineTests(unittest.TestCase):
         path.write_text("Texto de Gemini.\n", encoding="utf-8")
         return path, {"pieces": 1, "words": 3, "models": {quota.MODEL: 1}, "warnings": []}
 
-    def test_downloads_transcribes_and_completes_without_youtube(self):
+    def test_downloads_transcribes_and_completes(self):
         with (
             patch.object(pipeline, "load_gemini_api_key", return_value="AIzaFAKE"),
             patch.object(pipeline, "descargar_zoom", side_effect=self.fake_download) as download,
             patch.object(pipeline, "transcribir_con_gemini", side_effect=self.fake_transcribe),
             patch("zoom2txt.rag_engine.auto_ingest_transcript"),
         ):
-            (txt, video_id), stages, _ = self.run_pipe()
-        self.assertIsNone(video_id)
+            txt, stages, _ = self.run_pipe()
         self.assertEqual(stages, [0, 1, 3])
         job = StateStore(self.s).get("job", "a" * 24)
         self.assertEqual((job["status"], job["engine"]), ("done", "gemini"))
@@ -607,7 +601,7 @@ class PipelineTests(unittest.TestCase):
                 self.run_pipe()
         download.assert_not_called()
 
-    def test_exhausted_quota_stops_before_downloading_and_keeps_the_slot(self):
+    def test_exhausted_quota_stops_before_downloading(self):
         store = StateStore(self.s)
         for model in quota.active_ladder():
             quota.remember_exhausted(store, model, 3600)
@@ -618,9 +612,6 @@ class PipelineTests(unittest.TestCase):
             with self.assertRaisesRegex(quota.GeminiDailyQuota, "cuota gratuita diaria"):
                 self.run_pipe()
         download.assert_not_called()
-        from zoom2txt.workflow import WorkLedger
-
-        self.assertEqual(WorkLedger(self.s).daily()["used"], 0)
 
     def test_verified_txt_is_not_transcribed_again(self):
         with (
@@ -639,34 +630,9 @@ class PipelineTests(unittest.TestCase):
             patch.object(pipeline, "descargar_zoom", side_effect=self.fake_download),
             patch.object(pipeline, "transcribir_con_gemini", return_value=(None, {})),
         ):
-            (txt, _), _, _ = self.run_pipe()
+            txt, _, _ = self.run_pipe()
         self.assertIsNone(txt)
         self.assertEqual(StateStore(self.s).get("job", "a" * 24)["status"], "transcribing")
-
-    def test_queue_stops_the_batch_when_the_quota_is_gone(self):
-        from zoom2txt.gui import workers
-
-        items = [
-            {"course_id": "c", "meeting_id": f"m{n}", "name": f"Clase{n}", "job_key": f"{n}" * 24}
-            for n in range(1, 4)
-        ]
-        calls = []
-
-        def fake_pipeline(*args, **kwargs):
-            calls.append(kwargs["job_key"])
-            raise quota.GeminiDailyQuota(quota.QUOTA_MESSAGE)
-
-        worker = workers.QueueWorker(items, "", self.s)
-        logs = []
-        worker.log.connect(logs.append)
-        with patch.object(workers, "run_pipeline", side_effect=fake_pipeline):
-            worker.run()
-        self.assertEqual(calls, ["1" * 24])  # no intenta (ni descarga) las demás
-        self.assertTrue(any("cuota gratuita diaria" in line for line in logs))
-
-    def test_no_remote_cleanup_exists(self):
-        self.assertIsNone(pipeline.retry_pending_cleanup(self.s, print, threading.Event()))
-
 
 class ImportTests(unittest.TestCase):
     setUp = base.HardeningTests.setUp

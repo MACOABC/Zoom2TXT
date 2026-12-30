@@ -605,9 +605,19 @@ class GeminiConnectionTestWorker(QThread):
         super().__init__(parent)
         self._api_key = api_key
         self._model = model
+        self._cancel = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel.set()
 
     def run(self) -> None:
+        from zoom2txt import background
         from zoom2txt.config import test_gemini_connection
 
-        ok, msg = test_gemini_connection(self._api_key, self._model)
-        self.finished_test.emit(ok, msg)
+        try:
+            result = background.call(
+                lambda: test_gemini_connection(self._api_key, self._model), cancel=self._cancel
+            )
+        except InterruptedError:
+            return  # cerraron la ventana: nadie espera la respuesta
+        self.finished_test.emit(*result)

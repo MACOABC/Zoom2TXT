@@ -68,17 +68,3 @@ def make_app_icon() -> QIcon:
     for s in _SIZES:
         icon.addPixmap(_paint(s))
     return icon
-
-
-def save_pngs(folder) -> list:
-    """Guarda los PNG del ícono (para generar el .ico del ejecutable)."""
-    from pathlib import Path
-
-    out = []
-    folder = Path(folder)
-    folder.mkdir(parents=True, exist_ok=True)
-    for s in _SIZES:
-        path = folder / f"icon_{s}.png"
-        _paint(s).save(str(path), "PNG")
-        out.append(path)
-    return out

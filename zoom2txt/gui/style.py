@@ -87,8 +87,6 @@ FONT_UI = '"Inter", "Segoe UI", "Noto Sans", sans-serif'
 FONT_MONO = '"Cascadia Mono", "Consolas", "JetBrains Mono", monospace'
 
 RADIUS = 12
-RADIUS_SM = 8
-SPACE = 16
 
 # Paleta activa (defaults; apply_theme la reemplaza)
 current_mode = "dark"

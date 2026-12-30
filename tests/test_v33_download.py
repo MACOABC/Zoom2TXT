@@ -1,6 +1,7 @@
 """T10 · Cookies temporales, integridad de los parciales y barrido de restos."""
 
 import os
+import tempfile
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
@@ -48,7 +49,7 @@ class DownloadTests(unittest.TestCase):
             ):
                 stack.enter_context(
                     patch.object(
-                        zd.tempfile,
+                        tempfile,
                         name,
                         side_effect=AssertionError("Se intentó crear un temporal para cookies"),
                     )

@@ -30,14 +30,6 @@ def fake_transport_request():
         requests.get("https://example.invalid/", timeout=5)
 
 
-def fake_google_request():
-    import httplib2
-
-    # Pasar también un doble de la conexión evita crear un socket si falta la guardia.
-    with patch.object(httplib2.Http, "_request", return_value=(httplib2.Response({}), b"")):
-        httplib2.Http().request("https://example.invalid/", connection_type=Mock())
-
-
 class NetworkGuardTests(unittest.TestCase):
     setUp = base.HardeningTests.setUp
     tearDown = base.HardeningTests.tearDown
@@ -147,20 +139,13 @@ class NetworkGuardTests(unittest.TestCase):
         finally:
             record.clear()
 
-    def test_requests_and_httplib2_guards_also_record_the_attempt(self):
-        record = base.NETWORK_ATTEMPTS
-        cases = (
-            ("requests", fake_transport_request),
-            ("httplib2", fake_google_request),
-        )
-        for name, call in cases:
-            with self.subTest(transporte=name):
-                try:
-                    with self.assertRaises(AssertionError):
-                        call()
-                    self.assertTrue(record, f"{name} no dejó registro del intento")
-                finally:
-                    record.clear()
+    def test_requests_guard_also_records_the_attempt(self):
+        try:
+            with self.assertRaises(AssertionError):
+                fake_transport_request()
+            self.assertTrue(base.NETWORK_ATTEMPTS)
+        finally:
+            base.NETWORK_ATTEMPTS.clear()
 
     def test_check_network_attempts_fails_once_and_empties_the_record(self):
         self.assertEqual(base.NETWORK_ATTEMPTS, [])
@@ -242,7 +227,7 @@ assert 'GEMINI_API_KEY' not in os.environ and 'GOOGLE_API_KEY' not in os.environ
         checkout = self.root / "checkout"
         tests = checkout / "tests"
         tests.mkdir(parents=True)
-        runner = tests / "run_expected.py"
+        runner = tests / "run_parallel.py"
         shutil.copyfile(Path(__file__).with_name(runner.name), runner)
         (checkout / "paquete_del_checkout.py").write_text("VALUE = 33", encoding="utf-8")
         (tests / "auxiliar.py").write_text("VALUE = 33", encoding="utf-8")
@@ -261,10 +246,10 @@ assert 'GEMINI_API_KEY' not in os.environ and 'GOOGLE_API_KEY' not in os.environ
             encoding="utf-8",
         )
         for module, code, message in (
-            ("test_bueno", 0, "OK"),
+            ("test_bueno", 0, "1 pruebas"),
             ("test_inexistente", 1, "test_inexistente"),
             ("test_roto", 1, "test_roto"),
-            ("test_vacio", 1, "test_vacio"),
+            ("test_vacio", 1, "0 casos"),
             ("test_intento", 1, "http simulado"),
         ):
             with self.subTest(module=module):

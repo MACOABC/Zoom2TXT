@@ -364,42 +364,11 @@ class StateStore:
             ).fetchall()
         return [json.loads(row[0]) for row in rows]
 
-    def claim(self, kind, key, **values):
-        """Atomically create a receipt; False means already claimed."""
-        with self.connect() as db:
-            result = db.execute(
-                "INSERT OR IGNORE INTO records VALUES(?,?,?,?,?)",
-                (self.namespace, kind, str(key), json.dumps(values), time.time()),
-            )
-            return result.rowcount == 1
-
     def backup(self):
         destination = self.path.with_name(f"state-backup-{time.time_ns()}.sqlite3")
         with self.connect() as source, closing(sqlite3.connect(destination)) as target:
             source.backup(target)
         return destination
-
-    def reserve(self, key, cost, limit):
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            row = db.execute(
-                "SELECT payload FROM records WHERE namespace=? AND kind=? AND id=?",
-                (self.namespace, "quota", key),
-            ).fetchone()
-            used = json.loads(row[0]).get("used", 0) if row else 0
-            if used + cost > limit:
-                return False
-            db.execute(
-                "INSERT OR REPLACE INTO records VALUES(?,?,?,?,?)",
-                (
-                    self.namespace,
-                    "quota",
-                    key,
-                    json.dumps({"used": used + cost}),
-                    time.time(),
-                ),
-            )
-            return True
 
     # ── RAG & Chat Persistence (BEGIN IMMEDIATE) ──────────────────
     def upsert_course(self, course_id: str, course_name: str, created_at: str = "") -> None:
@@ -635,13 +604,6 @@ class StateStore:
             for r in rows
         ]
 
-    def rename_chat_session(self, session_id: int, title: str) -> None:
-        with self.connect() as db:
-            db.execute(
-                "UPDATE chat_sessions SET title = ? WHERE id = ? AND namespace = ?",
-                (str(title)[:120], int(session_id), self.namespace),
-            )
-
     def delete_chat_session(self, session_id: int) -> bool:
         sid = int(session_id)
         with self.connect() as db:
@@ -735,37 +697,6 @@ class StateStore:
                 }
             )
         return result
-
-    def delete_chat_message(self, message_id: int) -> bool:
-        mid = int(message_id)
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            cur = db.execute(
-                """
-                DELETE FROM chat_messages
-                WHERE id = ?
-                  AND EXISTS (
-                      SELECT 1 FROM chat_sessions s
-                      WHERE s.id = chat_messages.session_id AND s.namespace = ?
-                  )
-                """,
-                (mid, self.namespace),
-            )
-            return cur.rowcount > 0
-
-    def clear_chat_session(self, session_id: int) -> bool:
-        sid = int(session_id)
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            owned = db.execute(
-                "SELECT 1 FROM chat_sessions WHERE id = ? AND namespace = ?",
-                (sid, self.namespace),
-            ).fetchone()
-            if not owned:
-                return False
-            db.execute("DELETE FROM chat_messages WHERE session_id = ?", (sid,))
-            return True
-
 
 def resolve_course_name(
     store,
