@@ -87,7 +87,7 @@ def file_ok(path, checksum: str = "", cached: bool = False) -> bool:
         return False
 
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 # Una sola migración a la vez dentro del proceso; BEGIN IMMEDIATE cubre a otros procesos.
 _MIGRATION_LOCK = threading.Lock()
 
@@ -143,6 +143,7 @@ class StateStore:
                 )
                 self._migrate_rag_schema(db)
                 self._migrate_v3(db)
+                self._migrate_v4(db)
                 db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             db.execute("COMMIT")
 
@@ -277,6 +278,15 @@ class StateStore:
         db.execute(
             "CREATE INDEX IF NOT EXISTS idx_chat_sessions_updated ON chat_sessions(namespace, updated_at)"
         )
+
+    @staticmethod
+    def _migrate_v4(db: sqlite3.Connection) -> None:
+        """v4: con qué versión de lectura se indexó cada fuente (1 = la original)."""
+        columns = {row[1] for row in db.execute("PRAGMA table_info(knowledge_sources)")}
+        if "index_version" not in columns:
+            db.execute(
+                "ALTER TABLE knowledge_sources ADD COLUMN index_version INTEGER NOT NULL DEFAULT 1"
+            )
 
     @staticmethod
     def _enable_wal(db: sqlite3.Connection) -> None:

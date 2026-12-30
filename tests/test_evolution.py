@@ -446,10 +446,12 @@ class KnowledgeEngineTests(Case):
         self.assertGreater(engine.store.list_knowledge_sources(all_courses=True)[0]["word_count"], 2000)
         plan = engine.build_context("modelo", course_id="c1")
         self.assertEqual(plan.mode, "full")
-        self.assertEqual(len(plan.passages), 1)
-        self.assertTrue(plan.passages[0].whole)
-        self.assertEqual(plan.passages[0].source_id, sid)
-        self.assertEqual(len(plan.passages[0].text.split()), plan.words)
+        # Entera, pero en pasajes numerados: cada cita puede señalar su minuto.
+        self.assertGreater(len(plan.passages), 1)
+        self.assertEqual({p.source_id for p in plan.passages}, {sid})
+        self.assertTrue(all(p.locator.startswith("min ~") for p in plan.passages))
+        self.assertEqual(" ".join(p.text for p in plan.passages).split(), long_text("osi").split())
+        self.assertEqual(sum(len(p.text.split()) for p in plan.passages), plan.words)
         with patch.dict("zoom2txt.rag_engine.FULL_CONTEXT_WORDS", {"chat": 500, "deep": 500}):
             retrieval = engine.build_context("tema osi número 3", course_id="c1", top_k=2)
             self.assertEqual(retrieval.mode, "retrieval")
@@ -469,7 +471,7 @@ class KnowledgeEngineTests(Case):
         self.assertLess(len(passages), len(chunks))
         block = engine.format_sources_block(passages)
         self.assertTrue(block.startswith("<fuentes>") and block.endswith("</fuentes>"))
-        self.assertIn("[1] Curso: Curso 1 · Clase: Algebra_Semana03", block)
+        self.assertIn("### Clase: Algebra_Semana03 · Curso: Curso 1\n[1] (min ~", block)
 
     def test_ask_sends_history_sources_and_returns_numbered_citations(self):
         self.source("Stats_Semana01", "La varianza mide la dispersión respecto de la media.")
@@ -498,8 +500,8 @@ class KnowledgeEngineTests(Case):
         self.assertEqual([c["role"] for c in contents], ["user", "model", "user"])
         final = contents[-1]["parts"][0]["text"]
         self.assertIn("<fuentes>", final)
-        self.assertIn("[1] Curso: Curso 1 · Clase: Stats_Semana01", final)
-        self.assertIn("[2] Curso: Curso 1 · Clase: Stats_Semana02", final)
+        self.assertIn("### Clase: Stats_Semana01 · Curso: Curso 1\n[1] (min ~1)", final)
+        self.assertIn("### Clase: Stats_Semana02 · Curso: Curso 1\n[2] (min ~1)", final)
         self.assertIn("¿y eso cómo se interpreta?", final)
         self.assertEqual(resp.mode, "full")
         self.assertEqual([c["n"] for c in resp.citations], [1])  # el 7 no existe: no se cita

@@ -10,7 +10,9 @@ Qué hace distinto la versión 3:
 * **Memoria de conversación.** Las preguntas de seguimiento («¿y eso cómo se
   calcula?») se entienden con los turnos anteriores.
 * **Citas verificables.** Cada afirmación lleva ``[n]`` y cada ``n`` apunta al
-  pasaje exacto (clase, página, diapositiva o minuto aproximado).
+  pasaje exacto (página, diapositiva o minuto), también cuando se leen clases enteras.
+* **Entiende de qué clases hablas.** «Semanas 10, 11 y 12» o «la última clase» se
+  leen completas en vez de buscar palabras sueltas.
 * **Rotación de modelos.** ``ai_gateway`` elige el modelo según la tarea y salta
   los que agotaron su cuota.
 """
@@ -37,9 +39,19 @@ from zoom2txt.ai_gateway import (
 )
 from zoom2txt.ai_models import AUTO_MODEL, ModelRouter
 from zoom2txt.blackboard.registry import Registry, short_name_for
-from zoom2txt.cleaning.subtitle_cleaner import vtt_a_texto
 from zoom2txt.config import Settings, load_gemini_api_key
+from zoom2txt.documents import (
+    INDEX_VERSION,
+    SOURCE_KINDS,
+    SUPPORTED_EXTENSIONS,
+    chunk_sections,
+    chunk_text,
+    extract_sections_from_file,
+    join_chunks,
+    skip_words,
+)
 from zoom2txt.library import TXT_SUFFIX, _course_from_name
+from zoom2txt.question_scope import QuestionScope, infer_source_week, parse_question
 from zoom2txt.storage import StateStore, digest, digest_cached, file_ok
 
 __all__ = [
@@ -70,10 +82,11 @@ _BASE_RULES = (
 
 STRICT_SYSTEM_PROMPT = _BASE_RULES + (
     "REGLAS:\n"
-    "1. Tu única fuente de verdad son las fuentes numeradas del bloque <fuentes>. No uses "
+    "1. Tu única fuente de verdad son los pasajes numerados del bloque <fuentes>. No uses "
     "conocimiento externo ni inventes datos, fechas, porcentajes o nombres.\n"
-    "2. Cita cada afirmación con el número de su fuente entre corchetes, justo después de la "
-    "frase que respalda: [1], o [2][5] si la respaldan varias. No cites números que no existan.\n"
+    "2. Cita cada afirmación con el número del pasaje exacto entre corchetes, justo después de "
+    "la frase que respalda: [1], o [2][5] si la respaldan varios. Una misma clase puede tener "
+    "varios pasajes: elige el que contiene el dato. No cites números que no existan.\n"
     "3. Si las fuentes no contienen la respuesta, dilo sin rodeos: «No encontré esto en las "
     "fuentes seleccionadas», indica qué sí aparece relacionado y qué clase o material podría "
     "faltar. No rellenes con suposiciones.\n"
@@ -111,18 +124,15 @@ NO_INFO_RESPONSE = (
     "No encontré información sobre esto en las transcripciones ni en los materiales cargados para la selección actual."
 )
 
-SUPPORTED_EXTENSIONS = {
-    ".txt": "txt",
-    ".md": "txt",
-    ".pdf": "pdf",
-    ".pptx": "pptx",
-    ".docx": "docx",
-}
-
 # Presupuestos de contexto completo, en palabras (≈1.5 tokens por palabra en
 # español). Se mantienen por debajo del límite gratuito de tokens por minuto.
 FULL_CONTEXT_WORDS = {"chat": 60_000, "deep": 120_000}
-SAMPLE_WORDS = 16_000
+SAMPLE_WORDS = 40_000
+# Fragmentos que recibe el modelo cuando las fuentes no caben enteras (~15 000 palabras).
+RETRIEVAL_CHUNKS = 24
+# Fragmentos sin embedding que se calculan por pregunta (límite gratuito por minuto).
+MAX_NEW_EMBEDDINGS = 20
+MAX_LISTED_SOURCES = 80
 HISTORY_TURNS = 6
 HISTORY_CHARS = 1800
 
@@ -253,19 +263,6 @@ class RateLimiter:
 
 
 @dataclass
-class SectionData:
-    text: str
-    metadata: dict = field(default_factory=dict)
-
-
-@dataclass
-class ChunkData:
-    chunk_index: int
-    content: str
-    metadata: dict = field(default_factory=dict)
-
-
-@dataclass
 class RetrievedChunk:
     chunk_id: int
     source_id: int
@@ -293,6 +290,7 @@ class RAGResponse:
     output_tokens: int = 0
     fallback_from: str = ""
     grounding: str = "strict"
+    scope: str = ""  # clases a las que se acotó la respuesta («semanas 10 y 11»)
 
 
 # ── Serialización de Embeddings (float32 + numpy) ─────────────────
@@ -322,298 +320,6 @@ def cosine_similarity(vec_a: np.ndarray, vec_b: np.ndarray) -> float:
 
 
 # ── Text Chunker Inteligente (~600-800 palabras, solapamiento 100) ──
-def chunk_sections(
-    sections: list[SectionData],
-    target_words: int = 650,
-    max_words: int = 800,
-    overlap_words: int = 100,
-) -> list[ChunkData]:
-    """Divide secciones de texto en bloques de ~600 a 800 palabras con solapamiento de 100 palabras,
-    preservando el contexto de los párrafos y metadatos (página, diapositiva, minuto)."""
-    chunks: list[ChunkData] = []
-    current_words: list[str] = []
-    current_paragraphs: list[str] = []
-    current_meta: dict = {}
-
-    def flush_chunk() -> None:
-        nonlocal current_words, current_paragraphs, current_meta
-        text = "\n\n".join(p.strip() for p in current_paragraphs if p.strip()).strip()
-        if not text:
-            return
-        meta = dict(current_meta)
-        meta["word_count"] = len(text.split())
-        chunks.append(
-            ChunkData(
-                chunk_index=len(chunks),
-                content=text,
-                metadata=meta,
-            )
-        )
-        if overlap_words > 0 and len(current_words) > overlap_words:
-            tail = " ".join(current_words[-overlap_words:])
-            current_paragraphs = [tail]
-            current_words = tail.split()
-        elif overlap_words > 0 and current_words:
-            tail = " ".join(current_words)
-            current_paragraphs = [tail]
-            current_words = tail.split()
-        else:
-            current_paragraphs = []
-            current_words = []
-
-    for section in sections:
-        raw_text = (section.text or "").strip()
-        if not raw_text:
-            continue
-        paragraphs = [p.strip() for p in re.split(r"\n\s*\n", raw_text) if p.strip()]
-        for para in paragraphs:
-            para_words = para.split()
-            if not para_words:
-                continue
-            if not current_meta:
-                current_meta = dict(section.metadata)
-            # Si un único párrafo es gigante (> max_words), lo subdividimos respetando el solapamiento
-            if len(para_words) > max_words:
-                if current_words and len(current_words) >= target_words // 2:
-                    flush_chunk()
-                step = max(1, target_words - overlap_words)
-                idx = 0
-                while idx < len(para_words):
-                    slice_words = para_words[idx : idx + max_words]
-                    if not slice_words:
-                        break
-                    current_meta = dict(section.metadata)
-                    current_paragraphs = [" ".join(slice_words)]
-                    current_words = list(slice_words)
-                    flush_chunk()
-                    if idx + max_words >= len(para_words):
-                        current_paragraphs = []
-                        current_words = []
-                        break
-                    idx += step
-                current_meta = {}
-                continue
-
-            if current_words and (len(current_words) + len(para_words) > max_words):
-                flush_chunk()
-                current_meta = dict(section.metadata)
-
-            # Fusionar metadatos (ej. rango de páginas o diapositivas)
-            for k, v in section.metadata.items():
-                if k not in current_meta:
-                    current_meta[k] = v
-                elif k in ("page", "slide") and current_meta[k] != v:
-                    start_val = str(current_meta[k]).split("-")[0]
-                    current_meta[k] = f"{start_val}-{v}"
-
-            current_paragraphs.append(para)
-            current_words.extend(para_words)
-
-            if len(current_words) >= target_words:
-                flush_chunk()
-                current_meta = {}
-
-    # Emitir remanente si no es meramente el solapamiento del bloque previo
-    if current_paragraphs:
-        if not chunks or len(current_words) > overlap_words:
-            text = "\n\n".join(p.strip() for p in current_paragraphs if p.strip()).strip()
-            if text:
-                meta = dict(current_meta)
-                meta["word_count"] = len(text.split())
-                chunks.append(
-                    ChunkData(
-                        chunk_index=len(chunks),
-                        content=text,
-                        metadata=meta,
-                    )
-                )
-
-    return chunks
-
-
-_TIME_MARK_HEAD = re.compile(r"^\s*\[~?(\d{1,2}):(\d{2})(?::\d{2})?\]")
-
-
-def _transcript_minutes(paragraphs: list[str]) -> list[int]:
-    """Calcula el minuto aproximado de cada párrafo de una transcripción.
-
-    Una marca inicial ``[~H:MM]`` (``~`` y ``:SS`` opcionales) fija el ancla en
-    ``H * 60 + MM`` y los párrafos siguientes estiman el avance desde ese punto
-    a ~140 palabras por minuto. Sin ninguna marca se mantiene la fórmula
-    ``max(1, round(palabras / 140) + 1)``.
-    """
-    minutes: list[int] = []
-    running_words = 0
-    anchor: int | None = None
-    anchor_words = 0
-    for para in paragraphs:
-        match = _TIME_MARK_HEAD.match(para)
-        if match:
-            anchor = int(match.group(1)) * 60 + int(match.group(2))
-            anchor_words = running_words
-            minutes.append(max(1, anchor))
-        elif anchor is not None:
-            minutes.append(max(1, anchor + round((running_words - anchor_words) / 140)))
-        else:
-            minutes.append(max(1, round(running_words / 140) + 1))
-        running_words += len(para.split())
-    return minutes
-
-
-def chunk_text(
-    text: str,
-    base_metadata: dict | None = None,
-    target_words: int = 650,
-    max_words: int = 800,
-    overlap_words: int = 100,
-    is_transcript: bool = False,
-) -> list[ChunkData]:
-    """Divide un texto plano o transcripción en bloques de ~600-800 palabras con solapamiento de 100."""
-    cleaned = (text or "").strip()
-    if not cleaned:
-        return []
-    if cleaned.startswith("WEBVTT"):
-        cleaned = vtt_a_texto(cleaned)
-
-    base_meta = dict(base_metadata or {})
-    if is_transcript:
-        # Estimar minuto aproximado (~140 palabras por minuto o anclado a marcas [~H:MM])
-        paragraphs = [p.strip() for p in re.split(r"\n\s*\n", cleaned) if p.strip()]
-        sections = [
-            SectionData(text=p, metadata={**base_meta, "approx_minute": approx_min})
-            for p, approx_min in zip(paragraphs, _transcript_minutes(paragraphs), strict=True)
-        ]
-        return chunk_sections(
-            sections,
-            target_words=target_words,
-            max_words=max_words,
-            overlap_words=overlap_words,
-        )
-
-    return chunk_sections(
-        [SectionData(text=cleaned, metadata=base_meta)],
-        target_words=target_words,
-        max_words=max_words,
-        overlap_words=overlap_words,
-    )
-
-
-# ── Extracción de Materiales (PDF, PPTX, DOCX, TXT/MD) ───────────
-def extract_sections_from_file(
-    path: Path, source_type: str | None = None, cancelled=None
-) -> list[SectionData]:
-    """Extrae el texto por secciones. ``cancelled`` permite abandonar un PDF o
-    una presentación larga entre páginas (p. ej. al cerrar la aplicación)."""
-    path = Path(path)
-
-    def check_cancel() -> None:
-        if cancelled is not None and cancelled():
-            raise InterruptedError("Indexación cancelada.")
-
-    ext = path.suffix.lower()
-    stype = source_type or SUPPORTED_EXTENSIONS.get(ext, "txt")
-
-    if stype in ("transcript", "txt") or ext in (".txt", ".md"):
-        raw = path.read_text(encoding="utf-8", errors="replace")
-        if raw.lstrip().startswith("WEBVTT"):
-            raw = vtt_a_texto(raw)
-        paragraphs = [p.strip() for p in re.split(r"\n\s*\n", raw) if p.strip()]
-        if stype == "transcript":
-            return [
-                SectionData(text=p, metadata={"approx_minute": approx_min})
-                for p, approx_min in zip(paragraphs, _transcript_minutes(paragraphs), strict=True)
-            ]
-        return [SectionData(text=p, metadata={}) for p in paragraphs]
-
-    if stype == "pdf" or ext == ".pdf":
-        import logging
-
-        from pypdf import PdfReader
-
-        logging.getLogger("pypdf").setLevel(logging.ERROR)
-
-        reader = PdfReader(str(path))
-        sections = []
-        for idx, page in enumerate(reader.pages, start=1):
-            check_cancel()
-            text = (page.extract_text() or "").strip()
-            if text:
-                sections.append(SectionData(text=text, metadata={"page": idx}))
-        return sections
-
-    if stype == "pptx" or ext == ".pptx":
-        from pptx import Presentation
-
-        prs = Presentation(str(path))
-        sections = []
-        for idx, slide in enumerate(prs.slides, start=1):
-            check_cancel()
-            parts: list[str] = []
-            slide_title = ""
-            if slide.shapes.title and slide.shapes.title.text:
-                slide_title = slide.shapes.title.text.strip()
-            for shape in slide.shapes:
-                if getattr(shape, "has_text_frame", False) and shape.text_frame:
-                    txt = shape.text_frame.text.strip()
-                    if txt:
-                        parts.append(txt)
-                if getattr(shape, "has_table", False) and shape.table:
-                    for row in shape.table.rows:
-                        row_txt = " | ".join(
-                            cell.text.strip() for cell in row.cells if cell.text.strip()
-                        )
-                        if row_txt:
-                            parts.append(row_txt)
-            if getattr(slide, "has_notes_slide", False) and slide.notes_slide:
-                notes_tf = getattr(slide.notes_slide, "notes_text_frame", None)
-                if notes_tf and notes_tf.text.strip():
-                    parts.append(notes_tf.text.strip())
-            combined = "\n\n".join(parts).strip()
-            if combined:
-                meta: dict = {"slide": idx}
-                if slide_title:
-                    meta["section"] = slide_title[:120]
-                sections.append(SectionData(text=combined, metadata=meta))
-        return sections
-
-    if stype == "docx" or ext == ".docx":
-        from docx import Document
-
-        doc = Document(str(path))
-        sections = []
-        current_heading = ""
-        buffer: list[str] = []
-
-        def flush_docx_section() -> None:
-            if buffer:
-                meta = {"section": current_heading} if current_heading else {}
-                sections.append(SectionData(text="\n\n".join(buffer), metadata=meta))
-                buffer.clear()
-
-        for para in doc.paragraphs:
-            txt = para.text.strip()
-            if not txt:
-                continue
-            style_name = getattr(getattr(para, "style", None), "name", "") or ""
-            if style_name.lower().startswith(("heading", "título", "titulo")):
-                flush_docx_section()
-                current_heading = txt[:120]
-                buffer.append(txt)
-            else:
-                buffer.append(txt)
-
-        for table in doc.tables:
-            for row in table.rows:
-                row_txt = " | ".join(cell.text.strip() for cell in row.cells if cell.text.strip())
-                if row_txt:
-                    buffer.append(row_txt)
-
-        flush_docx_section()
-        return sections
-
-    raise ValueError(f"Formato de archivo no soportado para indexación RAG: {path.suffix}")
-
-
 # ── Resolución de Cursos y Auto-Ingesta ──────────────────────────
 class CourseResolver:
     """Relaciona un archivo con su curso usando lo que la app ya sabe. Carga los
@@ -708,17 +414,6 @@ def _resolve_course_identity(
 ) -> tuple[str, str]:
     """Determina (course_id, course_name) vinculando con los registros existentes de Zoom2TXT."""
     return CourseResolver(store).resolve(file_path, course_id, course_name)
-
-
-def infer_source_week(value: str) -> int | None:
-    """Extrae el número de semana (1-20) desde el título o ruta de una fuente."""
-    # (?!\d) en vez de \b: en «Semana05_2026-09-22» el número va seguido de «_».
-    m = re.search(r"(?:semana|sem)[\s_-]*0*(\d{1,2})(?!\d)", str(value or ""), flags=re.I)
-    if m:
-        w = int(m.group(1))
-        if 1 <= w <= 20:
-            return w
-    return None
 
 
 def clean_source_title(file_path: Path, title: str = "") -> str:
@@ -842,11 +537,12 @@ def ingest_file(
     # Comprobar si ya está indexado con el mismo SHA-256
     with store.connect() as db:
         existing = db.execute(
-            "SELECT id, file_hash, course_id, course_name, namespace FROM knowledge_sources WHERE file_path = ?",
+            "SELECT id, file_hash, course_id, course_name, namespace, index_version "
+            "FROM knowledge_sources WHERE file_path = ?",
             (resolved_path,),
         ).fetchone()
         if existing:
-            source_id, saved_hash, saved_cid, saved_cname, saved_ns = existing
+            source_id, saved_hash, saved_cid, saved_cname, saved_ns, saved_version = existing
             if str(saved_ns or "") not in ("", store.namespace):
                 return None
             if not str(course_id or "").strip() and saved_cid and saved_cid != "general":
@@ -858,7 +554,11 @@ def ingest_file(
                 "SELECT COUNT(*) FROM knowledge_chunks WHERE source_id = ?",
                 (source_id,),
             ).fetchone()[0]
-            if saved_hash == current_hash and chunk_count > 0:
+            # Una fuente leída por una versión anterior del troceado se vuelve a leer.
+            current = (
+                saved_hash == current_hash and chunk_count > 0 and saved_version >= INDEX_VERSION
+            )
+            if current:
                 changed = (cid and cid != saved_cid) or (cname and cname != saved_cname)
                 if changed:
                     db.execute("BEGIN IMMEDIATE")
@@ -876,7 +576,7 @@ def ingest_file(
                         "UPDATE knowledge_chunks SET course_id = ? WHERE source_id = ?",
                         (cid, source_id),
                     )
-    if existing and saved_hash == current_hash and chunk_count > 0:
+    if existing and current:
         if changed:
             store.upsert_course(cid, cname)
         return int(source_id)
@@ -904,7 +604,7 @@ def ingest_file(
                 """
                 UPDATE knowledge_sources
                 SET namespace = ?, course_id = ?, course_name = ?, source_type = ?,
-                    title = ?, file_hash = ?, created_at = ?, word_count = ?
+                    title = ?, file_hash = ?, created_at = ?, word_count = ?, index_version = ?
                 WHERE id = ?
                 """,
                 (
@@ -916,6 +616,7 @@ def ingest_file(
                     current_hash,
                     now_iso,
                     word_count,
+                    INDEX_VERSION,
                     source_id,
                 ),
             )
@@ -925,8 +626,8 @@ def ingest_file(
                 """
                 INSERT INTO knowledge_sources
                     (namespace, course_id, course_name, source_type, title, file_path, file_hash,
-                     is_active, created_at, word_count)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                     is_active, created_at, word_count, index_version)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
                 """,
                 (
                     store.namespace,
@@ -938,6 +639,7 @@ def ingest_file(
                     current_hash,
                     now_iso,
                     word_count,
+                    INDEX_VERSION,
                 ),
             )
             source_id = int(cur.lastrowid)
@@ -1233,6 +935,29 @@ _FOLLOW_UP = re.compile(
 )
 
 
+_BROAD_WORDS = frozenset(
+    """resume resumen resumir resumeme resúmeme habla hablame háblame cuenta cuentame cuéntame dame haz
+    hazme lista listame explica explicame explícame clase clases semana semanas curso cursos sesion
+    sesión sesiones tema temas principal principales idea ideas punto puntos clave claves contenido
+    vimos vio visto vieron todo toda todos todas general importante importantes repaso repasar estudiar
+    ultima última ultimas últimas primera sem profesor profesora completo completa detalle detalles
+    enero febrero marzo abril mayo junio julio agosto septiembre setiembre octubre noviembre diciembre""".split()
+)
+
+
+def is_broad_question(question: str) -> bool:
+    """True si la pregunta pide un panorama («resume las semanas 10 a 12») y no un
+    dato que se pueda buscar por palabras."""
+    words = re.findall(r"[a-záéíóúüñ]{3,}", (question or "").lower())
+    return not any(w not in _SPANISH_STOPWORDS and w not in _BROAD_WORDS for w in words)
+
+
+def question_scope(question: str, history: list[dict] | None) -> QuestionScope:
+    """Clases que nombra la pregunta o, si es un seguimiento, la pregunta anterior."""
+    scope = parse_question(question)
+    return scope if scope or not history else parse_question(search_query(question, history))
+
+
 def search_query(question: str, history: list[dict] | None) -> str:
     """Consulta de búsqueda para una pregunta: si es un seguimiento corto o usa
     referencias («eso», «lo anterior»), se le suma la pregunta previa."""
@@ -1247,25 +972,35 @@ def search_query(question: str, history: list[dict] | None) -> str:
     return question
 
 
-def stitch_chunks(texts: list[str], max_overlap: int = 140) -> str:
-    """Une fragmentos consecutivos de una misma fuente quitando el solapamiento
-    con que fueron troceados."""
-    result: list[str] = []
+def stitch_chunks(texts: list[str], max_overlap: int = 260) -> str:
+    """Une fragmentos consecutivos quitando el solapamiento que se detecte. Solo hace
+    falta con fuentes indexadas antes de guardar ese dato (ver ``_joined``)."""
+    parts: list[str] = []
+    previous: list[str] = []
     for text in texts:
         words = text.split()
-        if result and words:
-            limit = min(max_overlap, len(result), len(words))
-            overlap = 0
-            for size in range(limit, 7, -1):
-                if result[-size:] == words[:size]:
-                    overlap = size
-                    break
-            words = words[overlap:]
-            if overlap == 0:
-                result.append("\n\n")
-        result.extend(words)
-    text = " ".join(result)
-    return re.sub(r" ?\n\n ?", "\n\n", text).strip()
+        limit = min(max_overlap, len(previous), len(words))
+        overlap = next(
+            (size for size in range(limit, 7, -1) if previous[-size:] == words[:size]), 0
+        )
+        parts.append(skip_words(text, overlap))
+        previous = words
+    return "\n\n".join(p for p in parts if p)
+
+
+def _metadata(raw) -> dict:
+    try:
+        data = json.loads(raw) if raw else {}
+    except (TypeError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _joined(rows: list[tuple[str, dict]]) -> str:
+    """Texto continuo de fragmentos consecutivos ``(contenido, metadatos)``."""
+    if all("overlap" in meta for _, meta in rows):
+        return join_chunks([(text, int(meta["overlap"])) for text, meta in rows])
+    return stitch_chunks([text for text, _ in rows])
 
 
 def _locator(metadata: dict, source_type: str) -> str:
@@ -1276,6 +1011,8 @@ def _locator(metadata: dict, source_type: str) -> str:
         parts.append(f"diap. {metadata['slide']}")
     if metadata.get("approx_minute") and source_type == "transcript":
         parts.append(f"min ~{metadata['approx_minute']}")
+    if metadata.get("cell"):
+        parts.append(f"celda {metadata['cell']}")
     if metadata.get("section"):
         parts.append(str(metadata["section"])[:60])
     return " · ".join(parts)
@@ -1334,6 +1071,16 @@ class Passage:
         }
 
 
+def _study_order(source: dict) -> tuple:
+    """Orden de estudio: por curso, semana y nombre."""
+    title = str(source.get("title", ""))
+    return (
+        str(source.get("course_name", "")).casefold(),
+        infer_source_week(title) or 99,
+        title.casefold(),
+    )
+
+
 @dataclass
 class ContextPlan:
     mode: str  # 'full' | 'retrieval' | 'sample' | 'none'
@@ -1341,6 +1088,9 @@ class ContextPlan:
     chunks: list[RetrievedChunk] = field(default_factory=list)
     used_embeddings: bool = False
     words: int = 0
+    scope: str = ""
+    note: str = ""  # aclaración para el modelo sobre las clases que pide la pregunta
+    outline: list[str] = field(default_factory=list)  # fuentes disponibles, si no caben todas
 
 
 class RAGEngine:
@@ -1406,10 +1156,6 @@ class RAGEngine:
 
     @staticmethod
     def _row_to_chunk(row, score: float) -> RetrievedChunk:
-        try:
-            meta = json.loads(row[8]) if row[8] else {}
-        except (TypeError, ValueError):
-            meta = {}
         return RetrievedChunk(
             chunk_id=int(row[0]),
             source_id=int(row[1]),
@@ -1419,7 +1165,7 @@ class RAGEngine:
             source_type=str(row[5]),
             chunk_index=int(row[6]),
             content=str(row[7]),
-            metadata=meta if isinstance(meta, dict) else {},
+            metadata=_metadata(row[8]),
             score=score,
             path=str(row[10] or ""),
         )
@@ -1538,6 +1284,11 @@ class RAGEngine:
                 missing_ids.append(chunk_id)
                 missing_texts.append(chunk.content[:6000])
 
+        # Primero los más prometedores: el resto se irá completando en otras preguntas.
+        order = sorted(range(len(missing_ids)), key=lambda i: -lexical.get(missing_ids[i], 0.0))
+        order = order[:MAX_NEW_EMBEDDINGS]
+        missing_ids = [missing_ids[i] for i in order]
+        missing_texts = [missing_texts[i] for i in order]
         if missing_ids and not self.rate_limiter.near_limit(reserve_for_generation=2):
             self.rate_limiter.record_call()
             fresh = self.gateway.embed(missing_texts, task_type="RETRIEVAL_DOCUMENT")
@@ -1613,47 +1364,52 @@ class RAGEngine:
         return {int(r[0]): int(r[1]) or int(int(r[2]) * 0.87) for r in rows}
 
     def _load_whole_sources(self, sources: list[dict]) -> list[Passage]:
+        """Texto íntegro de cada fuente en pasajes numerados y sin repeticiones: la
+        cita lleva al minuto o a la página, no solo a la clase entera."""
         if not sources:
             return []
         ids = [int(s["id"]) for s in sources]
         placeholders = ",".join("?" for _ in ids)
         with self.store.connect() as db:
             rows = db.execute(
-                f"SELECT source_id, id, content FROM knowledge_chunks WHERE source_id IN ({placeholders}) "  # noqa: S608
-                "ORDER BY source_id, chunk_index",
+                "SELECT source_id, id, content, metadata_json FROM knowledge_chunks "  # noqa: S608
+                f"WHERE source_id IN ({placeholders}) ORDER BY source_id, chunk_index",
                 ids,
             ).fetchall()
-        by_source: dict[int, list[tuple[int, str]]] = {}
-        for source_id, chunk_id, content in rows:
-            by_source.setdefault(int(source_id), []).append((int(chunk_id), str(content)))
-        ordered = sorted(
-            sources,
-            key=lambda s: (
-                str(s.get("course_name", "")).casefold(),
-                infer_source_week(s.get("title", "")) or 99,
-                str(s.get("title", "")).casefold(),
-            ),
-        )
-        passages: list[Passage] = []
-        for source in ordered:
-            parts = by_source.get(int(source["id"]), [])
-            if not parts:
-                continue
-            passages.append(
-                Passage(
-                    number=len(passages) + 1,
-                    source_id=int(source["id"]),
-                    course_id=str(source["course_id"]),
-                    course_name=str(source["course_name"]),
-                    title=str(source["title"]),
-                    source_type=str(source["source_type"]),
-                    text=stitch_chunks([text for _, text in parts]),
-                    locator="documento completo" if source["source_type"] != "transcript" else "clase completa",
-                    path=str(source.get("file_path", "")),
-                    chunk_ids=[cid for cid, _ in parts],
-                    whole=True,
-                )
+        by_source: dict[int, list[tuple[int, str, dict]]] = {}
+        for source_id, chunk_id, content, raw in rows:
+            by_source.setdefault(int(source_id), []).append(
+                (int(chunk_id), str(content), _metadata(raw))
             )
+        passages: list[Passage] = []
+        for source in sorted(sources, key=_study_order):
+            kind = str(source["source_type"])
+            chunks = by_source.get(int(source["id"]), [])
+            if all("overlap" in meta for _, _, meta in chunks):
+                pieces = [
+                    ([cid], skip_words(text, int(meta["overlap"])), _locator(meta, kind))
+                    for cid, text, meta in chunks
+                ]
+            else:  # fuente de una versión anterior cuyo archivo ya no está
+                pieces = [([c[0] for c in chunks], stitch_chunks([c[1] for c in chunks]), "")]
+            for chunk_ids, text, locator in pieces:
+                if not text:
+                    continue
+                passages.append(
+                    Passage(
+                        number=len(passages) + 1,
+                        source_id=int(source["id"]),
+                        course_id=str(source["course_id"]),
+                        course_name=str(source["course_name"]),
+                        title=str(source["title"]),
+                        source_type=kind,
+                        text=text,
+                        locator=locator,
+                        path=str(source.get("file_path", "")),
+                        chunk_ids=chunk_ids,
+                        whole=len(pieces) == 1,
+                    )
+                )
         return passages
 
     @staticmethod
@@ -1689,7 +1445,9 @@ class RAGEngine:
                     course_name=first.course_name,
                     title=first.source_title,
                     source_type=first.source_type,
-                    text=stitch_chunks([c.content for c in group]),
+                    text=_joined(
+                        [(c.content, {**c.metadata, "overlap": 0} if c is first else c.metadata) for c in group]
+                    ),
                     locator=_locator(first.metadata, first.source_type),
                     path=first.path,
                     chunk_ids=[c.chunk_id for c in group],
@@ -1735,60 +1493,108 @@ class RAGEngine:
         all_courses: bool = False,
         active_source_ids: list[int] | None = None,
         weeks: list[int] | None = None,
-        top_k: int = 10,
+        top_k: int = RETRIEVAL_CHUNKS,
         context_mode: str = "auto",
         history: list[dict] | None = None,
         task: str = "chat",
     ) -> ContextPlan:
-        """Decide qué texto recibe el modelo: fuentes completas si caben, una
-        muestra amplia para tareas de estudio, o los fragmentos más relevantes."""
+        """Decide qué texto recibe el modelo: todas las fuentes si caben, las clases
+        que nombra la pregunta, una muestra pareja si pide un panorama o los
+        fragmentos más relevantes."""
         sources = self.scope_sources(course_id, all_courses, active_source_ids, weeks)
         if not sources:
             return ContextPlan(mode="none")
         words = self._source_words([int(s["id"]) for s in sources])
-        total_words = sum(words.values())
         budget = FULL_CONTEXT_WORDS.get(task, FULL_CONTEXT_WORDS["chat"])
-        if context_mode == "full" or (context_mode == "auto" and 0 < total_words <= budget):
-            passages = self._load_whole_sources(sources)
-            if passages:
-                return ContextPlan(mode="full", passages=passages, words=total_words)
-        if task == "deep":
+        scope = question_scope(question, history)
+        selected = scope.select(sources) if scope else []
+        note = self._scope_note(scope, sources, selected)
+
+        def total(items: list[dict]) -> int:
+            return sum(words.get(int(s["id"]), 0) for s in items)
+
+        def whole(items: list[dict], label: str = "") -> ContextPlan | None:
+            passages = self._load_whole_sources(items)
+            if not passages:
+                return None
+            return ContextPlan("full", passages, words=total(items), scope=label, note=note)
+
+        if context_mode == "full" or (context_mode == "auto" and 0 < total(sources) <= budget):
+            plan = whole(sources)
+            if plan:
+                return plan
+        outline = self._outline(sources)
+        if selected:
+            sources = selected
+            if context_mode == "auto" and 0 < total(sources) <= budget:
+                plan = whole(sources, scope.label)
+                if plan:
+                    return plan
+        label = scope.label if selected else ""
+        if task == "deep" or (context_mode == "auto" and is_broad_question(question)):
             chunks = self._sample_chunks(sources, SAMPLE_WORDS)
-            return ContextPlan(
-                mode="sample",
-                passages=self.passages_from_chunks(chunks),
-                chunks=chunks,
-                words=sum(len(c.content.split()) for c in chunks),
+            mode, used_embeddings = "sample", False
+        else:
+            chunks, used_embeddings = self.retrieve(
+                question=search_query(question, history),
+                course_id=course_id,
+                all_courses=all_courses,
+                active_source_ids=[int(s["id"]) for s in sources],
+                top_k=top_k,
             )
-        chunks, used_embeddings = self.retrieve(
-            question=search_query(question, history),
-            course_id=course_id,
-            all_courses=all_courses,
-            active_source_ids=[int(s["id"]) for s in sources],
-            top_k=top_k,
-        )
+            mode = "retrieval" if chunks else "none"
         return ContextPlan(
-            mode="retrieval" if chunks else "none",
+            mode=mode,
             passages=self.passages_from_chunks(chunks),
             chunks=chunks,
             used_embeddings=used_embeddings,
             words=sum(len(c.content.split()) for c in chunks),
+            scope=label,
+            note=note,
+            outline=outline,
         )
 
     @staticmethod
+    def _scope_note(scope: QuestionScope, sources: list[dict], selected: list[dict]) -> str:
+        if not scope:
+            return ""
+        if not selected:
+            return (
+                f"El estudiante pregunta por: {scope.label}. Ninguna fuente marcada corresponde a "
+                "eso; dilo con claridad antes de responder."
+            )
+        missing = scope.missing_weeks(sources)
+        note = f"La pregunta se refiere a: {scope.label}. Céntrate en esas clases."
+        if missing:
+            listed = ", ".join(str(w) for w in missing)
+            note += f" No hay fuentes marcadas de la semana {listed}: acláralo."
+        return note
+
+    @staticmethod
+    def _outline(sources: list[dict]) -> list[str]:
+        """Títulos disponibles, para que el modelo sepa qué clases existen aunque no
+        quepan todas."""
+        ordered = sorted(sources, key=_study_order)
+        lines = [
+            f"{SOURCE_KINDS.get(str(s['source_type']), 'Archivo')}: {s['title']}" for s in ordered
+        ]
+        extra = len(lines) - MAX_LISTED_SOURCES
+        return [*lines[:MAX_LISTED_SOURCES], *([f"… y {extra} más"] if extra > 0 else [])]
+
+    @staticmethod
     def format_sources_block(passages: list[Passage]) -> str:
-        """Bloque <fuentes> con cada pasaje numerado y su procedencia."""
+        """Bloque <fuentes>: cada fuente con su título y sus pasajes numerados."""
         if not passages:
             return "<fuentes>\n(Sin fuentes disponibles en la selección actual)\n</fuentes>"
-        kinds = {"transcript": "Clase", "pdf": "PDF", "pptx": "Diapositivas", "docx": "Documento"}
         parts = ["<fuentes>"]
+        current = None
         for passage in passages:
-            kind = kinds.get(passage.source_type, "Archivo")
-            where = f" · {passage.locator}" if passage.locator else ""
-            parts.append(
-                f"[{passage.number}] Curso: {passage.course_name} · {kind}: {passage.title}{where}\n"
-                f"{passage.text}\n"
-            )
+            if passage.source_id != current:
+                current = passage.source_id
+                kind = SOURCE_KINDS.get(passage.source_type, "Archivo")
+                parts.append(f"### {kind}: {passage.title} · Curso: {passage.course_name}")
+            where = f" ({passage.locator})" if passage.locator else ""
+            parts.append(f"[{passage.number}]{where}\n{passage.text}\n")
         parts.append("</fuentes>")
         return "\n".join(parts)
 
@@ -1829,7 +1635,8 @@ class RAGEngine:
         for passage in passages:
             if passage.source_id not in seen:
                 seen.add(passage.source_id)
-                fallback.append({**passage.citation(), "implicit": True})
+                # Sin cita concreta no se puede señalar un minuto: solo la fuente.
+                fallback.append({**passage.citation(), "implicit": True, "locator": ""})
         return fallback[:12]
 
     # ── Preguntar ─────────────────────────────────────────────────
@@ -1841,7 +1648,7 @@ class RAGEngine:
         active_source_ids: list[int] | None = None,
         weeks: list[int] | None = None,
         preferred_model: str | None = None,
-        top_k: int = 10,
+        top_k: int = RETRIEVAL_CHUNKS,
         on_chunk: Callable[[str], None] | None = None,
         history: list[dict] | None = None,
         grounding: str = "strict",
@@ -1909,8 +1716,11 @@ class RAGEngine:
                 if grounding == "strict"
                 else "Prioriza las fuentes y cítalas con [n]."
             )
+            available = "\n".join(current.outline)
             body = (
                 f"{self.format_sources_block(current.passages)}\n\n"
+                + (f"FUENTES QUE EXISTEN (arriba solo hay partes de ellas):\n{available}\n\n" if available else "")
+                + (f"NOTA: {current.note}\n\n" if current.note else "")
                 + (f"TAREA:\n{instruction}\n\n" if instruction else "")
                 + f"PREGUNTA DEL ESTUDIANTE:\n{question}\n\n{closing}"
             )
@@ -1958,6 +1768,7 @@ class RAGEngine:
             output_tokens=generation.output_tokens,
             fallback_from=generation.fallback_from,
             grounding=grounding,
+            scope=plan.scope,
         )
 
     # ── Herramientas de estudio ───────────────────────────────────
@@ -2034,7 +1845,7 @@ class RAGEngine:
         with self.store.connect() as db:
             rows = db.execute(
                 """
-                SELECT kc.content
+                SELECT kc.content, kc.metadata_json
                 FROM knowledge_chunks kc
                 JOIN knowledge_sources ks ON ks.id = kc.source_id
                 WHERE kc.source_id = ? AND (ks.namespace = ? OR ks.namespace = '')
@@ -2042,7 +1853,7 @@ class RAGEngine:
                 """,
                 (int(source_id), self.store.namespace),
             ).fetchall()
-        return stitch_chunks([str(r[0]) for r in rows])
+        return _joined([(str(r[0]), _metadata(r[1])) for r in rows])
 
     def search_text(self, query: str, limit: int = 40) -> list[dict]:
         """Búsqueda de texto completo en todo lo indexado, con extracto resaltado.
@@ -2072,10 +1883,6 @@ class RAGEngine:
                 return []
         results = []
         for row in rows:
-            try:
-                meta = json.loads(row[6]) if row[6] else {}
-            except (TypeError, ValueError):
-                meta = {}
             results.append(
                 {
                     "source_id": int(row[0]),
@@ -2084,47 +1891,8 @@ class RAGEngine:
                     "source_type": str(row[3]),
                     "path": str(row[4]),
                     "chunk_index": int(row[5]),
-                    "locator": _locator(meta if isinstance(meta, dict) else {}, str(row[3])),
+                    "locator": _locator(_metadata(row[6]), str(row[3])),
                     "snippet": str(row[7] or ""),
                 }
             )
         return results
-
-    def warm_embeddings(
-        self,
-        course_id: str | None = None,
-        all_courses: bool = True,
-        limit: int = 400,
-        cancelled: Callable[[], bool] | None = None,
-        progress: Callable[[int, int], None] | None = None,
-    ) -> int:
-        """Calcula por lotes los embeddings que falten (opcional; acelera y
-        mejora las siguientes búsquedas semánticas)."""
-        where, params = self._scope_sql(course_id, all_courses, None)
-        with self.store.connect() as db:
-            rows = db.execute(
-                f"""
-                SELECT kc.id, kc.content FROM knowledge_chunks kc
-                JOIN knowledge_sources ks ON ks.id = kc.source_id
-                WHERE {where} AND kc.embedding_blob IS NULL
-                ORDER BY kc.id LIMIT ?
-                """,  # noqa: S608
-                [*params, int(limit)],
-            ).fetchall()
-        done = 0
-        for start in range(0, len(rows), 24):
-            if cancelled is not None and cancelled():
-                break
-            batch = rows[start : start + 24]
-            vectors = self.gateway.embed([str(r[1])[:6000] for r in batch], "RETRIEVAL_DOCUMENT")
-            with self.store.connect() as db:
-                db.execute("BEGIN IMMEDIATE")
-                db.executemany(
-                    "UPDATE knowledge_chunks SET embedding_blob = ? WHERE id = ?",
-                    [(serialize_embedding(vec), int(r[0])) for r, vec in zip(batch, vectors, strict=True)],
-                )
-            done += len(batch)
-            if progress is not None:
-                progress(done, len(rows))
-            time.sleep(0.4)
-        return done
