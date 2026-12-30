@@ -137,6 +137,22 @@ def short_wait(info: ErrorInfo) -> int:
     return max(5, min(600, math.ceil(info.retry_after or 30)))
 
 
+class MemoryStore:
+    """Lo mínimo de ``StateStore`` en memoria: para probar una clave sin dejar rastro."""
+
+    def __init__(self):
+        self._rows: dict[tuple[str, str], dict] = {}
+
+    def get(self, kind: str, key: str) -> dict:
+        return dict(self._rows.get((kind, key), {}))
+
+    def put(self, kind: str, key: str, **values) -> None:
+        self._rows.setdefault((kind, key), {}).update(values)
+
+    def get_many(self, kind: str) -> dict[str, dict]:
+        return {key: dict(row) for (row_kind, key), row in self._rows.items() if row_kind == kind}
+
+
 class ModelRouter:
     """Decide qué modelos intentar y recuerda su estado entre sesiones."""
 
@@ -230,6 +246,13 @@ class ModelRouter:
             float(state.get("exhausted_until", 0)) <= now
             and float(state.get("missing_until", 0)) <= now
         )
+
+    def forget(self) -> None:
+        """Olvida cuotas, bloqueos y catálogo: con otra clave ya no valen."""
+        self._minute_cooldown.clear()
+        for model_id in self.store.get_many("ai_model_state"):
+            self.store.delete("ai_model_state", model_id)
+        self.store.delete("meta", "gemini_models")
 
     def _clear(self, model_id: str, field: str) -> None:
         if self.state(model_id).get(field):

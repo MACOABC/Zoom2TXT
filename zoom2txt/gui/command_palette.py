@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
 from zoom2txt.gui import style, widgets
 
 
-def _fold(text: str) -> str:
+def fold(text: str) -> str:
     value = unicodedata.normalize("NFKD", str(text).casefold())
     return "".join(c for c in value if not unicodedata.combining(c))
 
@@ -31,10 +31,10 @@ def _fold(text: str) -> str:
 def match_score(query: str, title: str, hint: str = "") -> int:
     """Puntuación de coincidencia (0 = no coincide). Prioriza el inicio del
     título, luego palabras completas y por último subsecuencias."""
-    q = _fold(query).strip()
+    q = fold(query).strip()
     if not q:
         return 1
-    t, h = _fold(title), _fold(hint)
+    t, h = fold(title), fold(hint)
     if t.startswith(q):
         return 100
     words = q.split()

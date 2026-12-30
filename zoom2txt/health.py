@@ -1,4 +1,4 @@
-"""Preflight and health checks that never expose user credentials."""
+"""Comprueba que todo esté listo para trabajar, sin mostrar nunca datos privados."""
 
 from __future__ import annotations
 
@@ -6,31 +6,21 @@ import re
 import shutil
 import tempfile
 import time
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
-from datetime import date, datetime
+from datetime import datetime
 from pathlib import Path
 
-from zoom2txt.ai_models import model_label
-from zoom2txt.config import BB_COOKIES_FILE, Settings, credentials_status, load_gemini_api_key
+from zoom2txt import config
+from zoom2txt.config import BB_COOKIES_FILE, Settings, credentials_status
 from zoom2txt.download.zoom_downloader import yt_dlp_path
 from zoom2txt.processes import run_process
 from zoom2txt.security import redact
 from zoom2txt.storage import StateStore
 
-HEALTH_ORDER = (
-    "accounts",
-    "blackboard",
-    "youtube",
-    "gemini_quota",
-    "engines",
-    "videos",
-    "transcripts",
-    "materials",
-    "disk",
-    "database",
-    "drive",
-    "ai_assistant",
-)
+MIN_FREE_GB = 2  # con menos no cabe una clase larga
+LOW_FREE_GB = 10
 
 
 @dataclass(frozen=True)
@@ -42,349 +32,204 @@ class HealthResult:
     detail: str = ""
 
     def public(self) -> dict:
+        """Para el informe que se comparte: sin secretos ni el nombre de la carpeta personal."""
         value = asdict(self)
-        home = str(Path.home())
-        pattern = re.compile(re.escape(home), re.I) if home else None
-        for field in ("summary", "detail"):
-            text = redact(value[field])
-            if pattern is not None:
-                text = pattern.sub("%USERPROFILE%", text)
-            value[field] = text
+        home = re.compile(re.escape(str(Path.home())), re.I)
+        for name in ("summary", "detail"):
+            value[name] = home.sub("%USERPROFILE%", redact(value[name]))
         return value
 
 
-def _directory_check(key: str, title: str, path: Path) -> HealthResult:
-    path = Path(path)
+Finding = tuple[str, str, str]  # (estado, resumen, detalle)
+
+
+# ── En esta PC ────────────────────────────────────────────────────
+def _accounts(settings: Settings) -> Finding:
+    missing = credentials_status(settings)
+    if "gemini" in missing:
+        return "error", "Falta tu clave de Gemini", "Agrégala en Ajustes → Cuentas para transcribir."
+    if missing:
+        return (
+            "warning",
+            "Sin cuenta de Blackboard",
+            "Puedes transcribir tus archivos. Para buscar clases, agrega tu campus en Ajustes → "
+            "Cuentas.",
+        )
+    return "ok", "Datos de acceso completos", ""
+
+
+def _folder(path: Path) -> Finding:
     try:
         path.mkdir(parents=True, exist_ok=True)
-        if not path.is_dir():
-            raise OSError("la ruta no es una carpeta")
         with tempfile.NamedTemporaryFile(prefix=".zoom2txt-check-", dir=path):
             pass
-        return HealthResult(key, title, "ok", "Disponible y con permiso de escritura")
     except OSError as exc:
-        return HealthResult(
-            key,
-            title,
-            "error",
-            "No se puede escribir en esta carpeta",
-            f"{path}: {exc}",
-        )
+        return "error", "No se puede escribir en esta carpeta", f"{path}: {exc}"
+    return "ok", "Disponible", str(path)
 
 
-def quick_health(settings: Settings) -> list[HealthResult]:
-    """Fast, local-only checks safe to run before starting a pipeline."""
-
-    results: list[HealthResult] = []
-    try:
-        missing = credentials_status(settings)
-        if missing:
-            labels = {
-                "blackboard": "dirección de Blackboard",
-                "zoom": "cuenta o contraseña de Zoom",
-                "gemini": "clave de Gemini",
-            }
-            detail = ", ".join(labels.get(item, item) for item in missing)
-            results.append(
-                HealthResult(
-                    "accounts",
-                    "Cuentas",
-                    "error",
-                    "La configuración de cuentas está incompleta",
-                    detail,
-                )
-            )
-        else:
-            results.append(
-                HealthResult("accounts", "Cuentas", "ok", "Credenciales locales disponibles")
-            )
-    except Exception as exc:  # noqa: BLE001 — keyring backends vary by OS
-        results.append(
-            HealthResult(
-                "accounts",
-                "Cuentas",
-                "error",
-                "No se pudo abrir el almacén seguro de credenciales",
-                str(exc),
-            )
-        )
-
-    results.extend(
-        (
-            _directory_check("videos", "Videos temporales", settings.videos_dir),
-            _directory_check("transcripts", "Transcripciones", settings.transcripts_dir),
-            _directory_check("materials", "Material", settings.materials_dir),
-        )
-    )
-
-    try:
-        free = shutil.disk_usage(settings.videos_dir).free
-        free_gb = free / (1024**3)
-        if free_gb < 2:
-            status = "error"
-            summary = f"Solo quedan {free_gb:.1f} GB libres"
-            detail = "Libera al menos 2 GB antes de descargar otra clase."
-        elif free_gb < 10:
-            status = "warning"
-            summary = f"Quedan {free_gb:.1f} GB libres"
-            detail = "Procesa tandas pequeñas o activa el borrado local verificado."
-        else:
-            status = "ok"
-            summary = f"{free_gb:.1f} GB libres para trabajar"
-            detail = ""
-        results.append(HealthResult("disk", "Espacio en disco", status, summary, detail))
-    except OSError as exc:
-        results.append(
-            HealthResult("disk", "Espacio en disco", "error", "No se pudo medir", str(exc))
-        )
-
-    from zoom2txt.transcription.audio import ffmpeg_path
-
-    converter = ffmpeg_path()
-    extractor = yt_dlp_path()
-    if not converter:
-        engines = HealthResult(
-            "engines",
-            "Motores de procesamiento",
-            "error",
-            "Falta ffmpeg (prepara el audio para Gemini)",
-            "Vuelve a extraer el ZIP completo: ffmpeg.exe debe estar junto a Zoom2TXT Gemini.",
-        )
-    elif not extractor or not Path(extractor).is_file():
-        engines = HealthResult(
-            "engines",
-            "Motores de procesamiento",
+def _disk(settings: Settings) -> Finding:
+    free = shutil.disk_usage(settings.videos_dir).free / 1024**3
+    if free < MIN_FREE_GB:
+        return "error", f"Solo quedan {free:.1f} GB libres", "Libera al menos 2 GB."
+    if free < LOW_FREE_GB:
+        return (
             "warning",
-            "ffmpeg disponible; falta yt-dlp (solo para el reproductor antiguo de Zoom)",
-            "Las grabaciones del reproductor nuevo se descargan sin yt-dlp.",
+            f"Quedan {free:.1f} GB libres",
+            "Transcribe pocas clases a la vez o borra cada video al terminar (Ajustes).",
         )
-    else:
-        engines = HealthResult(
-            "engines", "Motores de procesamiento", "ok", "ffmpeg y yt-dlp están disponibles"
-        )
-    results.append(engines)
-
-    try:
-        StateStore(settings).list("job")
-        results.append(HealthResult("database", "Historial local", "ok", "Base de datos accesible"))
-    except Exception as exc:  # noqa: BLE001 — SQLite/storage boundary
-        results.append(
-            HealthResult(
-                "database",
-                "Historial local",
-                "error",
-                "La base de datos necesita revisión",
-                str(exc),
-            )
-        )
-
-    if settings.drive_dir:
-        results.append(_directory_check("drive", "Carpeta de copia", Path(settings.drive_dir)))
-    else:
-        results.append(
-            HealthResult(
-                "drive",
-                "Segunda copia",
-                "warning",
-                "No configurada",
-                "Es opcional; el TXT principal seguirá guardándose localmente.",
-            )
-        )
-
-    gemini_key = (settings.gemini_api_key or "").strip() or load_gemini_api_key()
-    if gemini_key:
-        results.append(
-            HealthResult(
-                "ai_assistant",
-                "Asistente IA (Gemini Cloud)",
-                "ok",
-                f"Clave configurada · modelo {model_label(settings.gemini_model)}",
-                "Capa gratuita de Google AI Studio con tu propia clave; la IA no corre en tu PC.",
-            )
-        )
-    else:
-        results.append(
-            HealthResult(
-                "ai_assistant",
-                "Asistente IA (Gemini Cloud)",
-                "warning",
-                "Opcional · Sin GEMINI_API_KEY",
-                "Configura tu clave gratuita en Asistente IA o Ajustes (sin tarjeta).",
-            )
-        )
-    return results
+    return "ok", f"{free:.0f} GB libres", ""
 
 
-def _version_date(value: str) -> date | None:
-    match = re.fullmatch(r"(\d{4})\.(\d{1,2})\.(\d{1,2})(?:\..*)?", value.strip())
-    try:
-        return date(*map(int, match.groups())) if match else None
-    except ValueError:
-        return None
-
-
-def full_health(settings: Settings, cancelled=lambda: False) -> list[HealthResult]:
-    """Detailed checks. Network/subprocess failures degrade to clear statuses."""
-
-    results = quick_health(settings)
-    by_key = {result.key: result for result in results}
-    if cancelled():
-        return results
-
+def _engines(settings: Settings) -> Finding:
     from zoom2txt.transcription.audio import ffmpeg_path
 
+    if not ffmpeg_path():
+        return (
+            "error",
+            "Falta ffmpeg, que prepara el audio",
+            "Vuelve a descargar la app completa.",
+        )
+    if not yt_dlp_path():
+        return (
+            "warning",
+            "Falta yt-dlp",
+            "Solo hace falta con el reproductor antiguo de Zoom.",
+        )
+    return "ok", "ffmpeg y yt-dlp disponibles", ""
+
+
+def _engines_run(settings: Settings) -> Finding:
+    """Además de estar, ffmpeg arranca: un antivirus puede haberlo bloqueado."""
+    from zoom2txt.transcription.audio import ffmpeg_path
+
+    found = _engines(settings)
     converter = ffmpeg_path()
-    if converter and by_key.get("engines") and by_key["engines"].status != "error":
+    if converter:
         try:
-            probe = run_process([converter, "-hide_banner", "-version"], timeout=20)
-            if probe.returncode:
-                raise RuntimeError("ffmpeg no respondió correctamente")
-            ff_version = probe.stdout.decode("utf-8", "replace").strip().splitlines()[0]
-            ff_version = " ".join(ff_version.split()[:3])
-            previous = by_key["engines"]
-            by_key["engines"] = HealthResult(
-                "engines",
-                "Motores de procesamiento",
-                previous.status,
-                ff_version + (" · yt-dlp disponible" if previous.status == "ok" else ""),
-                previous.detail or "Ejecutable verificado localmente.",
-            )
-        except Exception as exc:  # noqa: BLE001 — subprocess/runtime boundary
-            by_key["engines"] = HealthResult(
-                "engines",
-                "Motores de procesamiento",
-                "error",
-                "Los archivos existen, pero no se pueden ejecutar",
-                str(exc),
-            )
+            broken = run_process([converter, "-hide_banner", "-version"], timeout=20).returncode
+        except (OSError, RuntimeError) as exc:
+            return "error", "ffmpeg está, pero no se puede ejecutar", str(exc)
+        if broken:
+            return "error", "ffmpeg está, pero no se puede ejecutar", f"Código {broken}."
+    return found
 
-    if cancelled():
-        return list(by_key.values())
+
+def _database(settings: Settings) -> Finding:
+    jobs = len(StateStore(settings).list("job"))
+    return "ok", f"{jobs} trabajos guardados", ""
+
+
+def _quota(settings: Settings) -> Finding:
+    from zoom2txt.ai_models import next_pacific_midnight
+    from zoom2txt.transcription import quota
+    from zoom2txt.workflow import LOCAL_ZONE
+
+    def hour(moment: float) -> str:
+        return datetime.fromtimestamp(moment, LOCAL_ZONE).strftime("%H:%M")
+
+    now = time.time()
+    store = StateStore(settings)
+    exhausted = quota.exhausted_models(store, now=now)
+    if quota.MODEL not in exhausted:
+        renewal = hour(next_pacific_midnight(now))
+        return "ok", "Disponible", f"Google la renueva cada día a las {renewal} (Lima)."
+    renewal = hour(quota.quota_resume_time(store, use_fallback=False, now=now))
+    spare = [model for model in quota.FALLBACK_MODELS if model not in exhausted]
+    if settings.transcribe_fallback and spare:
+        detail = f"Mientras tanto se usa {quota.model_name(spare[0])}."
+    elif settings.auto_resume_quota:
+        detail = "La cola sigue sola si dejas la app abierta."
+    else:
+        detail = "Pulsa «Continuar» cuando se renueve."
+    main = quota.model_name(quota.MODEL)
+    return "warning", f"{main} agotó la cuota de hoy; vuelve a las {renewal} (Lima)", detail
+
+
+# ── Por Internet ──────────────────────────────────────────────────
+def _blackboard(settings: Settings) -> Finding:
+    from zoom2txt.auth.credentials import get_blackboard_password
+    from zoom2txt.blackboard.client import BlackboardClient
+
+    if "blackboard" in credentials_status(settings):
+        return "warning", "Sin configurar", "Agrega tu campus en Ajustes → Cuentas."
+    if BB_COOKIES_FILE.is_file():
+        client = BlackboardClient(settings.blackboard_url, lambda _: None)
+        try:
+            if client.is_logged_in():
+                return "ok", "Sesión activa", ""
+        finally:
+            client.session.close()
+    if get_blackboard_password(settings.blackboard_url, settings.zoom_user):
+        return "ok", "La app inicia sesión sola cuando hace falta", ""
+    return "warning", "No hay una sesión activa", "La próxima búsqueda te pedirá iniciar sesión."
+
+
+def _gemini(settings: Settings) -> Finding:
+    from zoom2txt.google_errors import classify_error
+    from zoom2txt.transcription.quota import MODEL, model_name
+
+    key = config.load_gemini_api_key()
+    if not key:
+        return "error", "Falta tu clave de Gemini", "Agrégala en Ajustes → Asistente IA."
+    from google import genai
+
+    client = genai.Client(api_key=key, http_options={"api_version": "v1beta", "timeout": 30_000})
     try:
-        from zoom2txt.blackboard.client import BlackboardClient
+        client.models.get(model=MODEL)
+    except Exception as exc:  # noqa: BLE001 — cualquier fallo de Google se explica en la lista
+        kind = classify_error(exc).kind
+        if kind == "network":
+            return "warning", "No se pudo conectar con Google", "Revisa tu conexión a Internet."
+        if kind in ("overloaded", "rate_minute", "rate_day"):
+            return "warning", "Google está ocupado; no se pudo comprobar", redact(exc)[:300]
+        return "error", "Google rechazó la clave", redact(exc)[:300]
+    return "ok", f"Clave válida; {model_name(MODEL)} disponible", ""
 
-        if not BB_COOKIES_FILE.is_file():
-            by_key["blackboard"] = HealthResult(
-                "blackboard",
-                "Blackboard",
-                "warning",
-                "Todavía no hay una sesión guardada",
-                "La app abrirá el inicio institucional cuando busques.",
-            )
-        elif BlackboardClient(settings.blackboard_url, lambda _: None).is_logged_in():
-            by_key["blackboard"] = HealthResult(
-                "blackboard", "Blackboard", "ok", "Sesión institucional activa"
-            )
-        else:
-            by_key["blackboard"] = HealthResult(
-                "blackboard",
-                "Blackboard",
-                "warning",
-                "La sesión venció o Blackboard no respondió",
-                "Pulsa Buscar para iniciar sesión de nuevo.",
-            )
-    except Exception as exc:  # noqa: BLE001 — Blackboard client boundary
-        by_key["blackboard"] = HealthResult(
-            "blackboard",
-            "Blackboard",
-            "warning",
-            "No se pudo comprobar ahora",
-            str(exc),
-        )
 
-    if cancelled():
-        return list(by_key.values())
+# ── Todas, en el orden en que se muestran ─────────────────────────
+Check = Callable[[Settings], Finding]
+CHECKS: tuple[tuple[str, str, Check], ...] = (
+    ("accounts", "Datos de acceso", _accounts),
+    ("blackboard", "Blackboard", _blackboard),
+    ("gemini", "Clave de Gemini", _gemini),
+    ("gemini_quota", "Cuota de Gemini", _quota),
+    ("engines", "Herramientas", _engines_run),
+    ("videos", "Carpeta de videos", lambda settings: _folder(settings.videos_dir)),
+    ("transcripts", "Carpeta de textos", lambda settings: _folder(settings.transcripts_dir)),
+    ("materials", "Carpeta de material", lambda settings: _folder(settings.materials_dir)),
+    ("drive", "Carpeta de copia", lambda settings: _folder(Path(settings.drive_dir))),
+    ("disk", "Espacio en disco", _disk),
+    ("database", "Historial", _database),
+)
+# Lo que impide empezar una clase; se comprueba en un instante y sin red.
+BLOCKING: dict[str, Check] = {
+    "videos": lambda settings: _folder(settings.videos_dir),
+    "transcripts": lambda settings: _folder(settings.transcripts_dir),
+    "disk": _disk,
+    "engines": _engines,
+    "database": _database,
+}
+
+
+def _run(key: str, title: str, check: Check, settings: Settings, failed: str) -> HealthResult:
     try:
-        from zoom2txt.config import load_gemini_api_key
-        from zoom2txt.transcription.quota import MODEL
+        return HealthResult(key, title, *check(settings))
+    except Exception as exc:  # noqa: BLE001 — una comprobación rota no oculta a las demás
+        return HealthResult(key, title, failed, "No se pudo comprobar", redact(exc)[:300])
 
-        key = load_gemini_api_key()
-        if not key:
-            raise RuntimeError("Agrega tu clave en Ajustes → Asistente IA.")
-        from google import genai
 
-        client = genai.Client(api_key=key, http_options={"api_version": "v1beta", "timeout": 30_000})
-        info = client.models.get(model=MODEL)
-        by_key["youtube"] = HealthResult(
-            "youtube",
-            "Gemini Transcribe",
-            "ok",
-            "Clave válida y modelo de transcripción disponible",
-            str(getattr(info, "display_name", "") or MODEL),
-        )
-    except Exception as exc:  # noqa: BLE001 — API boundary
-        by_key["youtube"] = HealthResult(
-            "youtube",
-            "Gemini Transcribe",
-            "error",
-            "La clave de Gemini necesita atención",
-            redact(str(exc))[:300],
-        )
-
-    try:
-        from zoom2txt.ai_models import next_pacific_midnight
-        from zoom2txt.transcription import quota
-        from zoom2txt.workflow import LOCAL_ZONE
-
-        now = time.time()
-        store = StateStore(settings)
-        exhausted = quota.exhausted_models(store, now=now)
-        if quota.MODEL in exhausted:
-            resume_at = quota.quota_resume_time(store, use_fallback=False, now=now)
-            if resume_at <= now:
-                resume_at = next_pacific_midnight(now) + quota.QUOTA_RENEW_BUFFER_SECONDS
-            hhmm = datetime.fromtimestamp(resume_at, LOCAL_ZONE).strftime("%H:%M")
-            fallback_active = bool(getattr(settings, "transcribe_fallback", True))
-            next_fallback = (
-                next((m for m in quota.FALLBACK_MODELS if m not in exhausted), None)
-                if fallback_active
-                else None
-            )
-            auto_resume = bool(getattr(settings, "auto_resume_quota", True))
-            if next_fallback:
-                fb_label = quota.MODEL_LABELS.get(next_fallback, next_fallback)
-                detail = f"Mientras tanto se usa {fb_label}"
-            elif auto_resume:
-                detail = "La tanda se retoma sola si la app está abierta"
-            else:
-                detail = (
-                    "Reanudación automática desactivada; pulsa «Continuar pendientes» "
-                    "cuando se renueve"
-                )
-            model_name = quota.MODEL_LABELS.get(
-                quota.MODEL, quota.MODEL
-            )
-            by_key["gemini_quota"] = HealthResult(
-                "gemini_quota",
-                "Cuota de Gemini",
-                "warning",
-                f"{model_name} agotó la cuota de hoy · se renueva a las {hhmm} (Lima)",
-                detail,
-            )
-        else:
-            by_key["gemini_quota"] = HealthResult(
-                "gemini_quota",
-                "Cuota de Gemini",
-                "ok",
-                "Cuota diaria disponible",
-                "Cuota diaria de Google AI Studio; se renueva a medianoche del Pacífico (~03:00 de Lima)",
-            )
-    except Exception as exc:  # noqa: BLE001 — local quota state/import boundary
-        by_key["gemini_quota"] = HealthResult(
-            "gemini_quota",
-            "Cuota de Gemini",
-            "warning",
-            "No se pudo comprobar ahora",
-            redact(str(exc))[:300],
-        )
-
-    return [by_key[key] for key in HEALTH_ORDER if key in by_key]
+def full_health(settings: Settings) -> list[HealthResult]:
+    """Todas las comprobaciones, a la vez: tardan lo que tarde la más lenta."""
+    checks = [row for row in CHECKS if row[0] != "drive" or settings.drive_dir]
+    with ThreadPoolExecutor(len(checks)) as pool:
+        return list(pool.map(lambda row: _run(*row, settings, "warning"), checks))
 
 
 def pipeline_blockers(settings: Settings) -> list[HealthResult]:
-    required = {"accounts", "videos", "transcripts", "disk", "engines", "database"}
-    return [
-        result
-        for result in quick_health(settings)
-        if result.key in required and result.status == "error"
+    """Problemas de esta PC que harían fallar una descarga. Las cuentas se revisan aparte."""
+    titles = {key: title for key, title, _ in CHECKS}
+    results = [
+        _run(key, titles[key], check, settings, "error") for key, check in BLOCKING.items()
     ]
+    return [result for result in results if result.status == "error"]

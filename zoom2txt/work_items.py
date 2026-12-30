@@ -1,98 +1,94 @@
-"""Local continuation candidates shared by discovery and the Clases screen."""
+"""Las clases como entradas de la cola: pendientes del inventario y trabajos a medias."""
 
+from __future__ import annotations
+
+from collections.abc import Iterable
 from pathlib import Path
 
-from zoom2txt import config
-from zoom2txt.security import read_private_json
+from zoom2txt.config import credentials_status
 from zoom2txt.storage import StateStore
 from zoom2txt.workflow import WorkLedger
 
-
-def __getattr__(name: str):
-    if name == "DATA_DIR":
-        return config.DATA_DIR
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+_SETUP = {"blackboard": "tu cuenta de Blackboard", "gemini": "tu clave de Gemini"}
 
 
-def _data_dir() -> Path:
-    override = globals().get("DATA_DIR")
-    return Path(override) if override is not None else config.DATA_DIR
+def setup_notice(missing: list[str]) -> str:
+    """Lo que falta configurar, dicho en una frase."""
+    return f"Falta {' y '.join(_SETUP[name] for name in missing)}."
 
 
-def continuation_data(settings, key):
-    from zoom2txt.core.pipeline import has_partial_transcription
-
-    data_dir = _data_dir()
-    state = StateStore(settings)
-    job = state.get("job", key)
-    local = any(job.get(field) and Path(job[field]).is_file() for field in ("video", "txt"))
-    partial = has_partial_transcription(settings, key)
-    private_path = data_dir / "jobs" / state.namespace / (key + ".json")
-    private = {}
-    try:
-        if private_path.is_file():
-            loaded = read_private_json(private_path)
-            if isinstance(loaded, dict):
-                private = loaded
-    except (OSError, ValueError, RuntimeError):
-        private = {}
-    if not (local or partial or job.get("video_id") or private.get("upload_uri")):
-        return None
-    cookies = data_dir / "sessions" / state.namespace / (key + ".json")
-    return dict(
-        play_url=private.get("zoom_url", ""), cookies_file=str(cookies) if cookies.is_file() else ""
-    )
+def missing_setup(settings, items: Iterable[dict]) -> list[str]:
+    """Qué falta configurar para transcribir estas entradas. Un archivo propio o un enlace no
+    pasan por Blackboard."""
+    from_campus = any(item.get("meeting_id") for item in items)
+    return [name for name in credentials_status(settings) if name != "blackboard" or from_campus]
 
 
-def local_continuations(settings, ranges=(), *, course_id=None):
-    ledger = WorkLedger(settings)
-    result = []
-    for record in ledger.pending():
+def pending_items(settings, ranges=(), *, course_id: str | None = None) -> list[dict]:
+    """Clases del inventario guardado que faltan transcribir, por fecha.
+
+    ``ranges`` son pares de fechas ``AAAA-MM-DD``; sin ellos se incluye todo el ciclo."""
+    items = []
+    for record in WorkLedger(settings).pending():
+        day = record["start_time"][:10]
         if course_id is not None and record["course_id"] != course_id:
             continue
-        stamp = record["start_time"]
-        if ranges and not any(lo <= stamp[:10] <= hi for lo, hi in ranges):
+        if ranges and not any(start <= day <= end for start, end in ranges):
             continue
-        try:
-            data = continuation_data(settings, record["id"])
-        except (OSError, ValueError):
-            continue
-        if data is None:
-            continue
-        result.append(
-            dict(
-                course_id=record["course_id"],
-                course_name=record["course_name"],
-                meeting_id=record["meeting_id"],
-                job_key=record["id"],
-                name=record["name"],
-                start_time=stamp,
-                sort_key=stamp,
-                **data,
-            )
+        items.append(
+            {
+                "job_key": record["id"],
+                "name": record["name"],
+                "course_id": record["course_id"],
+                "course_name": record["course_name"],
+                "meeting_id": record["meeting_id"],
+                "start_time": record["start_time"],
+            }
         )
-    return result[: settings.batch_size]
+    return items
 
 
-def job_status(job):
-    if job.get("cleanup_pending"):
-        return "Eliminación pendiente"
-    if job.get("status") == "waiting_captions":
-        return "Texto en proceso"
-    if job.get("status") in ("done", "transcribed"):
-        return "TXT disponible"
-    if job.get("status") == "sync_pending":
-        return "Copia pendiente"
+def item_from_job(job: dict) -> dict:
+    """La entrada de la cola que retoma un trabajo del Historial."""
+    return {
+        "job_key": job["id"],
+        "name": job.get("display_name") or job.get("name") or "Clase",
+        **{
+            name: job[name]
+            for name in ("course_id", "course_name", "meeting_id", "source")
+            if job.get(name)
+        },
+    }
+
+
+def saved_on_disk(settings, store: StateStore, job: dict) -> bool:
+    """¿Hay algo ya hecho en esta PC (video, tramos o TXT) que se aproveche al continuar?"""
+    from zoom2txt.core.pipeline import has_partial_transcription
+
+    return any(
+        job.get(name) and Path(job[name]).is_file() for name in ("video", "txt")
+    ) or has_partial_transcription(settings, job.get("id", ""), store=store)
+
+
+# (texto, tono) de cada estado guardado; el tono es un color del tema.
+_STATUS = {
+    "done": ("TXT listo", "success"),
+    "transcribed": ("TXT listo", "success"),
+    "sync_pending": ("Copia pendiente", "warning"),
+    "verifying": ("Verificando el TXT", "info"),
+    "transcribing": ("Transcripción a medias", "info"),
+    "downloaded": ("Video en esta PC", "info"),
+    "downloading": ("Descarga a medias", "info"),
+}
+
+
+def job_status(job: dict) -> tuple[str, str]:
+    """Cómo se muestra un trabajo guardado: (texto, tono)."""
+    status = job.get("status")
+    if status in ("done", "transcribed", "sync_pending"):
+        return _STATUS[status]
+    if job.get("error"):
+        return "Por resolver", "error"
     if job.get("paused"):
-        return "En pausa"
-    if job.get("status") == "transcribing":
-        return "Tramos guardados"
-    if job.get("status") == "verifying":
-        return "Verificando TXT"
-    if job.get("video_id"):
-        return "Continuar transcripción"
-    if job.get("status") in ("uploading", "upload_unknown"):
-        return "Recuperar subida"
-    if job.get("video"):
-        return "Video en esta PC"
-    return "Por descargar"
+        return "En pausa", "warning"
+    return _STATUS.get(status, ("Por transcribir", "neutral"))

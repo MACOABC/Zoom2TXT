@@ -164,56 +164,6 @@ class WorkflowTests(unittest.TestCase):
             ledger.admit(str(n))
         self.assertEqual(WorkLedger(replace(self.s, zoom_user="other")).daily()["remaining"], 6)
 
-    @unittest.skip("Edición Gemini: flujo de YouTube no incluido (ver test_gemini_engine.py)")
-    def test_full_day_prevents_download_and_records_deferred(self):
-        ledger = WorkLedger(self.s)
-        for n in range(6):
-            ledger.admit(str(n))
-        with patch.object(pipeline, "descargar_zoom") as download:
-            with self.assertRaises(DailyLimitReached):
-                pipeline.run_pipeline(
-                    "https://zoom.us/rec/play/test",
-                    "",
-                    "Class",
-                    self.s,
-                    lambda _: None,
-                    lambda _: None,
-                    threading.Event(),
-                    job_key="seventh",
-                )
-        download.assert_not_called()
-        row = StateStore(self.s).get("job", "seventh")
-        self.assertEqual(row["status"], "daily_limit")
-        self.assertEqual(row["deferred_until"], ledger.daily()["next_day"])
-
-    @unittest.skip("Edición Gemini: flujo de YouTube no incluido (ver test_gemini_engine.py)")
-    def test_uploaded_job_continues_when_daily_limit_full(self):
-        ledger = WorkLedger(self.s)
-        for n in range(6):
-            ledger.admit(str(n))
-        ledger.store.put("job", "uploaded", video_id="12345678901", status="waiting_captions")
-        _, youtube = self._pipeline_stubs()
-        with (
-            patch.object(pipeline, "descargar_zoom") as download,
-            patch.object(pipeline, "subir_a_youtube") as upload,
-            patch.object(pipeline, "get_authenticated_service", return_value=youtube),
-            patch.object(pipeline, "descargar_subtitulos", return_value=None),
-        ):
-            result = pipeline.run_pipeline(
-                "https://zoom.us/rec/play/test",
-                "",
-                "Class",
-                self.s,
-                lambda _: None,
-                lambda _: None,
-                threading.Event(),
-                job_key="uploaded",
-            )
-        self.assertEqual(result, (None, "12345678901"))
-        download.assert_not_called()
-        upload.assert_not_called()
-        self.assertEqual(ledger.daily()["used"], 6)
-
     def seed(self, now=None):
         ledger = WorkLedger(self.s)
         ledger.remember_courses([{"id": "c", "name": "Curso largo / 753"}])

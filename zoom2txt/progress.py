@@ -1,8 +1,8 @@
 """Canal de avance que viaja junto al callback de log.
 
 Las funciones del pipeline reciben un ``log(texto)``. Para informar un avance
-real (porcentaje de descarga, bytes subidos, ronda de subtítulos) sin cambiar
-ninguna firma, el callback puede exponer además un método ``progress``::
+real (porcentaje de descarga, tramos transcritos) sin cambiar ninguna firma, el
+callback puede exponer además un método ``progress``::
 
     log = ProgressLog(emit_text, emit_progress)
     log("[*] Descargando…")
@@ -16,8 +16,8 @@ from __future__ import annotations
 from collections.abc import Callable
 
 STAGE_DOWNLOAD = 0
-STAGE_UPLOAD = 1
-STAGE_CAPTIONS = 2
+STAGE_AUDIO = 1
+STAGE_TRANSCRIBE = 2
 STAGE_VERIFY = 3
 
 

@@ -14,6 +14,7 @@ from PySide6.QtCore import (
     QRectF,
     QSize,
     Qt,
+    QThread,
     QTimer,
     Signal,
 )
@@ -34,6 +35,7 @@ from PySide6.QtWidgets import (
 from zoom2txt.gui import lucide, style
 
 # ── Iconos temáticos ──────────────────────────────────────────────
+ICON_GAP = 3  # a cada lado del icono de un botón con texto
 _themed: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 
@@ -50,8 +52,9 @@ def _apply_icon(widget, name: str, token: str, size: int) -> None:
     if isinstance(widget, QLabel):
         widget.setPixmap(lucide.pixmap(name, color, size))
     else:
-        widget.setIcon(lucide.icon(name, color, size))
-        widget.setIconSize(QSize(size, size))
+        gap = ICON_GAP if widget.text() else 0
+        widget.setIcon(lucide.icon(name, color, size, gap=gap))
+        widget.setIconSize(QSize(size + 2 * gap, size))
 
 
 style.on_theme_change(_retint_all)
@@ -276,13 +279,13 @@ class _StageHandle:
 
 
 class PipelineStepper(QWidget):
-    """Los cuatro pasos del flujo en una línea: descarga → subida → subtítulos →
+    """Los pasos de una clase en una línea: video → audio → transcripción →
     verificación. El paso activo late y puede mostrar un avance real (0-1)."""
 
     def __init__(self, stages: list[str], icons: list[str] | None = None, parent=None):
         super().__init__(parent)
         self._stages = list(stages)
-        self._icons = icons or ["download", "cloud-upload", "captions", "shield-check"]
+        self._icons = icons or ["download", "audio-lines", "captions", "shield-check"]
         self._states = ["pending"] * len(stages)
         self._progress: dict[int, float] = {}
         self._detail: dict[int, str] = {}
@@ -834,6 +837,7 @@ class ToastHost(QWidget):
     def __init__(self, window: QWidget):
         super().__init__(window)
         self._window = window
+        self.floor: QWidget | None = None  # los avisos aparecen por encima de este widget
         self._toasts: list[_Toast] = []
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, False)
         self._layout = QVBoxLayout(self)
@@ -876,9 +880,12 @@ class ToastHost(QWidget):
             return
         # Los textos se ajustan a varias líneas: la altura depende del ancho.
         height = max(self._layout.totalHeightForWidth(360), self._layout.sizeHint().height())
+        bottom = self._window.height()
+        if self.floor is not None and self.floor.isVisible():
+            bottom = self.floor.mapTo(self._window, QPoint(0, 0)).y()
         self.setGeometry(
             self._window.width() - 360 - 22,
-            max(8, self._window.height() - height - 22),
+            max(8, bottom - height - 14),
             360,
             height,
         )
@@ -975,43 +982,88 @@ def rounded_path(rect: QRectF, radius: float) -> QPainterPath:
 
 
 # ── Tablas ────────────────────────────────────────────────────────
-from PySide6.QtWidgets import QStyle, QStyledItemDelegate  # noqa: E402
+from collections.abc import Sequence  # noqa: E402
 
-_STATUS_TONES = (
-    ("success", ("txt verificado", "txt disponible", "correcto", "cantidad esperada lista", "revisado", "listo")),
-    ("error", ("acción necesaria", "error", "falló")),
-    (
-        "warning",
-        ("por resolver", "pendiente", "atención", "parcial", "recuperar", "incompleta", "sin aparecer",
-         "configura", "busca para", "en cola"),
-    ),
-    (
-        "info",
-        ("comprobando", "preparando", "texto en proceso", "verificando", "descargando", "subiendo",
-         "esperando", "continuar", "en espera", "iniciada", "subida", "semana en curso", "video en esta pc"),
-    ),
-)  # fmt: skip
+from PySide6.QtWidgets import (  # noqa: E402
+    QHeaderView,
+    QStyle,
+    QStyledItemDelegate,
+    QTableWidget,
+    QTableWidgetItem,
+)
+
+TONE_ROLE = Qt.ItemDataRole.UserRole + 1
 
 
-def status_tone(text: str) -> str:
-    """Tono de la pastilla para un texto de estado ('' = neutro)."""
-    low = str(text or "").casefold()
-    for tone, words in _STATUS_TONES:
-        if any(word in low for word in words):
-            return tone
-    return ""
+def data_table(
+    columns: Sequence[tuple[str, int]], *, status: int = -1, rows: int = 0, select: bool = False
+) -> QTableWidget:
+    """Tabla de solo lectura con el aspecto de la app.
+
+    Cada columna es (título, ancho); con ancho 0 ocupa lo que sobre. ``status`` es la columna
+    que se pinta como pastilla, ``rows`` las filas que siempre caben y ``select`` permite
+    elegir filas."""
+    table = QTableWidget(0, len(columns))
+    table.setHorizontalHeaderLabels([title for title, _ in columns])
+    header = table.horizontalHeader()
+    header.setHighlightSections(False)
+    header.setFixedHeight(style.HEADER_HEIGHT)
+    header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+    for index, (_, width) in enumerate(columns):
+        if width:
+            table.setColumnWidth(index, width)
+        else:
+            header.setSectionResizeMode(index, QHeaderView.ResizeMode.Stretch)
+    table.verticalHeader().hide()
+    table.verticalHeader().setDefaultSectionSize(style.ROW_HEIGHT)
+    table.verticalHeader().setMinimumSectionSize(style.ROW_HEIGHT)
+    table.setShowGrid(False)
+    table.setWordWrap(False)  # lo que no cabe se corta con «…» por letras, no por palabras
+    table.setMouseTracking(True)
+    table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+    table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+    table.setSelectionMode(
+        QTableWidget.SelectionMode.ExtendedSelection
+        if select
+        else QTableWidget.SelectionMode.NoSelection
+    )
+    if status >= 0:
+        table.setItemDelegateForColumn(status, StatusDelegate(table))
+    if rows:
+        table.setMinimumHeight(style.HEADER_HEIGHT + rows * style.ROW_HEIGHT + 2)
+    return table
+
+
+class SortItem(QTableWidgetItem):
+    """Celda que muestra un texto pero se ordena por ``key``."""
+
+    def __init__(self, text: str, key):
+        super().__init__(text)
+        self._key = key
+
+    def __lt__(self, other) -> bool:
+        if isinstance(other, SortItem):
+            return self._key < other._key
+        return super().__lt__(other)
+
+
+def status_item(text: str, tone: str, tooltip: str = "") -> QTableWidgetItem:
+    """Celda de estado: ``StatusDelegate`` la pinta con el color de ``tone``."""
+    item = QTableWidgetItem(text)
+    item.setData(TONE_ROLE, tone)
+    item.setToolTip(tooltip or text)
+    return item
 
 
 class StatusDelegate(QStyledItemDelegate):
-    """Pinta la celda de estado como una pastilla con punto de color. El texto,
-    el tooltip y los datos del ítem no cambian."""
+    """Pinta una celda de ``status_item`` como una pastilla con punto de color."""
 
     _TOKENS = {
         "success": ("SUCCESS", "SUCCESS_BG"),
         "warning": ("WARNING", "WARNING_BG"),
         "error": ("ERROR", "ERROR_BG"),
         "info": ("INFO", "INFO_BG"),
-        "": ("MUTED", "SURFACE_3"),
+        "neutral": ("MUTED", "SURFACE_3"),
     }
 
     def paint(self, painter, option, index) -> None:
@@ -1027,7 +1079,7 @@ class StatusDelegate(QStyledItemDelegate):
             painter.fillRect(option.rect, QColor(style.SURFACE_2))
         painter.setPen(QPen(QColor(style.BORDER), 1))
         painter.drawLine(option.rect.bottomLeft(), option.rect.bottomRight())
-        fg_token, bg_token = self._TOKENS[status_tone(text)]
+        fg_token, bg_token = self._TOKENS[index.data(TONE_ROLE)]
         fg, bg = getattr(style, fg_token), getattr(style, bg_token)
         font = _font(12, 650)
         metrics = QFontMetrics(font)
@@ -1050,6 +1102,29 @@ class StatusDelegate(QStyledItemDelegate):
             label,
         )
         painter.restore()
+
+
+# ── Diálogos ──────────────────────────────────────────────────────
+class WaitForWorkers:
+    """Para diálogos con hilos: al cerrarse esperan a que terminen, sin congelar la ventana.
+
+    Va antes de la clase de Qt: ``class MiDialogo(WaitForWorkers, QDialog)``."""
+
+    _closing_with: int | None = None
+
+    def done(self, result: int) -> None:
+        if self._closing_with is None:
+            self._closing_with = result
+            self._close_when_idle()
+
+    def _close_when_idle(self) -> None:
+        if any(worker.isRunning() for worker in self.findChildren(QThread)):
+            self.setEnabled(False)
+            QTimer.singleShot(50, self._close_when_idle)
+            return
+        result, self._closing_with = self._closing_with, None
+        self.setEnabled(True)
+        super().done(result)
 
 
 # ── Layout fluido ─────────────────────────────────────────────────

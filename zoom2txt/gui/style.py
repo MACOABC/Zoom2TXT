@@ -223,10 +223,17 @@ QFrame#healthSummary {{
     border: 1px solid {g["ACCENT_LINE"]};
     border-radius: {RADIUS}px;
 }}
-QFrame#activityDock {{
+QFrame#dock {{
     background-color: {g["SURFACE"]};
-    border: 1px solid {g["BORDER"]};
+    border: none; border-top: 1px solid {g["BORDER"]};
+}}
+QFrame#dropZone {{
+    background-color: {g["SURFACE_2"]};
+    border: 2px dashed {g["BORDER_HI"]};
     border-radius: {RADIUS}px;
+}}
+QFrame#dropZone[active="true"] {{
+    background-color: {g["ACCENT_SUBTLE"]}; border-color: {g["ACCENT"]};
 }}
 QFrame#divider {{ background-color: {g["BORDER"]}; border: none; max-height: 1px; min-height: 1px; }}
 QLabel#dockBadge {{
@@ -509,6 +516,7 @@ QTreeWidget::item:selected, QTreeView::item:selected, QListWidget::item:selected
     background-color: {g["ACCENT_SUBTLE"]}; color: {g["TEXT"]};
 }}
 QTreeView::branch {{ background: transparent; }}
+QListWidget#queue::item {{ padding: 0px; }}
 QListWidget#palette {{ background-color: transparent; }}
 QListWidget#palette::item {{ padding: 0px; border-radius: 9px; margin: 1px 0; }}
 
@@ -581,7 +589,7 @@ QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{ background: 
 QSplitter::handle {{ background: transparent; }}
 QSplitter::handle:horizontal {{ width: 10px; }}
 QSplitter::handle:vertical {{ height: 10px; }}
-QTabWidget::pane {{ border: 1px solid {g["BORDER"]}; border-radius: {RADIUS}px; top: -1px; background: {g["SURFACE"]}; }}
+QTabWidget::pane {{ border: none; border-top: 1px solid {g["BORDER"]}; top: -1px; }}
 QTabBar {{ background: transparent; }}
 QTabBar::tab {{
     background: transparent; color: {g["MUTED"]}; padding: 9px 16px; font-weight: 600;
@@ -598,20 +606,6 @@ QGroupBox::title {{ subcontrol-origin: margin; left: 12px; padding: 0 6px; color
 QDialogButtonBox QPushButton {{ min-width: 84px; }}
 QStatusBar {{ background: {g["BG"]}; }}
 """
-
-
-def configure_table(table) -> None:
-    """Ritmo compartido; no cambia edición, selección, datos ni señales."""
-    table.verticalHeader().setDefaultSectionSize(ROW_HEIGHT)
-    table.verticalHeader().setMinimumSectionSize(ROW_HEIGHT)
-    table.horizontalHeader().setFixedHeight(HEADER_HEIGHT)
-    table.horizontalHeader().setHighlightSections(False)
-    from PySide6.QtCore import Qt
-
-    table.horizontalHeader().setDefaultAlignment(
-        Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
-    )
-    table.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
 
 def apply_theme(app, mode: str = "dark") -> None:

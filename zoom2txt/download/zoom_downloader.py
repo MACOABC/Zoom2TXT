@@ -19,10 +19,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
-import stat
-import subprocess
 import sys
-import tempfile
 import time
 from collections.abc import Callable
 from http.cookiejar import Cookie
@@ -31,19 +28,14 @@ from urllib.parse import urljoin, urlparse
 
 import requests
 
-from zoom2txt import config
-from zoom2txt.housekeeping import _is_link_or_junction, private_session_cookies
+from zoom2txt.google_errors import is_network_error
+from zoom2txt.housekeeping import session_cookies
 from zoom2txt.processes import run_process
 from zoom2txt.progress import STAGE_DOWNLOAD, human_bytes, human_eta, report
 from zoom2txt.security import read_private_json, redact
 from zoom2txt.storage import file_ok, safe_name
 
 Log = Callable[[str], None]
-
-# En Windows, evita que cada subproceso abra una ventana de consola
-# cuando la app corre empaquetada sin consola (PyInstaller --windowed).
-_NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-
 
 _PROGRESS_PREFIX = "[z2t]"
 _PROGRESS_TEMPLATE = (
@@ -67,6 +59,14 @@ _MAX_RANGE_RESTARTS = 2
 
 class ZoomPlayerError(RuntimeError):
     """La descarga directa del reproductor nuevo no pudo completarse."""
+
+
+class ZoomDownloadError(RuntimeError):
+    """Zoom no entregó el video: el enlace, la contraseña o la sesión ya no sirven."""
+
+
+class ZoomUnreachable(ConnectionError):
+    """No hay conexión con Zoom. Lo descargado se conserva y se retoma después."""
 
 
 class _Interrupted(ConnectionError):
@@ -145,35 +145,6 @@ def parse_player_config(html: str) -> dict | None:
     if not api_domain or not play_info:
         return None
     return {"api_domain": api_domain, "play_info": play_info}
-
-
-def _private_temp_dir() -> Path:
-    """Devuelve y crea la carpeta temporal privada bajo DATA_DIR."""
-    base = Path(config.DATA_DIR)
-    base.mkdir(parents=True, exist_ok=True)
-    base_resolved = base.resolve(strict=True)
-    folder = base / "tmp"
-    try:
-        info = folder.lstat()
-    except FileNotFoundError:
-        try:
-            folder.mkdir(mode=0o700)
-        except FileExistsError:
-            pass
-        info = folder.lstat()
-    if not stat.S_ISDIR(info.st_mode) or _is_link_or_junction(folder, info):
-        raise RuntimeError(
-            "La carpeta temporal privada no es un directorio seguro dentro de DATA_DIR."
-        )
-    try:
-        resolved = folder.resolve(strict=True)
-    except OSError as exc:
-        raise RuntimeError(
-            "No se pudo verificar la carpeta temporal privada dentro de DATA_DIR."
-        ) from exc
-    if resolved != base_resolved / "tmp":
-        raise RuntimeError("La carpeta temporal privada apunta fuera de DATA_DIR.")
-    return folder
 
 
 def parse_netscape_cookies(text: str) -> list[dict]:
@@ -560,9 +531,8 @@ def _download_direct(zoom_url: str, destino: Path, log: Log, cookie_text: str, c
                     failure_mark = saved
                 retries += 1
                 if retries > _MAX_RETRIES:
-                    raise ZoomPlayerError(
-                        "La conexión con Zoom se cortó varias veces. Se conserva lo descargado; "
-                        "vuelve a continuar la clase para retomarla."
+                    raise ZoomUnreachable(
+                        "La conexión con Zoom se cortó varias veces. Se conserva lo descargado."
                     ) from exc
                 log(f"[i] Conexión interrumpida; retomando la descarga ({retries}/{_MAX_RETRIES})…")
                 wait = min(30, 2**retries)
@@ -596,6 +566,60 @@ def _last_error(stderr: str) -> str:
     return " ".join(text.split())[:220]
 
 
+_YTDLP_OFFLINE = re.compile(
+    r"getaddrinfo|name resolution|timed out|connection (?:aborted|reset|refused)"
+    r"|remote end closed|network is unreachable|failed to establish",
+    re.I,
+)
+OFFLINE = "No hay conexión con Zoom. La clase queda pendiente; lo descargado se conserva."
+
+
+def _download_with_ytdlp(
+    zoom_url: str, password: str, target: Path, log: Log, cookie_text: str, cancel
+) -> str:
+    """Descarga con yt-dlp. Devuelve "" si salió bien o el motivo del fallo."""
+    ytdlp = yt_dlp_path()
+    if not ytdlp:
+        return "falta yt-dlp junto al ejecutable de la app"
+    # yt-dlp daría por bueno un MP4 a medias que ya tuviera este nombre.
+    target.unlink(missing_ok=True)
+    command = [ytdlp, zoom_url, "-o", str(target)]
+    command += ["--newline", "--progress-template", "download:" + _PROGRESS_TEMPLATE]
+    last_report = 0.0
+
+    def on_line(line: str) -> None:
+        nonlocal last_report
+        parsed = parse_progress(line)
+        if parsed is None:
+            return
+        now = time.monotonic()
+        if now - last_report >= 0.2 or (parsed[0] is not None and parsed[0] >= 1.0):
+            last_report = now
+            report(log, STAGE_DOWNLOAD, parsed[0], parsed[1])
+
+    # Desde Blackboard autorizan las cookies; en un enlace público, la contraseña.
+    with session_cookies(cookie_text) as cookies:
+        if cookies is not None:
+            command += ["--cookies", str(cookies)]
+        if password:
+            command += ["--video-password", password]
+        result = run_process(command, cancel=cancel, timeout=6 * 3600, on_line=on_line)
+    if result.returncode == 0 and file_ok(target):
+        return ""
+    stderr = str(getattr(result, "stderr", "") or "")
+    reason = _last_error(stderr)
+    if _YTDLP_OFFLINE.search(reason):
+        raise ZoomUnreachable(OFFLINE)
+    return reason or "yt-dlp no entregó ningún video"
+
+
+def _saved_cookies(path: Path) -> str:
+    try:
+        return str(read_private_json(path)["netscape"])
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+        raise ZoomDownloadError("No se pudo leer la sesión de Zoom guardada para la clase.") from exc
+
+
 def descargar_zoom(
     zoom_url: str,
     password: str,
@@ -605,69 +629,33 @@ def descargar_zoom(
     cookies_file: Path | None = None,
     cancel=None,
 ) -> Path:
-    videos_dir.mkdir(parents=True, exist_ok=True)
-    destino = videos_dir / f"{safe_name(output_name, 150)}.mp4"
+    """Descarga el MP4 de una grabación y devuelve su ruta.
 
+    Sin conexión lanza ``ZoomUnreachable`` y conserva lo descargado; si Zoom no quiere
+    entregar el video lanza ``ZoomDownloadError`` con el motivo real."""
+    videos_dir.mkdir(parents=True, exist_ok=True)
+    target = videos_dir / f"{safe_name(output_name, 150)}.mp4"
     log(f"[*] Descargando clase de Zoom: {output_name}...")
     report(log, STAGE_DOWNLOAD, None, "Conectando con Zoom…")
-    cookie_text = ""
-    if cookies_file is not None:
-        cookie_text = str(read_private_json(cookies_file)["netscape"])
-
-    # 1) Reproductor nuevo de Zoom: descarga directa.
-    direct_reason = ""
+    cookie_text = _saved_cookies(cookies_file) if cookies_file is not None else ""
+    reasons = []
     if is_zoom_url(zoom_url):
         try:
-            _download_direct(zoom_url, destino, log, cookie_text, cancel)
-            if file_ok(destino):
-                log("[+] Descarga completada.")
-                return destino
-            direct_reason = "el archivo descargado quedó vacío"
-        except InterruptedError:
+            _download_direct(zoom_url, target, log, cookie_text, cancel)
+            log("[+] Descarga completada.")
+            return target
+        except (InterruptedError, ZoomUnreachable):
             raise
-        except Exception as exc:  # noqa: BLE001 — cualquier fallo aquí cede el paso a yt-dlp
-            direct_reason = redact(str(exc))[:240]
+        except Exception as exc:  # noqa: BLE001 — cualquier otro fallo cede el paso a yt-dlp
+            if is_network_error(exc) and not isinstance(exc, requests.exceptions.SSLError):
+                raise ZoomUnreachable(OFFLINE) from exc
+            reasons.append(redact(str(exc))[:240])
 
-    # 2) yt-dlp: reproductor clásico, enlaces con contraseña y otros casos.
-    ytdlp = yt_dlp_path()
-    if not ytdlp:
-        raise RuntimeError(
-            "No se encontró yt-dlp. Instálalo con «pip install yt-dlp» o "
-            "coloca yt-dlp.exe junto al ejecutable de Zoom2TXT."
-            + (f" Además, la descarga directa no fue posible: {direct_reason}" if direct_reason else "")
-        )
-    comando = [ytdlp, zoom_url, "-o", str(destino)]
-    # Solo cambia cómo yt-dlp informa el avance; la descarga es la de siempre.
-    comando += ["--newline", "--progress-template", "download:" + _PROGRESS_TEMPLATE]
-
-    last_report = [0.0]
-
-    def on_line(line: str) -> None:
-        parsed = parse_progress(line)
-        if parsed is None:
-            return
-        now = time.monotonic()
-        if now - last_report[0] >= 0.2 or (parsed[0] is not None and parsed[0] >= 1.0):
-            last_report[0] = now
-            report(log, STAGE_DOWNLOAD, parsed[0], parsed[1])
-
-    # Modo automático (Blackboard): la sesión autoriza vía cookies.
-    # Modo manual: enlace público de Zoom con contraseña.
-    with private_session_cookies(
-        Path(config.DATA_DIR), cookie_text, mkdtemp=tempfile.mkdtemp
-    ) as plain:
-        if plain is not None:
-            comando += ["--cookies", str(plain)]
-        if password:
-            comando += ["--video-password", password]
-        resultado = run_process(comando, cancel=cancel, timeout=6 * 3600, on_line=on_line)
-    if resultado.returncode != 0 or not file_ok(destino):
-        detail = _last_error(getattr(resultado, "stderr", ""))
-        reasons = [reason for reason in (direct_reason, detail) if reason]
-        raise RuntimeError(
-            "La descarga de Zoom falló. Verifica la URL de la grabación y "
-            "la contraseña (puedes cambiarla en Ajustes)."
-            + (" Detalle: " + " | ".join(reasons) if reasons else "")
-        )
-    log("[+] Descarga completada.")
-    return destino
+    reasons.append(_download_with_ytdlp(zoom_url, password, target, log, cookie_text, cancel))
+    if not reasons[-1]:
+        log("[+] Descarga completada.")
+        return target
+    raise ZoomDownloadError(
+        "La descarga de Zoom falló. Comprueba que el enlace abra en tu navegador y, si la "
+        "grabación pide contraseña, que sea la correcta. Detalle: " + " | ".join(reasons)
+    )

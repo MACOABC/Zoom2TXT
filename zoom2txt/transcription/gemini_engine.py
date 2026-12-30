@@ -22,7 +22,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from zoom2txt.progress import STAGE_CAPTIONS, STAGE_UPLOAD, report
+from zoom2txt.progress import STAGE_AUDIO, STAGE_TRANSCRIBE, report
 from zoom2txt.storage import atomic_write, safe_name
 from zoom2txt.transcription import timing
 from zoom2txt.transcription.audio import (
@@ -385,7 +385,7 @@ class ClassTranscription:
         return data if started or data.get("chunk_seconds") == self.chunk_seconds else {}
 
     def _plan(self) -> dict:
-        report(self.log, STAGE_UPLOAD, None, "Analizando el audio…")
+        report(self.log, STAGE_AUDIO, None, "Analizando el audio…")
         self.log("[*] Analizando el audio de la clase (silencios y duración)…")
         duration, silences, *rest = analyze_audio(self.media, self.cancel)
         quiet = rest[0] if rest else None
@@ -706,7 +706,7 @@ class ClassTranscription:
                 return None
             report(
                 self.log,
-                STAGE_CAPTIONS,
+                STAGE_TRANSCRIBE,
                 index / total,
                 f"Tramo {index + 1} de {total} · {_fmt(piece.start)}–{_fmt(piece.start + piece.duration)}",
             )
@@ -733,7 +733,7 @@ class ClassTranscription:
                 f"[+] Tramo {index + 1}/{total} listo · {entry['words']} palabras"
                 + (f" · {detail}." if detail else ".")
             )
-        report(self.log, STAGE_CAPTIONS, 1.0, f"{total} tramos listos")
+        report(self.log, STAGE_TRANSCRIBE, 1.0, f"{total} tramos listos")
         assembled = assemble_manifest(self.workspace, manifest, time_marks=self.time_marks)
         if assembled is None:
             raise RuntimeError("La caché de tramos quedó incompleta; vuelve a intentarlo.")

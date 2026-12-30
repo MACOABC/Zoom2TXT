@@ -1,44 +1,33 @@
 """Asistente de estudio: conversa con tus clases y materiales.
 
 Cada respuesta se ancla a las fuentes marcadas y cita con ``[n]`` el pasaje del
-que sale cada afirmación; un clic en la cita muestra el texto original. La
-inferencia corre en Gemini con la clave gratuita del propio estudiante (BYOK);
-en la PC solo se guarda y se busca el texto.
+que sale cada afirmación; un clic en la cita muestra el texto original. Las
+respuestas las escribe Gemini con la clave gratuita del propio estudiante; en la
+PC solo se guarda y se busca el texto.
 """
 
 from __future__ import annotations
 
 import html
-import os
-import re
 import time
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QKeyEvent
+from PySide6.QtCore import QEvent, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
-    QApplication,
-    QCheckBox,
     QComboBox,
     QDialog,
-    QDialogButtonBox,
     QFileDialog,
-    QFormLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
-    QLineEdit,
     QMenu,
     QMessageBox,
-    QPlainTextEdit,
     QProgressBar,
     QPushButton,
-    QScrollArea,
     QSizePolicy,
     QSplitter,
-    QTextBrowser,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -47,936 +36,47 @@ from PySide6.QtWidgets import (
 
 from zoom2txt import study
 from zoom2txt.ai_models import AUTO_MODEL, model_label
-from zoom2txt.config import (
-    AI_STUDIO_APIKEY_URL,
-    Settings,
-    load_gemini_api_key,
-    save_gemini_api_key,
-    stored_gemini_api_key,
+from zoom2txt.config import Settings, load_gemini_api_key
+from zoom2txt.documents import SUPPORTED_EXTENSIONS
+from zoom2txt.gui import files, lucide, style, widgets
+from zoom2txt.gui.chat import (
+    SOURCE_BADGES,
+    ChatInputEdit,
+    ChatTranscript,
+    MessageWidget,
+    SourcePeekDialog,
 )
-from zoom2txt.gui import lucide, style, widgets
+from zoom2txt.gui.command_palette import fold
+from zoom2txt.gui.gemini_key import KeyGuideDialog
+from zoom2txt.gui.study_dialogs import FlashcardsDialog, QuizDialog, StudySetupDialog
 from zoom2txt.gui.workers import (
-    GeminiConnectionTestWorker,
     ModelRefreshWorker,
     RagIngestFilesWorker,
     RagQueryWorker,
     RagSyncWorker,
     StudyWorker,
 )
-from zoom2txt.library import friendly_title
-from zoom2txt.rag_engine import FULL_CONTEXT_WORDS, RAGEngine, RAGResponse, infer_source_week
+from zoom2txt.library import NO_COURSE, friendly_title
+from zoom2txt.rag_engine import (
+    FULL_CONTEXT_WORDS,
+    RAGEngine,
+    RAGResponse,
+    infer_source_week,
+    ingest_file,
+)
+from zoom2txt.security import redact
 from zoom2txt.storage import StateStore, atomic_write
 
-# (etiqueta, ayuda, prompt) — se conserva para integraciones anteriores.
-QUICK_STUDY_PROMPTS: tuple[tuple[str, str, str], ...] = tuple(
-    (study.TOOLS[key].label, study.TOOLS[key].hint, study.TOOLS[key].prompt)
-    for key in study.QUICK_TOOL_KEYS
-)
 TOOL_ORDER = ("resumen", "guia", "flashcards", "quiz", "conceptos", "fechas")
-SOURCE_BADGES = {
-    "transcript": ("captions", "Clase"),
-    "pdf": ("file-text", "PDF"),
-    "pptx": ("layers", "PPTX"),
-    "docx": ("file-text", "DOCX"),
-    "txt": ("file-text", "TXT"),
-}
-MODE_LABELS = {
-    "full": ("Fuentes completas", "success"),
-    "retrieval": ("Fragmentos relevantes", "info"),
-    "sample": ("Muestra de todas las fuentes", "info"),
-    "general": ("Conocimiento general", "warning"),
-    "none": ("Sin fuentes", "warning"),
-}
-_CITE_INLINE = re.compile(r"\[(\d{1,3}(?:\s*[,\-–y]\s*\d{1,3})*)\]")
-_LEGACY_CITE = re.compile(r"\[([^\[\]|]+?\|[^\[\]]+?)\]")
-
-
-# ── Markdown → HTML (subconjunto que Qt sabe pintar) ──────────────
-def _inline(text: str, valid: set[int] | None) -> str:
-    escaped = html.escape(text, quote=False)
-    stash: list[str] = []
-
-    def keep(fragment: str) -> str:
-        stash.append(fragment)
-        return f"\x00{len(stash) - 1}\x00"
-
-    escaped = re.sub(
-        r"`([^`]+)`",
-        lambda m: keep(
-            f'<span style="font-family:{style.FONT_MONO}; font-size:12.5px; '
-            f'background-color:{style.SURFACE_3};">&nbsp;{m.group(1)}&nbsp;</span>'
-        ),
-        escaped,
-    )
-    escaped = re.sub(
-        r"\[([^\]]+)\]\((https?://[^\s)]+)\)",
-        lambda m: keep(f'<a href="{m.group(2)}" style="color:{style.LINK};">{m.group(1)}</a>'),
-        escaped,
-    )
-
-    def cite(match: re.Match) -> str:
-        numbers = [int(n) for n in re.findall(r"\d+", match.group(1))]
-        body = match.group(1)
-        if re.fullmatch(r"\d+\s*[\-–]\s*\d+", body.strip()) and 0 < numbers[1] - numbers[0] <= 12:
-            numbers = list(range(numbers[0], numbers[1] + 1))
-        if valid is None or not all(n in valid for n in numbers):
-            return match.group(0)
-        return keep(
-            "".join(
-                f'<a href="cite:{n}" style="color:{style.LINK}; background-color:{style.ACCENT_SUBTLE}; '
-                f'text-decoration:none; font-size:11px; font-weight:700;">&nbsp;{n}&nbsp;</a>'
-                + ("&#8201;" if i < len(numbers) - 1 else "")
-                for i, n in enumerate(numbers)
-            )
-        )
-
-    escaped = _CITE_INLINE.sub(cite, escaped)
-    escaped = _LEGACY_CITE.sub(
-        lambda m: keep(
-            f'<span style="color:{style.LINK}; background-color:{style.ACCENT_SUBTLE}; '
-            f'font-size:11.5px; font-weight:600;">&nbsp;{m.group(1)}&nbsp;</span>'
-        ),
-        escaped,
-    )
-    escaped = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", escaped)
-    escaped = re.sub(r"__(.+?)__", r"<b>\1</b>", escaped)
-    escaped = re.sub(r"(?<![\*\w])\*([^*\n]+?)\*(?![\*\w])", r"<i>\1</i>", escaped)
-    escaped = re.sub(r"(?<![_\w])_([^_\n]+?)_(?![_\w])", r"<i>\1</i>", escaped)
-    return re.sub(r"\x00(\d+)\x00", lambda m: stash[int(m.group(1))], escaped)
-
-
-def render_markdown_to_html(text: str, valid_citations: set[int] | None = None) -> str:
-    """Convierte el Markdown de una respuesta (títulos, listas, tablas, citas,
-    bloques de código) a HTML acorde al tema activo. ``valid_citations`` son los
-    números de fuente que deben convertirse en enlaces ``cite:n``."""
-    if not text:
-        return ""
-    lines = text.replace("\r\n", "\n").split("\n")
-    out: list[str] = []
-    paragraph: list[str] = []
-    list_stack: list[str] = []
-    index = 0
-
-    def flush_paragraph() -> None:
-        if paragraph:
-            out.append(
-                '<p style="margin:0 0 9px 0; line-height:150%;">'
-                + "<br>".join(_inline(line, valid_citations) for line in paragraph)
-                + "</p>"
-            )
-            paragraph.clear()
-
-    def close_lists(depth: int = 0) -> None:
-        while len(list_stack) > depth:
-            out.append(f"</{list_stack.pop()}>")
-
-    while index < len(lines):
-        raw = lines[index]
-        stripped = raw.strip()
-
-        if stripped.startswith("```"):
-            flush_paragraph()
-            close_lists()
-            block: list[str] = []
-            index += 1
-            while index < len(lines) and not lines[index].strip().startswith("```"):
-                block.append(lines[index])
-                index += 1
-            index += 1
-            code = html.escape("\n".join(block))
-            out.append(
-                f'<table width="100%" cellspacing="0" cellpadding="10" style="margin:6px 0 10px 0;">'
-                f'<tr><td style="background-color:{style.CONSOLE_BG}; border:1px solid {style.BORDER};">'
-                f'<pre style="margin:0; font-family:{style.FONT_MONO}; font-size:12.5px; '
-                f'color:{style.CONSOLE_FG};">{code}</pre></td></tr></table>'
-            )
-            continue
-
-        if (
-            "|" in stripped
-            and index + 1 < len(lines)
-            and re.fullmatch(r"\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?", lines[index + 1].strip())
-        ):
-            flush_paragraph()
-            close_lists()
-
-            def cells(row: str) -> list[str]:
-                return [c.strip() for c in row.strip().strip("|").split("|")]
-
-            header = cells(stripped)
-            index += 2
-            rows: list[list[str]] = []
-            while index < len(lines) and "|" in lines[index] and lines[index].strip():
-                rows.append(cells(lines[index]))
-                index += 1
-            border = f"border:1px solid {style.BORDER};"
-            table = [
-                '<table cellspacing="0" cellpadding="7" style="border-collapse:collapse; margin:6px 0 10px 0;">',
-                "<tr>"
-                + "".join(
-                    f'<th style="{border} background-color:{style.SURFACE_2}; font-weight:650; '
-                    f'text-align:left;">{_inline(cell, valid_citations)}</th>'
-                    for cell in header
-                )
-                + "</tr>",
-            ]
-            for row in rows:
-                table.append(
-                    "<tr>"
-                    + "".join(
-                        f'<td style="{border}">{_inline(cell, valid_citations)}</td>' for cell in row
-                    )
-                    + "</tr>"
-                )
-            table.append("</table>")
-            out.append("".join(table))
-            continue
-
-        if not stripped:
-            flush_paragraph()
-            close_lists()
-            index += 1
-            continue
-
-        heading = re.match(r"^(#{1,6})\s+(.+?)\s*#*$", stripped)
-        if heading:
-            flush_paragraph()
-            close_lists()
-            level = len(heading.group(1))
-            size = {1: 18, 2: 16.5, 3: 15}.get(level, 14)
-            out.append(
-                f'<p style="margin:12px 0 6px 0; font-size:{size}px; font-weight:700; '
-                f'color:{style.TEXT};">{_inline(heading.group(2), valid_citations)}</p>'
-            )
-            index += 1
-            continue
-
-        if re.fullmatch(r"(-{3,}|\*{3,}|_{3,})", stripped):
-            flush_paragraph()
-            close_lists()
-            out.append(
-                f'<table width="100%" cellspacing="0" cellpadding="0" style="margin:8px 0;"><tr>'
-                f'<td style="background-color:{style.BORDER}; font-size:1px;">&nbsp;</td></tr></table>'
-            )
-            index += 1
-            continue
-
-        if stripped.startswith(">"):
-            flush_paragraph()
-            close_lists()
-            quote: list[str] = []
-            while index < len(lines) and lines[index].strip().startswith(">"):
-                quote.append(lines[index].strip().lstrip(">").strip())
-                index += 1
-            out.append(
-                f'<table width="100%" cellspacing="0" cellpadding="8" style="margin:4px 0 10px 0;"><tr>'
-                f'<td width="3" style="background-color:{style.ACCENT};"></td>'
-                f'<td style="background-color:{style.SURFACE_2}; color:{style.MUTED};">'
-                + "<br>".join(_inline(line, valid_citations) for line in quote if line)
-                + "</td></tr></table>"
-            )
-            continue
-
-        bullet = re.match(r"^(\s*)([-*•+]|\d{1,3}[.)])\s+(.*)$", raw)
-        if bullet:
-            flush_paragraph()
-            depth = min(3, len(bullet.group(1).replace("\t", "    ")) // 2) + 1
-            kind = "ol" if bullet.group(2)[0].isdigit() else "ul"
-            close_lists(depth)
-            while len(list_stack) < depth:
-                out.append(
-                    f'<{kind} style="margin:2px 0 8px 0; -qt-list-indent:{len(list_stack) + 1};">'
-                )
-                list_stack.append(kind)
-            out.append(
-                f'<li style="margin-bottom:4px; line-height:145%;">'
-                f"{_inline(bullet.group(3), valid_citations)}</li>"
-            )
-            index += 1
-            continue
-
-        if list_stack and raw.startswith(("  ", "\t")):
-            # Continuación de un elemento de lista.
-            out.append(f"<br>{_inline(stripped, valid_citations)}")
-            index += 1
-            continue
-
-        close_lists()
-        paragraph.append(stripped)
-        index += 1
-
-    flush_paragraph()
-    close_lists()
-    return "\n".join(out)
-
-
-class ChatInputEdit(QPlainTextEdit):
-    """Entrada que envía con Enter, salta de línea con Mayús+Enter y crece
-    con el texto hasta seis líneas."""
-
-    def __init__(self, on_submit, parent=None):
-        super().__init__(parent)
-        self._on_submit = on_submit
-        self.setObjectName("composer")
-        self.setPlaceholderText("Pregunta sobre tus clases o materiales…")
-        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        self.textChanged.connect(self._fit)
-        self._fit()
-
-    def _fit(self) -> None:
-        # En QPlainTextEdit la «altura» del documento es su número de líneas visuales.
-        visual = max(2, min(6, int(self.document().size().height())))
-        self.setFixedHeight(self.fontMetrics().lineSpacing() * visual + 14)
-
-    def resizeEvent(self, event) -> None:
-        super().resizeEvent(event)
-        self._fit()
-
-    def keyPressEvent(self, event: QKeyEvent) -> None:
-        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-            if not (event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
-                event.accept()
-                self._on_submit()
-                return
-        super().keyPressEvent(event)
-
-
-class ApiKeyGuideDialog(QDialog):
-    """Guía paso a paso para obtener y configurar la GEMINI_API_KEY gratuita."""
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("Cómo conectar el Asistente IA (guía de 1 minuto)")
-        self.setMinimumWidth(560)
-
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(22, 20, 22, 18)
-        lay.setSpacing(12)
-
-        title = QLabel("Conecta tu Asistente IA en 1 minuto, sin costo")
-        title.setObjectName("h2")
-        title.setWordWrap(True)
-        lay.addWidget(title)
-
-        guide_browser = QTextBrowser()
-        guide_browser.setOpenExternalLinks(True)
-        guide_browser.setMinimumHeight(300)
-        guide_browser.setHtml(
-            f'<div style="color:{style.TEXT}; font-size:13.5px;">'
-            f'<p style="line-height:150%;">Zoom2TXT usa la capa gratuita de <b>Google AI Studio</b> con tu '
-            f"propia clave. No pide tarjeta y la IA corre en la nube, sin cargar tu PC.</p>"
-            f'<ol style="line-height:150%;">'
-            f'<li style="margin-bottom:8px;"><b>Abre Google AI Studio:</b> entra a '
-            f'<a href="{AI_STUDIO_APIKEY_URL}" style="color:{style.LINK};">{AI_STUDIO_APIKEY_URL}</a> '
-            f"con tu cuenta personal de Google. Los correos institucionales suelen tenerlo bloqueado.</li>"
-            f'<li style="margin-bottom:8px;"><b>Crea tu clave:</b> pulsa <b>«Create API key»</b> y, si es '
-            f"tu primera vez, acepta los términos y elige crearla en un proyecto nuevo.</li>"
-            f'<li style="margin-bottom:8px;"><b>Pégala en Zoom2TXT:</b> copia la clave, pégala en '
-            f"<b>Configuración de IA</b> y pulsa <b>«Probar conexión»</b>.</li>"
-            f'<li style="margin-bottom:8px;"><b>Pregunta:</b> tus transcripciones se indexan solas; añade '
-            f"PDF, diapositivas o Word desde <b>Fuentes</b>, marca qué incluir y escribe tu duda.</li>"
-            f"</ol>"
-            f'<p style="color:{style.MUTED}; font-size:12.5px; line-height:150%;"><b>Privacidad:</b> la clave se '
-            f"guarda cifrada solo en esta computadora y tus archivos se indexan en una base local. Al "
-            f"preguntar, los pasajes relevantes se envían a Google para generar la respuesta; en la capa "
-            f"gratuita Google puede usar ese contenido para mejorar sus productos.</p>"
-            f"</div>"
-        )
-        lay.addWidget(guide_browser)
-
-        btn_row = QHBoxLayout()
-        open_btn = widgets.button("Abrir Google AI Studio", "external-link", "primary")
-        open_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(AI_STUDIO_APIKEY_URL)))
-        close_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
-        close_box.button(QDialogButtonBox.StandardButton.Close).setText("Cerrar")
-        close_box.rejected.connect(self.reject)
-        btn_row.addWidget(open_btn)
-        btn_row.addStretch()
-        btn_row.addWidget(close_box)
-        lay.addLayout(btn_row)
-
-
-def _clear_quota_if_key_changed(settings: Settings, before: str, after: str) -> None:
-    if after and after != before:
-        try:
-            from zoom2txt.transcription import quota
-
-            quota.clear_exhausted(StateStore(settings))
-        except Exception:  # noqa: BLE001, S110 — limpiar cuota no debe impedir guardar
-            pass
-
-
-class ApiKeyConfigDialog(QDialog):
-    """Clave de Gemini, comprobación de conexión y preferencias de búsqueda."""
-
-    def __init__(self, settings: Settings, parent=None, engine: RAGEngine | None = None):
-        super().__init__(parent)
-        self.settings = settings
-        self.engine = engine
-        self.setWindowTitle("Configuración de IA")
-        self.setMinimumWidth(540)
-        self._test_worker: GeminiConnectionTestWorker | None = None
-        self._pending_done_result: int | None = None
-        self._connected_workers: set[int] = set()
-
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(22, 20, 22, 18)
-        lay.setSpacing(12)
-
-        title = QLabel("Configuración del Asistente IA")
-        title.setObjectName("h2")
-        lay.addWidget(title)
-
-        info = QLabel(
-            "Una sola clave gratuita de Google AI Studio sirve para todos los modelos. "
-            "No necesitas tarjeta y la inferencia corre en la nube, sin consumir tu PC."
-        )
-        info.setObjectName("muted")
-        info.setWordWrap(True)
-        lay.addWidget(info)
-
-        form = QFormLayout()
-        form.setSpacing(10)
-        stored_key = stored_gemini_api_key()
-        env_key = os.environ.get("GEMINI_API_KEY", "").strip()
-        self.key_edit = QLineEdit(stored_key)
-        self.key_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.key_edit.setPlaceholderText(
-            "Se usará GEMINI_API_KEY de este equipo (no se copia a disco)"
-            if not stored_key and env_key
-            else "Pega aquí tu clave de Google AI Studio"
-        )
-        form.addRow("GEMINI_API_KEY", self.key_edit)
-        self.semantic_chk = QCheckBox("Búsqueda semántica (embeddings) además de la búsqueda por palabras")
-        self.semantic_chk.setToolTip(
-            "Mejora la recuperación cuando preguntas con otras palabras que las del profesor. "
-            "Usa una pequeña parte de tu cuota gratuita de embeddings."
-        )
-        self.semantic_chk.setChecked(self.settings.use_semantic_embeddings)
-        form.addRow("", self.semantic_chk)
-        lay.addLayout(form)
-
-        btn_row = QHBoxLayout()
-        btn_row.setSpacing(8)
-        self.get_key_btn = widgets.button("Obtener clave gratis", "key-round", "secondary")
-        self.get_key_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(AI_STUDIO_APIKEY_URL)))
-        self.guide_btn = widgets.button("Ver guía", "circle-help", "ghost")
-        self.guide_btn.clicked.connect(lambda: ApiKeyGuideDialog(self).exec())
-        self.test_btn = widgets.button("Probar conexión", "zap", "secondary")
-        self.test_btn.clicked.connect(self._test_connection)
-        btn_row.addWidget(self.get_key_btn)
-        btn_row.addWidget(self.guide_btn)
-        btn_row.addStretch()
-        btn_row.addWidget(self.test_btn)
-        lay.addLayout(btn_row)
-
-        self.status = widgets.Banner("", "info")
-        self.status.hide()
-        self.status_lbl = self.status
-        lay.addWidget(self.status)
-
-        self.usage_lbl = QLabel("")
-        self.usage_lbl.setObjectName("faint")
-        self.usage_lbl.setWordWrap(True)
-        lay.addWidget(self.usage_lbl)
-        self._refresh_usage()
-
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
-        )
-        self._buttons = buttons
-        save = buttons.button(QDialogButtonBox.StandardButton.Save)
-        save.setText("Guardar")
-        save.setProperty("variant", "primary")
-        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Cancelar")
-        buttons.accepted.connect(self._save_and_accept)
-        buttons.rejected.connect(self.reject)
-        lay.addWidget(buttons)
-
-    def _refresh_usage(self) -> None:
-        if self.engine is None:
-            return
-        try:
-            exhausted = [model_label(m) for m in self.engine.router.exhausted_today()]
-            text = self.engine.router.usage_summary() + " (contador local de esta app)."
-            if exhausted:
-                text += " Sin cuota hasta mañana: " + ", ".join(exhausted) + "."
-            self.usage_lbl.setText(text)
-        except Exception:  # noqa: BLE001 — informativo
-            self.usage_lbl.setText("")
-
-    def _test_connection(self) -> None:
-        if self._test_worker and self._test_worker.isRunning():
-            return
-        key = self.key_edit.text().strip() or load_gemini_api_key()
-        if not key:
-            self.status.show_message("Ingresa una clave antes de probar.", "warning")
-            return
-        self.test_btn.setEnabled(False)
-        self.test_btn.setText("Probando…")
-        self.status.show_message("Conectando con Google AI Studio…", "info")
-        self._test_worker = GeminiConnectionTestWorker(key, self.settings.gemini_model, self)
-        self._test_worker.finished_test.connect(self._on_test_finished)
-        self._test_worker.start()
-
-    def _on_test_finished(self, ok: bool, message: str) -> None:
-        self.test_btn.setEnabled(True)
-        self.test_btn.setText("Probar conexión")
-        self.status.show_message(message, "success" if ok else "error")
-        self._refresh_usage()
-
-    def _save_and_accept(self) -> None:
-        tecleada = self.key_edit.text().strip()
-        anterior = stored_gemini_api_key()
-        anterior_efectiva = load_gemini_api_key()
-        if tecleada != anterior:
-            try:
-                save_gemini_api_key(tecleada)
-            except RuntimeError as exc:
-                self.status.show_message(str(exc), "error")
-                QMessageBox.warning(self, "No se pudo guardar la clave", str(exc))
-                return
-        nueva_efectiva = tecleada or load_gemini_api_key()
-        self.settings.gemini_api_key = nueva_efectiva
-        self.settings.use_semantic_embeddings = self.semantic_chk.isChecked()
-        self.settings.save()
-        _clear_quota_if_key_changed(self.settings, anterior_efectiva, nueva_efectiva)
-        self.accept()
-
-    def _running_test_workers(self) -> list[GeminiConnectionTestWorker]:
-        running: list[GeminiConnectionTestWorker] = []
-        seen: set[int] = set()
-        if self._test_worker is not None and self._test_worker.isRunning():
-            running.append(self._test_worker)
-            seen.add(id(self._test_worker))
-        for worker in self.findChildren(GeminiConnectionTestWorker):
-            if worker.isRunning() and id(worker) not in seen:
-                running.append(worker)
-                seen.add(id(worker))
-        return running
-
-    def done(self, result: int) -> None:
-        running = self._running_test_workers()
-        if running:
-            if self._pending_done_result is None:
-                self._pending_done_result = result
-            self.test_btn.setEnabled(False)
-            self.get_key_btn.setEnabled(False)
-            self.guide_btn.setEnabled(False)
-            self._buttons.setEnabled(False)
-            self.status.show_message("Terminando la prueba de la clave…", "info")
-            for worker in running:
-                if id(worker) not in self._connected_workers:
-                    self._connected_workers.add(id(worker))
-                    worker.finished.connect(self._finish_pending_done)
-            if not self._running_test_workers():
-                self._finish_pending_done()
-            return
-        self._pending_done_result = None
-        QDialog.done(self, result)
-
-    def _finish_pending_done(self) -> None:
-        if self._pending_done_result is None:
-            return
-        if self._running_test_workers():
-            return
-        result = self._pending_done_result
-        self._pending_done_result = None
-        self._connected_workers.clear()
-        QDialog.done(self, result)
-
-
-class SourcePeekDialog(QDialog):
-    """Muestra el pasaje exacto detrás de una cita y permite abrir la fuente."""
-
-    open_reader = Signal(dict)
-
-    def __init__(self, citation: dict, parent=None):
-        super().__init__(parent)
-        self.citation = citation
-        self.setWindowTitle("Fuente citada")
-        self.resize(640, 460)
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(22, 20, 22, 18)
-        lay.setSpacing(10)
-        head = QHBoxLayout()
-        head.setSpacing(12)
-        icon_name, kind = SOURCE_BADGES.get(citation.get("source_type", ""), ("file-text", "Fuente"))
-        head.addWidget(widgets.icon_badge(icon_name, "LINK", 38), 0, Qt.AlignmentFlag.AlignTop)
-        titles = QVBoxLayout()
-        titles.setSpacing(2)
-        title = QLabel(f"[{citation.get('n', '·')}] {citation.get('source_title', 'Fuente')}")
-        title.setObjectName("h2")
-        title.setWordWrap(True)
-        title.setTextFormat(Qt.TextFormat.PlainText)
-        meta = " · ".join(
-            x for x in (kind, citation.get("course_name", ""), citation.get("locator", "")) if x
-        )
-        sub = QLabel(meta)
-        sub.setObjectName("muted")
-        sub.setWordWrap(True)
-        titles.addWidget(title)
-        titles.addWidget(sub)
-        head.addLayout(titles, 1)
-        lay.addLayout(head)
-        body = QTextBrowser()
-        body.setObjectName("reader")
-        snippet = str(citation.get("snippet", "")).strip()
-        body.setPlainText(
-            (snippet + (" …" if len(snippet) >= 690 else ""))
-            or "El pasaje no se guardó con este mensaje. Abre la fuente para leerla completa."
-        )
-        lay.addWidget(body, 1)
-        row = QHBoxLayout()
-        note = QLabel(
-            "Inicio del pasaje entregado al modelo." if not citation.get("whole") else "Inicio de la fuente."
-        )
-        note.setObjectName("faint")
-        row.addWidget(note, 1)
-        open_btn = widgets.button("Abrir en el lector", "book-open", "primary")
-        open_btn.clicked.connect(self._open)
-        open_btn.setEnabled(bool(citation.get("path") or citation.get("source_id")))
-        close_btn = widgets.button("Cerrar", None, "secondary")
-        close_btn.clicked.connect(self.reject)
-        row.addWidget(close_btn)
-        row.addWidget(open_btn)
-        lay.addLayout(row)
-
-    def _open(self) -> None:
-        self.open_reader.emit(self.citation)
-        self.accept()
-
-
-class _AutoBrowser(QTextBrowser):
-    """QTextBrowser sin barras que ajusta su altura al contenido."""
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setOpenLinks(False)
-        self.setFrameShape(QFrame.Shape.NoFrame)
-        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.document().setDocumentMargin(0)
-        self.document().documentLayout().documentSizeChanged.connect(self._fit)
-        self.setMinimumWidth(80)
-
-    def _fit(self, *_args) -> None:
-        self.setFixedHeight(max(20, int(self.document().size().height()) + 2))
-
-    def resizeEvent(self, event) -> None:
-        super().resizeEvent(event)
-        self.document().setTextWidth(self.viewport().width())
-        self._fit()
-
-    def wheelEvent(self, event) -> None:
-        event.ignore()  # el desplazamiento pertenece a la conversación
-
-
-class _MessageWidget(QFrame):
-    cite_clicked = Signal(int)
-    copy_requested = Signal(str)
-
-    def __init__(self, role: str, parent=None):
-        super().__init__(parent)
-        self.role = role
-        self.setObjectName("plain")
-        self._markdown = ""
-        self._citations: list[dict] = []
-        self._html = ""
-        outer = QHBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(12)
-        if role == "user":
-            outer.addStretch(1)
-            self.bubble = QFrame()
-            self.bubble.setObjectName("userBubble")
-            bubble_lay = QVBoxLayout(self.bubble)
-            bubble_lay.setContentsMargins(14, 10, 14, 10)
-            self.text = QLabel("")
-            self.text.setWordWrap(True)
-            self.text.setTextFormat(Qt.TextFormat.PlainText)
-            self.text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            bubble_lay.addWidget(self.text)
-            outer.addWidget(self.bubble, 5)
-            self._restyle()
-            style.on_theme_change(self._restyle)
-            return
-        outer.addWidget(widgets.icon_badge("sparkles", "LINK", 30), 0, Qt.AlignmentFlag.AlignTop)
-        column = QVBoxLayout()
-        column.setSpacing(6)
-        header = QHBoxLayout()
-        header.setSpacing(8)
-        name = QLabel("Asistente")
-        name.setObjectName("h3")
-        header.addWidget(name)
-        self.model_chip = widgets.chip("")
-        self.model_chip.hide()
-        self.mode_chip = widgets.chip("")
-        self.mode_chip.hide()
-        self.note_chip = widgets.chip("", "warning")
-        self.note_chip.hide()
-        header.addWidget(self.model_chip)
-        header.addWidget(self.mode_chip)
-        header.addWidget(self.note_chip)
-        header.addStretch()
-        column.addLayout(header)
-        self.body = _AutoBrowser()
-        self.body.anchorClicked.connect(self._on_anchor)
-        column.addWidget(self.body)
-        self.sources_host = QWidget()
-        self.sources_flow = widgets.FlowLayout(self.sources_host, 6)
-        self.sources_host.hide()
-        column.addWidget(self.sources_host)
-        self.actions = QHBoxLayout()
-        self.actions.setSpacing(2)
-        self.copy_btn = widgets.icon_button("copy", "Copiar respuesta", "FAINT", 15)
-        self.copy_btn.clicked.connect(lambda: self.copy_requested.emit(self._markdown))
-        self.usage = QLabel("")
-        self.usage.setObjectName("faint")
-        self.actions.addWidget(self.copy_btn)
-        self.actions.addWidget(self.usage)
-        self.actions.addStretch()
-        self.actions_host = QWidget()
-        self.actions_host.setLayout(self.actions)
-        self.actions_host.hide()
-        column.addWidget(self.actions_host)
-        outer.addLayout(column, 1)
-        style.on_theme_change(self._rerender)
-
-    def _restyle(self) -> None:
-        self.bubble.setStyleSheet(
-            f"QFrame#userBubble {{ background-color: {style.USER_BUBBLE}; border: 1px solid "
-            f"{style.BORDER}; border-radius: 14px; }}"
-        )
-
-    def _on_anchor(self, url: QUrl) -> None:
-        if url.scheme() == "cite":
-            try:
-                self.cite_clicked.emit(int(url.path() or url.toString().split(":", 1)[1]))
-            except (ValueError, IndexError):
-                pass
-        elif url.scheme() in ("http", "https"):
-            QDesktopServices.openUrl(url)
-
-    def set_user_text(self, text: str) -> None:
-        self._markdown = text
-        self.text.setText(text)
-        self._html = "<p>" + html.escape(text) + "</p>"
-
-    def set_markdown(self, markdown: str, citations: list[dict] | None = None, streaming: bool = False) -> None:
-        self._markdown = markdown
-        if citations is not None:
-            self._citations = citations
-        self._rerender(streaming)
-
-    def _rerender(self, streaming: bool = False) -> None:
-        if self.role == "user":
-            return
-        valid = {int(c["n"]) for c in self._citations if c.get("n")} if self._citations else None
-        if streaming:
-            valid = None
-        body = render_markdown_to_html(self._markdown, valid)
-        if streaming:
-            body += f'<span style="color:{style.LINK};">▍</span>'
-        self._html = body
-        self.body.setHtml(
-            f'<div style="color:{style.TEXT}; font-size:14px;">{body or "&nbsp;"}</div>'
-        )
-
-    def set_meta(
-        self, model: str = "", mode: str = "", note: str = "", usage: str = "", finished: bool = True
-    ) -> None:
-        if self.role == "user":
-            return
-        self.model_chip.setText(model_label(model) if model.startswith("gemini") else model)
-        self.model_chip.setVisible(bool(model))
-        label, tone = MODE_LABELS.get(mode, ("", ""))
-        self.mode_chip.setText(label)
-        widgets.set_tone(self.mode_chip, tone)
-        self.mode_chip.setVisible(bool(label))
-        self.note_chip.setText(note)
-        self.note_chip.setVisible(bool(note))
-        self.usage.setText(usage)
-        self.actions_host.setVisible(finished)
-
-    def set_sources(self, citations: list[dict]) -> None:
-        if self.role == "user":
-            return
-        self._citations = citations
-        while self.sources_flow.count():
-            item = self.sources_flow.takeAt(0)
-            if item.widget() is not None:
-                item.widget().hide()
-                item.widget().deleteLater()
-        numbered = [c for c in citations if c.get("n")]
-        for citation in numbered[:14]:
-            title = str(citation.get("source_title", "Fuente"))
-            short = friendly_title(title, is_class=citation.get("source_type") == "transcript")
-            short = short if len(short) <= 34 else short[:32] + "…"
-            where = citation.get("locator", "")
-            chip = QPushButton(f"{citation['n']} · {short}" + (f" · {where}" if where and len(where) < 18 else ""))
-            chip.setProperty("variant", "chip")
-            chip.setCursor(Qt.CursorShape.PointingHandCursor)
-            chip.setToolTip(f"{title}\n{citation.get('course_name', '')}\n{where}".strip())
-            chip.clicked.connect(lambda _=False, n=int(citation["n"]): self.cite_clicked.emit(n))
-            self.sources_flow.addWidget(chip)
-            chip.show()
-        self.sources_host.setVisible(bool(numbered))
-
-    def citation(self, number: int) -> dict | None:
-        return next((c for c in self._citations if c.get("n") == number), None)
-
-    def html(self) -> str:
-        return self._html
-
-    def markdown(self) -> str:
-        return self._markdown
-
-
-class ChatTranscript(QScrollArea):
-    """Conversación: lista vertical de mensajes con desplazamiento que sigue al
-    texto mientras se genera."""
-
-    cite_clicked = Signal(object, int)
-    suggestion_clicked = Signal(str)
-    link_clicked = Signal(str)
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setWidgetResizable(True)
-        self.setFrameShape(QFrame.Shape.NoFrame)
-        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self._host = QWidget()
-        self._host.setObjectName("plain")
-        self._layout = QVBoxLayout(self._host)
-        self._layout.setContentsMargins(4, 6, 10, 6)
-        self._layout.setSpacing(18)
-        self._layout.addStretch()
-        self.setWidget(self._host)
-        self._messages: list[_MessageWidget] = []
-        self._welcome: QWidget | None = None
-        self._welcome_html = ""
-        self._pinned = True
-        self.verticalScrollBar().rangeChanged.connect(self._follow)
-        self.verticalScrollBar().valueChanged.connect(self._track)
-        self.setMinimumHeight(200)
-
-    def _track(self, value: int) -> None:
-        bar = self.verticalScrollBar()
-        self._pinned = value >= bar.maximum() - 60
-
-    def _follow(self, _minimum: int, maximum: int) -> None:
-        if self._pinned:
-            self.verticalScrollBar().setValue(maximum)
-
-    def scroll_to_end(self) -> None:
-        self._pinned = True
-        QTimer.singleShot(0, lambda: self.verticalScrollBar().setValue(self.verticalScrollBar().maximum()))
-
-    def clear(self) -> None:
-        for widget in [*self._messages, self._welcome]:
-            if widget is not None:
-                self._layout.removeWidget(widget)
-                widget.hide()
-                widget.deleteLater()
-        self._messages = []
-        self._welcome = None
-        self._welcome_html = ""
-
-    def show_welcome(self, title: str, body_html: str, suggestions: list[str], tone_note: tuple[str, str] | None) -> None:
-        self.clear()
-        box = QWidget()
-        box.setObjectName("plain")
-        row = QHBoxLayout(box)
-        row.setContentsMargins(12, 26, 12, 10)
-        column = QWidget()
-        column.setObjectName("plain")
-        column.setMaximumWidth(640)
-        row.addStretch(1)
-        row.addWidget(column, 20)
-        row.addStretch(1)
-        lay = QVBoxLayout(column)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(10)
-        lay.addWidget(widgets.icon_badge("sparkles", "LINK", 48), 0, Qt.AlignmentFlag.AlignHCenter)
-        head = QLabel(title)
-        head.setObjectName("h1")
-        head.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        head.setWordWrap(True)
-        lay.addWidget(head)
-        body = QLabel(body_html)
-        body.setTextFormat(Qt.TextFormat.RichText)
-        body.setObjectName("muted")
-        body.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        body.setWordWrap(True)
-        body.setOpenExternalLinks(False)
-        body.linkActivated.connect(self.link_clicked.emit)
-        lay.addWidget(body)
-        if tone_note:
-            banner = widgets.Banner(tone_note[1], tone_note[0])
-            banner.label.setTextFormat(Qt.TextFormat.PlainText)
-            lay.addWidget(banner)
-        if suggestions:
-            lay.addSpacing(6)
-            for suggestion in suggestions:
-                chip = QPushButton(suggestion)
-                chip.setProperty("variant", "secondary")
-                chip.setCursor(Qt.CursorShape.PointingHandCursor)
-                chip.setStyleSheet("text-align: left; padding: 9px 14px;")
-                widgets.set_icon(chip, "message-square", "FAINT", 15)
-                chip.clicked.connect(lambda _=False, s=suggestion: self.suggestion_clicked.emit(s))
-                lay.addWidget(chip)
-        self._welcome = box
-        self._welcome_html = f"<h3>{html.escape(title)}</h3>{body_html}" + (
-            f"<p>{html.escape(tone_note[1])}</p>" if tone_note else ""
-        )
-        self._layout.insertWidget(0, box)
-        box.show()
-        self._pinned = False
-        QTimer.singleShot(0, lambda: self.verticalScrollBar().setValue(0))
-
-    def _drop_welcome(self) -> None:
-        if self._welcome is not None:
-            self._layout.removeWidget(self._welcome)
-            self._welcome.hide()
-            self._welcome.deleteLater()
-            self._welcome = None
-            self._welcome_html = ""
-
-    def add_message(self, role: str) -> _MessageWidget:
-        if self._welcome is not None:
-            self._pinned = True
-        self._drop_welcome()
-        widget = _MessageWidget(role)
-        widget.cite_clicked.connect(lambda n, w=widget: self.cite_clicked.emit(w, n))
-        widget.copy_requested.connect(lambda text: QApplication.clipboard().setText(text))
-        self._layout.insertWidget(self._layout.count() - 1, widget)
-        widget.show()
-        self._messages.append(widget)
-        return widget
-
-    def remove_message(self, widget: _MessageWidget | None) -> None:
-        if widget is not None and widget in self._messages:
-            self._messages.remove(widget)
-            self._layout.removeWidget(widget)
-            widget.hide()
-            widget.deleteLater()
-
-    def messages(self) -> list[_MessageWidget]:
-        return list(self._messages)
-
-    def toHtml(self) -> str:
-        return self._welcome_html + "\n".join(
-            f'<div class="{m.role}">{m.html()}</div>' for m in self._messages
-        )
-
-    def toPlainText(self) -> str:
-        return "\n\n".join(m.markdown() for m in self._messages)
+DAILY_WAIT = 1800  # con una espera de media hora o más se agotó la cuota del día
+CITED_WORDS = 8  # del comienzo del pasaje: bastan para encontrarlo en la fuente
 
 
 class AssistantView(QWidget):
-    """Panel del Asistente de Estudio (fuentes · conversación · herramientas)."""
+    """Fuentes a la izquierda, conversación a la derecha y herramientas de estudio."""
+
+    read_requested = Signal(str, str, str, object)  # (ruta, título, búsqueda, fuente)
+    settings_requested = Signal(str)  # pestaña de Ajustes
 
     def __init__(self, settings: Settings, parent=None):
         super().__init__(parent)
@@ -987,20 +87,23 @@ class AssistantView(QWidget):
         self.sync_worker: RagSyncWorker | None = None
         self.ingest_worker: RagIngestFilesWorker | None = None
         self.query_worker: RagQueryWorker | None = None
-        self.test_worker: GeminiConnectionTestWorker | None = None
         self.study_worker: StudyWorker | None = None
         self.models_worker: ModelRefreshWorker | None = None
         self.demo_responder: Callable[[str, list[int]], RAGResponse] | None = None
         self.demo_study: Callable[[str, int], study.StudyResult] | None = None
 
-        self._initial_sync_done = False
         self._updating_tree = False
-        self._current_session_id: int | None = None
-        self._session_choice: dict[str, int] = {}
+        self._auto_hidden = False  # las fuentes se ocultaron solas por falta de ancho
+        self._compact: bool | None = None
+        # La conversación abierta; None = una nueva, que se guarda con su primera respuesta.
+        self._session_id: int | None = None
+        self._session_choice: dict[tuple[str | None, bool], int | None] = {}
+        self._asked_in: tuple[str | None, bool, str, int | None] | None = None
+        self._ingest_started = 0.0
         self._countdown_remaining = 0
         self._pending_question = ""
-        self._pending_user: _MessageWidget | None = None
-        self._pending_reply: _MessageWidget | None = None
+        self._pending_user: MessageWidget | None = None
+        self._pending_reply: MessageWidget | None = None
         self._stream_text = ""
         self._sources_cache: list[dict] = []
 
@@ -1012,6 +115,7 @@ class AssistantView(QWidget):
         self._stream_timer.setSingleShot(True)
         self._stream_timer.timeout.connect(self._paint_stream)
 
+        self.setAcceptDrops(True)
         self._build_ui()
 
     # ── Construcción ──────────────────────────────────────────────
@@ -1050,50 +154,28 @@ class AssistantView(QWidget):
             "Añadir", "plus", "secondary", "Añade archivos o vuelve a leer tus carpetas."
         )
         self.materials_menu = QMenu(self)
-        self.materials_menu.addAction(
-            "Añadir archivos (PDF, PPTX, Word, TXT)…", self._on_sync_or_add_materials
-        )
-        self.materials_menu.addAction("Buscar clases y materiales nuevos ahora", self.sync_transcripts)
+        self.materials_menu.addAction("Añadir archivos…", self._choose_files)
+        self.materials_menu.addAction("Volver a leer mis carpetas", self.sync_transcripts)
         self.materials_menu.addSeparator()
-        self.materials_menu.addAction("Abrir carpeta de materiales", self._open_materials_folder)
+        self.materials_menu.addAction(
+            "Abrir carpeta de materiales", lambda: files.open_folder(self.settings.materials_dir)
+        )
         self.materials_menu_btn.setMenu(self.materials_menu)
 
-        self.api_status_btn = widgets.button("Configuración IA", "settings", "secondary")
-        self.api_status_btn.clicked.connect(self._open_api_settings_dialog)
+        self.connect_btn = widgets.button(
+            "Conectar IA", "key-round", "primary", "Agrega tu clave gratuita de Google AI Studio."
+        )
+        self.connect_btn.clicked.connect(lambda: self.settings_requested.emit("accounts"))
+        self.preferences_btn = widgets.icon_button("settings", "Ajustes del asistente")
+        self.preferences_btn.clicked.connect(lambda: self.settings_requested.emit("assistant"))
 
         scope_lay.addWidget(self.sources_toggle_btn)
         scope_lay.addWidget(self.course_combo, 1)
         scope_lay.addWidget(self.all_courses_btn)
         scope_lay.addWidget(self.materials_menu_btn)
-        scope_lay.addWidget(self.api_status_btn)
+        scope_lay.addWidget(self.connect_btn)
+        scope_lay.addWidget(self.preferences_btn)
         outer.addWidget(scope_card)
-
-        # Controles heredados (se conservan, ocultos, para integraciones y pruebas)
-        self.sync_btn = QPushButton("Sincronizar / Añadir Materiales", self)
-        self.sync_btn.clicked.connect(self._on_sync_or_add_materials)
-        self.sync_btn.hide()
-        self.rescan_btn = QPushButton("Re-escanear TXT", self)
-        self.rescan_btn.clicked.connect(self.sync_transcripts)
-        self.rescan_btn.hide()
-        self.api_key_edit = QLineEdit(stored_gemini_api_key(), self)
-        self.api_key_edit.hide()
-        self.api_key_edit.editingFinished.connect(self._save_inline_api_key)
-        self.test_api_btn = QPushButton("Probar conexión", self)
-        self.test_api_btn.clicked.connect(self._test_api_connection)
-        self.test_api_btn.hide()
-        self.semantic_chk = QCheckBox("Embeddings", self)
-        self.semantic_chk.setChecked(self.settings.use_semantic_embeddings)
-        self.semantic_chk.toggled.connect(self._on_semantic_toggled)
-        self.semantic_chk.hide()
-        self.get_key_btn = QPushButton("Obtener clave gratis", self)
-        self.get_key_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(AI_STUDIO_APIKEY_URL)))
-        self.get_key_btn.hide()
-        self.guide_btn = QPushButton("Cómo configurar", self)
-        self.guide_btn.clicked.connect(self._show_api_guide)
-        self.guide_btn.hide()
-        self.open_folder_btn = QPushButton("Abrir carpeta de materiales", self)
-        self.open_folder_btn.clicked.connect(self._open_materials_folder)
-        self.open_folder_btn.hide()
 
         self.progress_bar = QProgressBar()
         self.progress_bar.setProperty("thin", "true")
@@ -1195,8 +277,8 @@ class AssistantView(QWidget):
         self.new_chat_btn.clicked.connect(self._new_chat)
         self.export_btn = widgets.icon_button("download", "Exportar conversación (Markdown o texto)")
         self.export_btn.clicked.connect(self._export_chat)
-        self.clear_btn = widgets.icon_button("trash-2", "Vaciar esta conversación")
-        self.clear_btn.clicked.connect(self._clear_chat)
+        self.clear_btn = widgets.icon_button("trash-2", "Eliminar esta conversación")
+        self.clear_btn.clicked.connect(self._delete_session)
         for btn in (self.sessions_btn, self.new_chat_btn, self.export_btn, self.clear_btn):
             chat_header.addWidget(btn)
         chat_lay.addLayout(chat_header)
@@ -1301,10 +383,7 @@ class AssistantView(QWidget):
         style.on_theme_change(self._on_theme_changed)
 
     def eventFilter(self, watched, event) -> bool:
-        if watched is getattr(self, "input_edit", None) and event.type() in (
-            QEvent.Type.FocusIn,
-            QEvent.Type.FocusOut,
-        ):
+        if event.type() in (QEvent.Type.FocusIn, QEvent.Type.FocusOut):  # el cuadro para escribir
             self.composer.setProperty("focused", "true" if event.type() == QEvent.Type.FocusIn else "false")
             widgets.repolish(self.composer)
         return super().eventFilter(watched, event)
@@ -1312,19 +391,18 @@ class AssistantView(QWidget):
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         narrow = self.width() < 720
-        if narrow and self.sources_toggle_btn.isChecked() and not getattr(self, "_auto_hidden", False):
+        if narrow and self.sources_toggle_btn.isChecked() and not self._auto_hidden:
             self._auto_hidden = True
             self.sources_toggle_btn.setChecked(False)
-        elif not narrow and getattr(self, "_auto_hidden", False):
+        elif not narrow and self._auto_hidden:
             self._auto_hidden = False
             self.sources_toggle_btn.setChecked(True)
-        if narrow != getattr(self, "_compact", None):
+        if narrow != self._compact:
             # En ventanas angostas las etiquetas largas se acortan para no desbordar.
             self._compact = narrow
             self.all_courses_btn.setText("Todos" if narrow else "Todos los cursos")
             self.materials_menu_btn.setText("" if narrow else "Añadir")
             self.model_combo.setMinimumWidth(118 if narrow else 150)
-            self._update_api_status_btn()
             self._sync_grounding_label()
 
     def _toggle_sources_panel(self, visible: bool) -> None:
@@ -1335,65 +413,58 @@ class AssistantView(QWidget):
             return  # al volver a la pestaña, refresh() repinta todo con el tema vigente
         if not self.chat_view.messages():
             self._render_messages([])
-        if not self.is_busy_generating():
+        if not self.generating():
             self._reload_sources_tree()
 
     def _fill_models(self) -> None:
-        current = self.settings.gemini_model or AUTO_MODEL
         self.model_combo.blockSignals(True)
         self.model_combo.clear()
         self.model_combo.addItem("Automático", AUTO_MODEL)
         self.model_combo.setItemData(
             0, "Elige el modelo según la tarea y salta los que agotaron su cuota.", Qt.ItemDataRole.ToolTipRole
         )
-        try:
-            models = self.engine.router.available()
-        except Exception:  # noqa: BLE001
-            models = []
-        for info in models:
+        for info in self.engine.router.available():
             self.model_combo.addItem(info.short, info.id)
             self.model_combo.setItemData(
                 self.model_combo.count() - 1, f"{info.id}\n{info.blurb}", Qt.ItemDataRole.ToolTipRole
             )
-        index = self.model_combo.findData(current)
+        index = self.model_combo.findData(self.settings.gemini_model)
         self.model_combo.setCurrentIndex(max(0, index))
         self.model_combo.blockSignals(False)
 
     # ── Ciclo de vida y sincronización ────────────────────────────
     def refresh(self) -> None:
-        """Actualiza cursos, fuentes y conversación; sincroniza lo nuevo en segundo plano."""
-        self.api_key_edit.setText(stored_gemini_api_key())
+        """Muestra lo guardado y, en segundo plano, incorpora las clases y materiales nuevos."""
         self._fill_models()
-        self.semantic_chk.setChecked(self.settings.use_semantic_embeddings)
-        self._update_api_status_btn()
-
-        if not self.is_busy_generating():
+        self.grounding_btn.setChecked(self.settings.ai_grounding != "tutor")
+        self.connect_btn.setVisible(self.demo_responder is None and not load_gemini_api_key())
+        if not self.generating():
             self._reload_courses()
             self._reload_sources_tree()
             self._reload_chat_history()
-
-        # Auto-sincronización silenciosa de clases y materiales en segundo plano
         self.sync_transcripts(silent_if_empty=True)
         self._maybe_refresh_models()
 
+    def settings_changed(self) -> None:
+        """Otra clave, otras preferencias u otra cuenta, que tiene sus propias fuentes."""
+        store = StateStore(self.settings)
+        if store.namespace != self.store.namespace:
+            self.store, self.engine = store, RAGEngine(self.settings, store)
+            self._session_choice.clear()
+        if self.isVisible():
+            self.refresh()
+
     def _maybe_refresh_models(self) -> None:
-        if self.demo_responder is not None or not self._has_key():
+        """Pregunta a Google, una vez al día, qué modelos admite esta clave."""
+        if self.demo_responder is not None or not load_gemini_api_key():
             return
         if self.models_worker and self.models_worker.isRunning():
             return
-        try:
-            if self.engine.router.discovery_is_fresh():
-                return
-        except Exception:  # noqa: BLE001
+        if self.engine.router.discovery_is_fresh():
             return
         self.models_worker = ModelRefreshWorker(self.engine, self)
         self.models_worker.done.connect(lambda _models: self._fill_models())
         self.models_worker.start()
-
-    def _has_key(self) -> bool:
-        from zoom2txt.config import load_gemini_api_key
-
-        return bool(self.settings.gemini_api_key.strip() or load_gemini_api_key())
 
     def _reload_courses(self) -> None:
         from zoom2txt.workflow import WorkLedger
@@ -1442,8 +513,10 @@ class AssistantView(QWidget):
             return "Todos los cursos"
         return self.course_combo.currentText() or "Curso"
 
-    def _scope_key(self) -> str:
-        return "__ALL__" if self.is_all_courses_mode() else str(self.current_course_id() or "")
+    def _scope(self) -> tuple[str | None, bool]:
+        """(curso, todos). Mientras no haya cursos, la conversación es de todos."""
+        course = self.current_course_id()
+        return course, course is None
 
     def _on_all_courses_toggled(self, checked: bool) -> None:
         self.course_combo.setEnabled(not checked)
@@ -1629,11 +702,9 @@ class AssistantView(QWidget):
         self._apply_checks(decide)
 
     def _filter_sources_tree(self) -> None:
-        from zoom2txt.gui.command_palette import _fold
-
-        query = _fold(self.sources_search.text()).strip()
+        query = fold(self.sources_search.text()).strip()
         for item in self._iter_source_items():
-            haystack = _fold(f"{item.text(0)} {item.data(0, Qt.ItemDataRole.UserRole + 2) or ''}")
+            haystack = fold(f"{item.text(0)} {item.data(0, Qt.ItemDataRole.UserRole + 2) or ''}")
             item.setHidden(bool(query) and query not in haystack)
 
     def _source_context_menu(self, position) -> None:
@@ -1651,13 +722,7 @@ class AssistantView(QWidget):
         sid = item.data(0, Qt.ItemDataRole.UserRole)
         if sid is None:
             return
-        self._open_reader(
-            {
-                "path": item.data(0, Qt.ItemDataRole.UserRole + 1),
-                "source_title": item.data(0, Qt.ItemDataRole.UserRole + 2) or item.text(0),
-                "source_id": sid,
-            }
-        )
+        self.read_requested.emit(item.data(0, Qt.ItemDataRole.UserRole + 1), item.text(0), "", sid)
 
     def _remove_source(self, item: QTreeWidgetItem) -> None:
         sid = item.data(0, Qt.ItemDataRole.UserRole)
@@ -1668,39 +733,33 @@ class AssistantView(QWidget):
 
     def focus_on_path(self, source_path: str) -> None:
         """Deja activa una sola fuente (la del archivo indicado) y abre su curso."""
-        target = str(Path(source_path).resolve()) if source_path else ""
-        match = next(
-            (
-                s
-                for s in self.store.list_knowledge_sources(all_courses=True)
-                if str(s["file_path"]) == target
-            ),
-            None,
-        )
-        if match is None:
+        if self.generating():
+            self._set_status("Cuando termine la respuesta podrás cambiar de clase.")
+            return
+        path = str(Path(source_path).resolve())
+        source = self._source_of(path)
+        if source is None:
             try:
-                from zoom2txt.rag_engine import ingest_file
-
-                sid = ingest_file(self.settings, Path(source_path), store=self.store)
-            except Exception:  # noqa: BLE001
-                sid = None
-            if sid is None:
-                self._set_status("No se pudo abrir esa fuente en el asistente.")
+                ingest_file(self.settings, Path(path), store=self.store)
+            except Exception as exc:  # noqa: BLE001 — cada formato falla a su manera
+                self._set_status(f"No se pudo leer ese archivo: {redact(exc)}")
                 return
-            match = next(
-                s for s in self.store.list_knowledge_sources(all_courses=True) if int(s["id"]) == int(sid)
-            )
-        if self.all_courses_btn.isChecked():
-            self.all_courses_btn.setChecked(False)
+            source = self._source_of(path)
+        if source is None:
+            self._set_status("Ese archivo está vacío o no tiene texto que se pueda leer.")
+            return
         self._reload_courses()
-        index = self.course_combo.findData(match["course_id"])
-        if index >= 0:
-            self.course_combo.setCurrentIndex(index)
+        self.all_courses_btn.setChecked(False)
+        self.course_combo.setCurrentIndex(self.course_combo.findData(source["course_id"]))
         self._reload_sources_tree()
-        wanted = int(match["id"])
-        self._apply_checks(lambda it: int(it.data(0, Qt.ItemDataRole.UserRole)) == wanted)
-        self._set_status(f"Contexto: solo «{match['title']}».")
+        self._apply_checks(lambda item: item.data(0, Qt.ItemDataRole.UserRole) == source["id"])
+        title = friendly_title(source["title"], is_class=source["source_type"] == "transcript")
+        self._set_status(f"El asistente responderá solo con «{title}».")
         self.input_edit.setFocus()
+
+    def _source_of(self, path: str) -> dict | None:
+        sources = self.store.list_knowledge_sources(all_courses=True)
+        return next((source for source in sources if source["file_path"] == path), None)
 
     def _trigger_quick_prompt(self, prompt_text: str) -> None:
         self.input_edit.setPlainText(prompt_text)
@@ -1710,347 +769,228 @@ class AssistantView(QWidget):
         self.scope_status.setText(text)
         self.scope_status.setVisible(bool(text))
 
-    # ── Sincronización e ingesta de materiales ────────────────────
+    # ── Incorporar clases y materiales ────────────────────────────
+    def _indexing(self) -> bool:
+        return any(w is not None and w.isRunning() for w in (self.sync_worker, self.ingest_worker))
+
     def sync_transcripts(self, silent_if_empty: bool = False) -> None:
-        if type(self.window()).__name__ == "DemoMainWindow":
+        if self.demo_responder is not None or self._indexing():
             return
-        if self.sync_worker and self.sync_worker.isRunning():
-            return
-        self.progress_bar.setRange(0, 0)
-        self.progress_bar.show()
-        self.sync_btn.setEnabled(False)
-        self.rescan_btn.setEnabled(False)
         if not silent_if_empty:
             self._set_status("Buscando transcripciones y materiales nuevos…")
+        self.sync_worker = RagSyncWorker(self.settings, self)
+        self.sync_worker.done.connect(lambda stats: self._on_sync_done(stats, silent_if_empty))
+        self._start_indexing(self.sync_worker)
 
-        self.sync_worker = RagSyncWorker(
-            self.settings, course_id=self.current_course_id(), parent=self
-        )
-        self.sync_worker.progress.connect(self._on_ingest_progress)
-        self.sync_worker.done.connect(
-            lambda stats: self._on_sync_done(stats, silent_if_empty=silent_if_empty)
-        )
-        self.sync_worker.failed.connect(self._on_ingest_failed)
-        self.sync_worker.finished.connect(self.progress_bar.hide)
-        self.sync_worker.start()
-
-    def _on_sync_or_add_materials(self) -> None:
-        if (self.sync_worker and self.sync_worker.isRunning()) or (
-            self.ingest_worker and self.ingest_worker.isRunning()
-        ):
-            return
-
-        files, _ = QFileDialog.getOpenFileNames(
+    def _choose_files(self) -> None:
+        kinds = " ".join(f"*{suffix}" for suffix in SUPPORTED_EXTENSIONS)
+        folder = self.settings.materials_dir
+        chosen, _ = QFileDialog.getOpenFileNames(
             self,
-            "Añadir materiales de estudio al curso",
-            str(self.settings.materials_dir if self.settings.materials_dir.exists() else Path.home()),
-            "Documentos de curso (*.pdf *.pptx *.docx *.txt *.md)",
+            "Añadir archivos al curso",
+            str(folder if folder.is_dir() else Path.home()),
+            f"Documentos y código ({kinds})",
         )
-        if not files:
+        self.add_files([Path(name) for name in chosen])
+
+    def add_files(self, paths: list[Path]) -> None:
+        """Incorpora estos archivos al curso abierto; se leen desde donde están."""
+        if not paths or self._indexing():
             return
-
-        cid = self.current_course_id() or "general"
-        cname = (
-            self.course_combo.currentText() if self.course_combo.currentData() else "Curso General"
-        )
-        paths = [Path(f) for f in files]
-
-        self.progress_bar.setRange(0, len(paths))
-        self.progress_bar.setValue(0)
-        self.progress_bar.show()
-        self.sync_btn.setEnabled(False)
-        self.rescan_btn.setEnabled(False)
-        self._set_status(f"Indexando {len(paths)} archivo(s) en «{cname}»…")
-
+        course, name = self.current_course_id(), self.current_course_name()
+        if course is None:
+            course, name = NO_COURSE
+        self._set_status(f"Leyendo {len(paths)} archivo(s) para «{name}»…")
         self.ingest_worker = RagIngestFilesWorker(
-            self.settings, paths, course_id=cid, course_name=cname, parent=self
+            self.settings, paths, course_id=course, course_name=name, parent=self
         )
-        self.ingest_worker.progress.connect(self._on_ingest_progress)
         self.ingest_worker.done.connect(self._on_files_ingested)
-        self.ingest_worker.failed.connect(self._on_ingest_failed)
-        self.ingest_worker.start()
+        self._start_indexing(self.ingest_worker)
 
-    def _on_ingest_progress(self, current: int, total: int, filename: str) -> None:
-        self.progress_bar.setRange(0, max(1, total))
+    def _start_indexing(self, worker: RagSyncWorker | RagIngestFilesWorker) -> None:
+        self._ingest_started = time.monotonic()
+        self.progress_bar.setRange(0, 0)
+        self.progress_bar.show()
+        worker.progress.connect(self._on_ingest_progress)
+        worker.failed.connect(
+            lambda error: self._set_status(f"No se pudieron leer tus archivos: {error}")
+        )
+        worker.finished.connect(self.progress_bar.hide)
+        worker.start()
+
+    def _on_ingest_progress(self, current: int, total: int, _name: str) -> None:
+        self.progress_bar.setRange(0, total)
         self.progress_bar.setValue(current)
-        # La primera indexación de un ciclo entero puede tardar minutos: se
-        # informa el avance en cuanto deja de ser instantánea.
-        started = getattr(self, "_ingest_started", None)
-        if started is None or current <= 1:
-            self._ingest_started = started = time.monotonic()
-        if time.monotonic() - started > 2.5 and total:
+        # La primera lectura de un ciclo entero tarda minutos: avisa solo si se nota.
+        if time.monotonic() - self._ingest_started > 2.5:
             self._set_status(f"Preparando tus fuentes para el asistente… {current} de {total}")
 
-    def _on_sync_done(self, stats: dict, silent_if_empty: bool = False) -> None:
-        self.progress_bar.hide()
-        self.sync_btn.setEnabled(True)
-        self.rescan_btn.setEnabled(True)
+    def _on_sync_done(self, stats: dict, silent: bool) -> None:
         before = len(self._sources_cache)
-        self._reload_courses()
-        self._reload_sources_tree()
+        self._after_indexing()
         added = len(self._sources_cache) - before
-        self._ingest_started = None
-        if self.scope_status.text().startswith("Preparando tus fuentes"):
-            self._set_status("")
-        if not silent_if_empty:
-            t_idx = stats.get("transcripts_indexed", 0)
-            m_idx = stats.get("materials_indexed", 0)
-            self._set_status(f"Índice al día: {t_idx} transcripciones y {m_idx} materiales listos.")
+        if not silent:
+            self._set_status(
+                f"Todo al día: {stats['transcripts_indexed']} transcripciones y "
+                f"{stats['materials_indexed']} materiales listos."
+            )
         elif added > 0:
-            self._set_status(f"Se añadieron {added} fuentes nuevas a este curso.")
-        if not self.chat_view.messages():
-            self._render_messages([])
+            self._set_status(f"Se añadieron {added} fuentes nuevas.")
+        elif self.scope_status.text().startswith("Preparando"):
+            self._set_status("")
 
     def _on_files_ingested(self, ok: int, failed: int) -> None:
-        self.progress_bar.hide()
-        self.sync_btn.setEnabled(True)
-        self.rescan_btn.setEnabled(True)
+        self._after_indexing()
+        problem = f" {failed} no tienen texto que se pueda leer." if failed else ""
+        self._set_status(f"Se añadieron {ok} archivos.{problem}")
+
+    def _after_indexing(self) -> None:
+        if self.generating():
+            return  # al volver a la página se actualiza
         self._reload_courses()
         self._reload_sources_tree()
-        self._set_status(
-            f"Materiales añadidos: {ok} indexados" + (f", {failed} no se pudieron leer." if failed else ".")
-        )
+        if not self.chat_view.messages():
+            self._welcome()
 
-    def _on_ingest_failed(self, error: str) -> None:
-        self.progress_bar.hide()
-        self.sync_btn.setEnabled(True)
-        self.rescan_btn.setEnabled(True)
-        self._set_status(f"No se pudo completar la sincronización: {error}")
+    # ── Soltar documentos ─────────────────────────────────────────
+    @staticmethod
+    def _documents(event) -> list[Path]:
+        paths = [Path(url.toLocalFile()) for url in event.mimeData().urls() if url.isLocalFile()]
+        return [path for path in paths if path.suffix.lower() in SUPPORTED_EXTENSIONS]
 
-    # ── Configuración ─────────────────────────────────────────────
-    def _save_inline_api_key(self) -> None:
-        tecleada = self.api_key_edit.text().strip()
-        anterior = stored_gemini_api_key()
-        anterior_efectiva = load_gemini_api_key()
-        if tecleada != anterior:
-            try:
-                save_gemini_api_key(tecleada)
-            except RuntimeError as exc:
-                self._set_status(str(exc))
-                QMessageBox.warning(self, "No se pudo guardar la clave", str(exc))
-                return
-        nueva_efectiva = tecleada or load_gemini_api_key()
-        self.settings.gemini_api_key = nueva_efectiva
-        _clear_quota_if_key_changed(self.settings, anterior_efectiva, nueva_efectiva)
+    def dragEnterEvent(self, event) -> None:
+        if self._documents(event):
+            event.acceptProposedAction()
+        else:
+            event.ignore()  # un audio o video lo recibe la ventana
 
+    def dropEvent(self, event) -> None:
+        event.acceptProposedAction()
+        self.add_files(self._documents(event))
+
+    # ── Preferencias ──────────────────────────────────────────────
     def _on_model_changed(self) -> None:
-        model = self.model_combo.currentData()
-        if model:
-            self.settings.gemini_model = model
-            self.settings.save()
+        self.settings.gemini_model = self.model_combo.currentData()
+        self.settings.save()
 
     def _sync_grounding_label(self) -> None:
         strict = self.grounding_btn.isChecked()
-        compact = bool(getattr(self, "_compact", False))
         self.grounding_btn.setText(
-            ("Solo fuentes" if compact else "Solo mis fuentes")
+            ("Solo fuentes" if self._compact else "Solo mis fuentes")
             if strict
-            else ("+ general" if compact else "Fuentes + general")
+            else ("+ general" if self._compact else "Fuentes + general")
         )
-        widgets.set_icon(
-            self.grounding_btn, "shield-check", "ON_ACCENT" if strict else "MUTED", 14
-        )
+        widgets.set_icon(self.grounding_btn, "shield-check", "ON_ACCENT" if strict else "MUTED", 14)
 
     def _on_grounding_toggled(self, strict: bool) -> None:
-        self.settings.ai_grounding = "strict" if strict else "tutor"
         self._sync_grounding_label()
-        try:
+        grounding = "strict" if strict else "tutor"
+        if self.settings.ai_grounding != grounding:
+            self.settings.ai_grounding = grounding
             self.settings.save()
-        except OSError:
-            pass
-
-    def _on_semantic_toggled(self, checked: bool) -> None:
-        self.settings.use_semantic_embeddings = checked
-        self.settings.save()
-
-    def _open_materials_folder(self) -> None:
-        self.settings.materials_dir.mkdir(parents=True, exist_ok=True)
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.settings.materials_dir)))
-
-    def _open_api_settings_dialog(self) -> None:
-        dlg = ApiKeyConfigDialog(self.settings, self, self.engine)
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            self.api_key_edit.setText(stored_gemini_api_key())
-            self.semantic_chk.setChecked(self.settings.use_semantic_embeddings)
-            self._update_api_status_btn()
-            self._fill_models()
-            self._maybe_refresh_models()
-            if not self.chat_view.messages():
-                self._render_messages([])
-
-    def _update_api_status_btn(self) -> None:
-        has_key = self._has_key()
-        compact = bool(getattr(self, "_compact", False))
-        if has_key:
-            self.api_status_btn.setText("IA" if compact else "IA conectada")
-            self.api_status_btn.setToolTip(
-                "Tu clave de Gemini está lista. Clic para cambiarla o ver el uso de hoy."
-            )
-            self.api_status_btn.setProperty("variant", "secondary")
-            widgets.set_icon(self.api_status_btn, "circle-check", "SUCCESS", 16)
-        else:
-            self.api_status_btn.setText("Conectar" if compact else "Conectar IA")
-            self.api_status_btn.setProperty("variant", "primary")
-            self.api_status_btn.setToolTip(
-                "Configura tu clave gratuita de Google AI Studio (sin tarjeta)."
-            )
-            widgets.set_icon(self.api_status_btn, "key-round", "ON_ACCENT", 16)
-        widgets.repolish(self.api_status_btn)
-
-    def _show_api_guide(self) -> None:
-        ApiKeyGuideDialog(self).exec()
 
     def _on_welcome_link(self, target: str) -> None:
         if target == "action:connect":
-            self._open_api_settings_dialog()
-        elif target == "action:guide":
-            self._show_api_guide()
-        elif target.startswith("http"):
-            QDesktopServices.openUrl(QUrl(target))
-
-    def _test_api_connection(self) -> None:
-        if self.test_worker and self.test_worker.isRunning():
-            return
-        self._save_inline_api_key()
-        key = self.api_key_edit.text().strip() or load_gemini_api_key()
-        self.test_api_btn.setEnabled(False)
-        self.test_worker = GeminiConnectionTestWorker(key, self.model_combo.currentData(), self)
-        self.test_worker.finished_test.connect(self._on_test_api_finished)
-        self.test_worker.start()
-
-    def _on_test_api_finished(self, ok: bool, message: str) -> None:
-        self.test_api_btn.setEnabled(True)
-        self._set_status(message)
+            self.settings_requested.emit("accounts")
+        else:
+            KeyGuideDialog(self).exec()
 
     # ── Conversaciones ────────────────────────────────────────────
+    def _messages(self) -> list[dict]:
+        return self.store.get_chat_messages(self._session_id) if self._session_id else []
+
     def _reload_chat_history(self) -> None:
-        all_mode = self.is_all_courses_mode()
-        cid = self.current_course_id()
-        title = "Todos los cursos" if all_mode else self.current_course_name()
-        self.chat_title.setFullText(f"Conversación · {title}")
-        chosen = self._session_choice.get(self._scope_key())
-        valid = {s["id"] for s in self.store.list_chat_sessions(cid, all_mode, limit=200)}
-        if chosen in valid:
-            self._current_session_id = chosen
-        else:
-            self._current_session_id = self.store.get_or_create_chat_session(
-                course_id=cid, all_courses=all_mode, title=title
-            )
+        """Abre la conversación elegida en este curso o, si no hay elección, la última."""
+        scope = self._scope()
+        self.chat_title.setFullText(f"Conversación · {self.current_course_name()}")
+        saved = [row["id"] for row in self.store.list_chat_sessions(*scope) if row["messages"]]
+        chosen = self._session_choice.get(scope, saved[0] if saved else None)
+        self._session_id = chosen if chosen in saved else None
         self._discard_pending()
-        self._render_messages(self.store.get_chat_messages(self._current_session_id))
+        self._render_messages(self._messages())
+
+    def _select_session(self, session_id: int | None) -> None:
+        if not self.generating():
+            self._session_choice[self._scope()] = session_id
+            self._reload_chat_history()
 
     def _new_chat(self) -> None:
-        if self.is_busy_generating():
-            return
-        if not self.store.get_chat_messages(self._current_session_id or -1):
-            self.input_edit.setFocus()
-            return
-        session = self.store.create_chat_session(
-            self.current_course_id(), self.is_all_courses_mode(), self.current_course_name()
-        )
-        self._session_choice[self._scope_key()] = session
-        self._reload_chat_history()
+        self._select_session(None)
         self.input_edit.setFocus()
 
-    def _show_sessions_menu(self) -> None:
-        sessions = self.store.list_chat_sessions(
-            self.current_course_id(), self.is_all_courses_mode(), limit=20
+    def _delete_session(self) -> None:
+        if self._session_id is None or self.generating():
+            return
+        answer = QMessageBox.question(
+            self, "Eliminar conversación", "Se borrará esta conversación. ¿Continuar?"
         )
+        if answer == QMessageBox.StandardButton.Yes:
+            self.store.delete_chat_session(self._session_id)
+            self._session_choice.pop(self._scope(), None)
+            self._reload_chat_history()
+
+    def _show_sessions_menu(self) -> None:
         menu = QMenu(self)
-        shown = 0
-        for session in sessions:
-            if not session["messages"]:
-                continue
+        saved = [row for row in self.store.list_chat_sessions(*self._scope()) if row["messages"]]
+        for session in saved[:20]:
             first = " ".join(session["first_question"].split())
-            label = (first[:52] + "…") if len(first) > 53 else first or "Conversación"
-            stamp = session["updated_at"][:10]
-            action = menu.addAction(f"{label}   ·   {stamp}")
+            label = first[:52] + "…" if len(first) > 53 else first
+            day = datetime.fromisoformat(session["updated_at"]).astimezone()
+            action = menu.addAction(f"{label}   ·   {day:%d/%m/%Y}")
             action.setCheckable(True)
-            action.setChecked(session["id"] == self._current_session_id)
+            action.setChecked(session["id"] == self._session_id)
             action.triggered.connect(lambda _=False, sid=session["id"]: self._select_session(sid))
-            shown += 1
-        if not shown:
-            empty = menu.addAction("Aún no hay conversaciones guardadas en este curso")
-            empty.setEnabled(False)
+        if not saved:
+            menu.addAction("Aún no hay conversaciones guardadas en este curso").setEnabled(False)
         menu.addSeparator()
         menu.addAction("Nueva conversación", self._new_chat)
-        if shown:
-            menu.addAction("Eliminar la conversación actual", self._delete_session)
         menu.exec(self.sessions_btn.mapToGlobal(self.sessions_btn.rect().bottomLeft()))
 
-    def _select_session(self, session_id: int) -> None:
-        if self.is_busy_generating():
-            return
-        self._session_choice[self._scope_key()] = session_id
-        self._reload_chat_history()
-
-    def _delete_session(self) -> None:
-        if self._current_session_id is None or self.is_busy_generating():
-            return
-        self.store.delete_chat_session(self._current_session_id)
-        self._session_choice.pop(self._scope_key(), None)
-        self._reload_chat_history()
-
     def _welcome(self) -> None:
-        scope = (
-            "todos tus cursos"
-            if self.is_all_courses_mode()
-            else f"«{html.escape(self.current_course_name())}»"
-        )
+        name = self.current_course_name()
+        scope = "todos tus cursos" if self.is_all_courses_mode() else f"«{html.escape(name)}»"
         active = len(self.get_active_source_ids())
+        note = None
         if self.demo_responder is not None:
             note = ("success", "Modo demostración: datos sintéticos, sin conexión ni clave.")
-        elif self._has_key():
-            note = None
-        else:
-            note = (
-                "info",
-                "Para preguntar necesitas una clave gratuita de Google AI Studio "
-                "(aistudio.google.com/apikey). Se obtiene en un minuto y no pide tarjeta.",
-            )
-        link = f'style="color:{style.LINK}; text-decoration:none; font-weight:600;"'
+        elif not load_gemini_api_key():
+            note = ("info", "Para preguntar necesitas tu clave gratuita de Gemini. Se obtiene en un "
+                            "minuto y no pide tarjeta.")  # fmt: skip
         body = (
             f"Estás consultando {scope} con {active} "
             f"{'fuente activa' if active == 1 else 'fuentes activas'}. Cada respuesta cita el "
             "pasaje del que sale; un clic en la cita te muestra el texto original."
         )
-        if note is not None and note[0] == "info":
+        if note and note[0] == "info":
+            link = f'style="color:{style.LINK}; text-decoration:none; font-weight:600;"'
             body += (
                 f'<br><br><a href="action:connect" {link}>Conectar mi clave</a> &nbsp;·&nbsp; '
-                f'<a href="action:guide" {link}>Ver la guía paso a paso</a> &nbsp;·&nbsp; '
-                f'<a href="{AI_STUDIO_APIKEY_URL}" {link}>{AI_STUDIO_APIKEY_URL}</a>'
+                f'<a href="action:guide" {link}>Ver cómo se obtiene</a>'
             )
-        suggestions = (
-            [
-                "¿Cuáles fueron las ideas principales?",
-                "¿Qué recalcó el profesor para el examen?",
-                "Explícame el tema más difícil con un ejemplo",
-                "¿Qué tareas o fechas se mencionaron?",
-            ]
-            if active
-            else []
-        )
-        self.chat_view.show_welcome("¿Qué quieres repasar hoy?", body, suggestions, note)
+        suggestions = [
+            "¿Cuáles fueron las ideas principales?",
+            "¿Qué recalcó el profesor para el examen?",
+            "Explícame el tema más difícil con un ejemplo",
+            "¿Qué tareas o fechas se mencionaron?",
+        ]
+        self.chat_view.show_welcome("¿Qué quieres repasar hoy?", body, suggestions if active else [], note)
 
     def _render_messages(self, messages: list[dict]) -> None:
         if not messages:
             self._welcome()
             return
         self.chat_view.clear()
-        for msg in messages:
-            role = "user" if msg.get("role") == "user" else "assistant"
-            widget = self.chat_view.add_message(role)
-            if role == "user":
-                widget.set_user_text(msg.get("content", ""))
+        for message in messages:
+            widget = self.chat_view.add_message(message["role"])
+            if message["role"] == "user":
+                widget.set_user_text(message["content"])
                 continue
-            meta = msg.get("meta") or {}
-            citations = [c for c in (msg.get("citations") or []) if isinstance(c, dict)]
-            widget.set_markdown(msg.get("content", ""), citations)
+            citations = message["citations"]
+            widget.set_markdown(message["content"], citations)
             widget.set_sources([c for c in citations if not c.get("implicit")])
+            meta = message["meta"]
             widget.set_meta(
-                model=msg.get("model_used", ""),
-                mode=meta.get("mode", ""),
-                note=self._meta_note(meta),
+                model=message["model_used"], mode=meta.get("mode", ""), note=self._meta_note(meta)
             )
         self.chat_view.scroll_to_end()
 
@@ -2063,19 +1003,8 @@ class AssistantView(QWidget):
         return ""
 
     # ── Preguntar ─────────────────────────────────────────────────
-    def is_busy_generating(self) -> bool:
-        return bool(
-            (self.query_worker and self.query_worker.isRunning())
-            or (self.study_worker and self.study_worker.isRunning())
-        )
-
-    def _history(self) -> list[dict]:
-        if self._current_session_id is None:
-            return []
-        return [
-            {"role": m["role"], "content": m["content"]}
-            for m in self.store.get_chat_messages(self._current_session_id)[-8:]
-        ]
+    def generating(self) -> bool:
+        return any(w is not None and w.isRunning() for w in (self.query_worker, self.study_worker))
 
     def _set_generating(self, active: bool, text: str = "") -> None:
         self.busy_host.setVisible(active)
@@ -2085,9 +1014,9 @@ class AssistantView(QWidget):
         self.stop_btn.setVisible(active)
         self.stop_btn.setEnabled(True)
         self.input_edit.setReadOnly(active)
-        for chip in (*self.quick_prompt_btns, self.saved_btn):
-            chip.setEnabled(not active)
         for control in (
+            *self.quick_prompt_btns,
+            self.saved_btn,
             self.all_courses_btn,
             self.sessions_btn,
             self.new_chat_btn,
@@ -2098,44 +1027,36 @@ class AssistantView(QWidget):
         self.course_combo.setEnabled(not active and not self.is_all_courses_mode())
 
     def _send_question(self, instruction: str = "", task: str = "chat", label: str = "") -> None:
-        if self.is_busy_generating() or self._countdown_timer.isActive():
-            return
         question = self.input_edit.toPlainText().strip()
-        if not question:
+        if not question or self.generating() or self._countdown_timer.isActive():
             return
-
-        self._save_inline_api_key()
+        course, every = self._scope()
         active_ids = self.get_active_source_ids()
-
-        if self.demo_responder is not None:
-            self._pending_question = question
-            self._on_query_done(question, self.demo_responder(question, active_ids))
-            self.input_edit.clear()
+        if self.demo_responder is None and not load_gemini_api_key():
+            self.settings_requested.emit("accounts")
             return
-
-        if not self._has_key():
-            self._open_api_settings_dialog()
+        self.input_edit.clear()
+        self._pending_question = question
+        self._asked_in = (course, every, self.current_course_name(), self._session_id)
+        if self.demo_responder is not None:
+            self._on_query_done(question, self.demo_responder(question, active_ids))
             return
 
         self.rate_limit_banner.hide()
-        self._countdown_timer.stop()
-        history = self._history()
-        self._pending_session = self._current_session_id
-        self._pending_question = question
+        history = [{"role": m["role"], "content": m["content"]} for m in self._messages()[-8:]]
+        shown = label or question
         self._pending_user = self.chat_view.add_message("user")
-        self._pending_user.set_user_text(label or question)
+        self._pending_user.set_user_text(shown)
         self._pending_reply = self.chat_view.add_message("assistant")
         self._pending_reply.set_markdown("", [], streaming=True)
         self._stream_text = ""
-        self.input_edit.clear()
         self.chat_view.scroll_to_end()
         self._set_generating(True, "Leyendo tus fuentes…")
-
         self.query_worker = RagQueryWorker(
             engine=self.engine,
             question=question,
-            course_id=self.current_course_id(),
-            all_courses=self.is_all_courses_mode(),
+            course_id=course,
+            all_courses=every,
             active_source_ids=active_ids,
             preferred_model=self.model_combo.currentData(),
             stream=True,
@@ -2145,19 +1066,18 @@ class AssistantView(QWidget):
             task=task,
             instruction=instruction,
         )
-        shown = label or question
         self.query_worker.chunk_received.connect(self._on_chunk)
         self.query_worker.reset.connect(self._on_stream_reset)
-        self.query_worker.done.connect(lambda resp, q=shown: self._on_query_done(q, resp))
+        self.query_worker.done.connect(lambda resp: self._on_query_done(shown, resp))
         self.query_worker.rate_limited.connect(self._on_rate_limited)
         self.query_worker.failed.connect(self._on_query_failed)
-        self.query_worker.cancelled.connect(self._on_query_cancelled)
+        self.query_worker.cancelled.connect(lambda: self._on_query_cancelled(shown))
         self.query_worker.start()
 
     def run_tool(self, key: str) -> None:
         """Lanza una herramienta de estudio sobre las fuentes marcadas."""
         tool = study.TOOLS[key]
-        if self.is_busy_generating():
+        if self.generating():
             return
         if tool.kind == "markdown":
             self.input_edit.setPlainText(tool.label + " de las fuentes seleccionadas")
@@ -2168,30 +1088,30 @@ class AssistantView(QWidget):
             QMessageBox.information(
                 self,
                 tool.label,
-                "Marca al menos una clase o material en Fuentes para generar " + tool.label.lower() + ".",
-            )
+                "Marca al menos una clase o material en Fuentes para generar "
+                + tool.label.lower() + ".",
+            )  # fmt: skip
             return
-        from zoom2txt.gui.study_dialogs import StudySetupDialog
-
         setup = StudySetupDialog(tool, len(active_ids), self)
         if setup.exec() != QDialog.DialogCode.Accepted:
             return
         count, focus = setup.values()
-        title = f"{self.current_course_name()}" + (f" · {focus}" if focus else "")
+        title = self.current_course_name() + (f" · {focus}" if focus else "")
         if self.demo_study is not None:
             self._on_study_done(self.demo_study(key, count))
             return
-        if not self._has_key():
-            self._open_api_settings_dialog()
+        if not load_gemini_api_key():
+            self.settings_requested.emit("accounts")
             return
         self.rate_limit_banner.hide()
         self._set_generating(True, f"Preparando {tool.label.lower()} con tus fuentes…")
+        course, every = self._scope()
         self.study_worker = StudyWorker(
             self.engine,
             key,
             self,
-            course_id=self.current_course_id(),
-            all_courses=self.is_all_courses_mode(),
+            course_id=course,
+            all_courses=every,
             active_source_ids=active_ids,
             preferred_model=self.model_combo.currentData(),
             count=count,
@@ -2206,53 +1126,34 @@ class AssistantView(QWidget):
 
     def _on_study_done(self, result: study.StudyResult) -> None:
         self._set_generating(False)
-        try:
-            study.save_deck(self.store, result, self._scope_key())
-        except Exception:  # noqa: BLE001, S110 — si no se guarda, igual se puede usar ahora
-            pass
+        study.save_deck(self.store, result, self.current_course_id() or "")
         self._open_deck(result)
 
     def _open_deck(self, result: study.StudyResult) -> None:
-        from zoom2txt.gui.study_dialogs import FlashcardsDialog, QuizDialog
-
-        dialog = (
-            FlashcardsDialog(result, self)
-            if result.kind == "flashcards"
-            else QuizDialog(result, self.store, self)
-        )
-        dialog.exec()
+        if result.kind == "flashcards":
+            FlashcardsDialog(result, self).exec()
+        else:
+            QuizDialog(result, self.store, self).exec()
 
     def _show_saved_menu(self) -> None:
         menu = QMenu(self)
         decks = study.list_decks(self.store)[:15]
         for deck in decks:
-            kind = "Tarjetas" if deck.get("deck_type") == "flashcards" else "Simulacro"
-            stamp = datetime.fromtimestamp(float(deck.get("created", 0)), UTC).strftime("%d/%m")
-            attempts = deck.get("attempts") or []
-            best = max((a["score"] / a["total"] for a in attempts if a.get("total")), default=None)
-            extra = f" · mejor {round(best * 20)}/20" if best is not None else ""
+            kind = "Tarjetas" if deck["deck_type"] == "flashcards" else "Simulacro"
+            day = datetime.fromtimestamp(deck["created"])
+            scores = [a["score"] / a["total"] for a in deck.get("attempts", []) if a["total"]]
+            best = f" · mejor {round(max(scores) * 20)}/20" if scores else ""
             action = menu.addAction(
-                f"{kind} · {deck.get('title', '')} ({len(deck.get('items', []))}) · {stamp}{extra}"
+                f"{kind} · {deck['title']} ({len(deck['items'])}) · {day:%d/%m}{best}"
             )
-            action.triggered.connect(lambda _=False, d=deck: self._open_saved(d))
+            action.triggered.connect(
+                lambda _=False, deck=deck: self._open_deck(study.result_from_deck(deck))
+            )
         if not decks:
-            empty = menu.addAction("Aún no has generado tarjetas ni simulacros")
-            empty.setEnabled(False)
+            menu.addAction("Aún no has generado tarjetas ni simulacros").setEnabled(False)
         menu.exec(self.saved_btn.mapToGlobal(self.saved_btn.rect().topLeft()))
 
-    def _open_saved(self, deck: dict) -> None:
-        self._open_deck(
-            study.StudyResult(
-                kind=deck.get("deck_type", "flashcards"),
-                tool=deck.get("tool", ""),
-                title=deck.get("title", ""),
-                items=list(deck.get("items", [])),
-                citations=list(deck.get("citations", [])),
-                model_used=deck.get("model", ""),
-                deck_id=str(deck.get("id", "")),
-            )
-        )
-
+    # ── Respuesta ─────────────────────────────────────────────────
     def _on_chunk(self, piece: str) -> None:
         if not self._stream_text:
             self.analyzing_label.setText("Escribiendo la respuesta…")
@@ -2263,8 +1164,7 @@ class AssistantView(QWidget):
     def _on_stream_reset(self) -> None:
         self._stream_text = ""
         self.analyzing_label.setText("Cambiando de modelo…")
-        if self._pending_reply is not None:
-            self._pending_reply.set_markdown("", [], streaming=True)
+        self._pending_reply.set_markdown("", [], streaming=True)
 
     def _paint_stream(self) -> None:
         if self._pending_reply is not None and self._stream_text:
@@ -2278,34 +1178,34 @@ class AssistantView(QWidget):
         self._pending_reply = None
         self._stream_text = ""
 
-    def _restore_question(self) -> None:
+    def _give_question_back(self) -> None:
+        """Quita el mensaje a medias y deja la pregunta escrita para volver a enviarla."""
+        self._set_generating(False)
+        self._discard_pending()
         if self._pending_question and not self.input_edit.toPlainText().strip():
             self.input_edit.setPlainText(self._pending_question)
         self._pending_question = ""
 
     def _on_query_done(self, question: str, resp: RAGResponse, stopped: bool = False) -> None:
+        """Guarda la pregunta y su respuesta en la conversación donde se hizo."""
         self._stream_timer.stop()
         self._set_generating(False)
-        session_id = getattr(self, "_pending_session", None) or self._current_session_id
-        self._pending_session = None
-        if session_id is None:
-            session_id = self._current_session_id = self.store.get_or_create_chat_session(
-                course_id=self.current_course_id(),
-                all_courses=self.is_all_courses_mode(),
-                title=self.current_course_name(),
-            )
+        course, every, name, session = self._asked_in
+        if session is None:
+            session = self.store.create_chat_session(course, every, name)
+        self._session_choice[course, every] = self._session_id = session
         meta = {
-            "mode": getattr(resp, "mode", ""),
-            "grounding": getattr(resp, "grounding", ""),
-            "fallback_from": getattr(resp, "fallback_from", ""),
-            "input_tokens": getattr(resp, "input_tokens", 0),
-            "output_tokens": getattr(resp, "output_tokens", 0),
+            "mode": resp.mode,
+            "grounding": resp.grounding,
+            "fallback_from": resp.fallback_from,
+            "input_tokens": resp.input_tokens,
+            "output_tokens": resp.output_tokens,
         }
         if stopped:
             meta["stopped"] = True
-        self.store.append_chat_message(session_id, "user", question)
+        self.store.append_chat_message(session, "user", question)
         self.store.append_chat_message(
-            session_id,
+            session,
             "assistant",
             resp.answer,
             citations=resp.citations,
@@ -2313,20 +1213,17 @@ class AssistantView(QWidget):
             meta=meta,
         )
         self._pending_question = ""
-        if self._pending_reply is None:
-            self._render_messages(self.store.get_chat_messages(self._current_session_id))
+        reply, self._pending_reply, self._pending_user = self._pending_reply, None, None
+        if reply is None:
+            self._render_messages(self._messages())
             return
-        reply = self._pending_reply
-        self._pending_user = None
-        self._pending_reply = None
         self._stream_text = ""
-        citations = [c for c in resp.citations if isinstance(c, dict)]
-        reply.set_markdown(resp.answer, citations)
-        reply.set_sources([c for c in citations if not c.get("implicit")])
-        tokens = meta["input_tokens"] + meta["output_tokens"]
+        reply.set_markdown(resp.answer, resp.citations)
+        reply.set_sources([c for c in resp.citations if not c.get("implicit")])
+        tokens = resp.input_tokens + resp.output_tokens
         reply.set_meta(
             model=resp.model_used,
-            mode=meta["mode"],
+            mode=resp.mode,
             note=self._meta_note(meta),
             usage=f"{tokens:,} tokens".replace(",", " ") if tokens else "",
         )
@@ -2334,188 +1231,120 @@ class AssistantView(QWidget):
     def _stop_generation(self) -> None:
         self.stop_btn.setEnabled(False)
         for worker in (self.query_worker, self.study_worker):
-            if worker and worker.isRunning():
+            if worker is not None and worker.isRunning():
                 worker.cancel()
 
-    def _on_query_cancelled(self) -> None:
+    def _on_query_cancelled(self, question: str) -> None:
         partial = self._stream_text.strip()
-        if partial and self._pending_question:
-            question = self._pending_user.markdown() if self._pending_user else self._pending_question
-            self._on_query_done(
-                question,
-                RAGResponse(answer=partial, citations=[], chunks=[], model_used="", mode=""),
-                stopped=True,
-            )
-            return
-        self._set_generating(False)
-        self._discard_pending()
-        self._restore_question()
+        if partial:
+            response = RAGResponse(answer=partial, citations=[], chunks=[], model_used="", mode="")
+            self._on_query_done(question, response, stopped=True)
+        else:
+            self._give_question_back()
 
-    def _on_rate_limited(self, retry_after: int, message: str) -> None:
-        """Error 429: la pregunta se conserva y se muestra una cuenta regresiva."""
-        self._set_generating(False)
-        self._discard_pending()
-        self._restore_question()
-        self.input_edit.setReadOnly(False)
-        self._countdown_remaining = max(5, int(retry_after))
-        self._rate_message = message
-        self._daily_limit = self._countdown_remaining >= 1800
-        if self._daily_limit:
+    def _on_query_failed(self, error: str) -> None:
+        self._give_question_back()
+        self.rate_limit_banner.show_message(f"No se pudo completar la consulta: {error}", "error")
+
+    # ── Límites de Google ─────────────────────────────────────────
+    def _on_rate_limited(self, retry_after: int, _message: str) -> None:
+        self._give_question_back()
+        if retry_after >= DAILY_WAIT:
             self.rate_limit_banner.show_message(
-                "Se agotó la cuota gratuita diaria de los modelos disponibles. Google la renueva a "
-                "medianoche (hora del Pacífico). Tu pregunta sigue escrita; mientras tanto puedes "
+                "Se agotó la cuota gratuita de hoy de los modelos disponibles. Google la renueva "
+                "alrededor de las 3:00 de Lima. Tu pregunta sigue escrita; mientras tanto puedes "
                 "repasar tus tarjetas y simulacros guardados.",
                 "warning",
             )
             return
         self.send_btn.setEnabled(False)
-        self._update_countdown_banner()
-        self.rate_limit_banner.show()
+        self._countdown_remaining = max(5, retry_after)
+        self._show_countdown()
         self._countdown_timer.start()
 
     def _tick_countdown(self) -> None:
         self._countdown_remaining -= 1
-        if self._countdown_remaining <= 0:
-            self._countdown_timer.stop()
-            self.send_btn.setEnabled(True)
-            self.rate_limit_banner.show_message(
-                "Cuota por minuto renovada. Ya puedes pulsar «Preguntar»; tu pregunta sigue lista.",
-                "success",
-            )
+        if self._countdown_remaining > 0:
+            self._show_countdown()
             return
-        self._update_countdown_banner()
-
-    def _update_countdown_banner(self) -> None:
+        self._countdown_timer.stop()
+        self.send_btn.setEnabled(True)
         self.rate_limit_banner.show_message(
-            "Límite gratuito por minuto alcanzado (429). Tu pregunta se conservó intacta; "
-            f"podrás volver a enviarla en {self._countdown_remaining} s…",
+            "Listo: ya puedes pulsar «Preguntar». Tu pregunta sigue escrita.", "success"
+        )
+
+    def _show_countdown(self) -> None:
+        self.rate_limit_banner.show_message(
+            "Google limita cuántas preguntas gratuitas haces por minuto. Podrás enviar esta en "
+            f"{self._countdown_remaining} s; sigue escrita.",
             "warning",
         )
 
-    def _on_query_failed(self, error: str) -> None:
-        self._set_generating(False)
-        self._discard_pending()
-        self._restore_question()
-        self.send_btn.setEnabled(True)
-        self.rate_limit_banner.show_message(f"No se pudo completar la consulta: {error}", "error")
-
-    def _on_cite_clicked(self, message: _MessageWidget, number: int) -> None:
+    # ── Citas y exportación ───────────────────────────────────────
+    def _on_cite_clicked(self, message: MessageWidget, number: int) -> None:
         citation = message.citation(number)
-        if citation is None:
-            return
-        dialog = SourcePeekDialog(citation, self)
-        dialog.open_reader.connect(self._open_reader)
-        dialog.exec()
+        if citation is not None:
+            dialog = SourcePeekDialog(citation, self)
+            dialog.open_reader.connect(self._open_citation)
+            dialog.exec()
 
-    def _open_reader(self, citation: dict) -> None:
-        from zoom2txt.gui.reader_dialog import ReaderDialog
-
-        path = str(citation.get("path") or "")
-        if not path and citation.get("source_id"):
-            match = next(
-                (
-                    s
-                    for s in self.store.list_knowledge_sources(all_courses=True)
-                    if int(s["id"]) == int(citation["source_id"])
-                ),
-                None,
-            )
-            path = match["file_path"] if match else ""
-        if not path:
-            return
-        snippet_words = [w for w in str(citation.get("snippet", "")).split()[:6] if len(w) > 3]
-        ReaderDialog(
-            self.settings,
-            Path(path),
-            title=str(citation.get("source_title", "")),
-            parent=self.window(),
-            query=" ".join(snippet_words[:1]) if citation.get("snippet") and not citation.get("whole") else "",
-            engine=self.engine,
-            source_id=citation.get("source_id"),
-        ).exec()
-
-    def _clear_chat(self) -> None:
-        if self._current_session_id is not None and not self.is_busy_generating():
-            self.store.clear_chat_session(self._current_session_id)
-            self._render_messages([])
+    def _open_citation(self, citation: dict) -> None:
+        """Abre la fuente citada en el lector, en el lugar donde empieza el pasaje."""
+        start = "" if citation.get("whole") else citation.get("snippet", "")
+        self.read_requested.emit(
+            citation["path"],
+            citation["source_title"],
+            " ".join(start.split()[:CITED_WORDS]),
+            citation["source_id"],
+        )
 
     def _export_chat(self) -> None:
-        if self._current_session_id is None:
-            return
-        messages = self.store.get_chat_messages(self._current_session_id)
+        messages = self._messages()
         if not messages:
-            QMessageBox.information(
-                self, "Conversación vacía", "Aún no hay mensajes para exportar en esta vista."
-            )
+            QMessageBox.information(self, "Conversación vacía", "Aún no hay nada que exportar.")
             return
-
-        default_name = f"Zoom2TXT-Asistente-{datetime.now(UTC):%Y-%m-%d}.md"
+        now = datetime.now()
         selected, _ = QFileDialog.getSaveFileName(
             self,
-            "Exportar conversación de estudio",
-            str(Path.home() / default_name),
+            "Exportar conversación",
+            str(Path.home() / f"Zoom2TXT-Asistente-{now:%Y-%m-%d}.md"),
             "Markdown (*.md);;Texto plano (*.txt)",
         )
         if not selected:
             return
-        dest = Path(selected)
-        lines = [
-            f"# Asistente IA Zoom2TXT — {self.current_course_name()}",
-            f"Exportado: {datetime.now(UTC):%Y-%m-%d %H:%M UTC}",
-            "",
-        ]
-        for msg in messages:
-            speaker = (
-                "Estudiante"
-                if msg["role"] == "user"
-                else f"Asistente ({model_label(msg.get('model_used') or '') or 'IA'})"
-            )
-            lines.append(f"## {speaker}")
-            lines.append(msg["content"])
-            numbered = [c for c in msg.get("citations", []) if isinstance(c, dict) and c.get("n")]
+        lines = [f"# {self.current_course_name()}", f"Exportado el {now:%d/%m/%Y a las %H:%M}", ""]
+        for message in messages:
+            asked = message["role"] == "user"
+            lines += ["## Pregunta" if asked else "## Respuesta", message["content"], ""]
+            numbered = [c for c in message["citations"] if c.get("n")]
             if numbered:
-                lines.append("")
                 lines.append("**Fuentes citadas**")
                 for c in numbered:
-                    where = f" ({c['locator']})" if c.get("locator") else ""
-                    lines.append(f"- [{c['n']}] {c.get('source_title', '')} — {c.get('course_name', '')}{where}")
-            lines.append("")
-
+                    where = ", ".join(filter(None, (c["course_name"], c["locator"])))
+                    lines.append(f"- [{c['n']}] {c['source_title']} ({where})")
+                lines.append("")
         try:
-            atomic_write(dest, "\n".join(lines))
-            QMessageBox.information(
-                self,
-                "Conversación exportada",
-                f"Se guardó la conversación en:\n{dest}",
-            )
+            atomic_write(Path(selected), "\n".join(lines))
         except OSError as exc:
-            QMessageBox.warning(self, "Error al exportar", str(exc))
+            QMessageBox.warning(self, "No se pudo exportar", str(exc))
+            return
+        self._set_status(f"Conversación guardada en {selected}")
 
-    def _workers(self) -> tuple:
-        return (
+    # ── Hilos ─────────────────────────────────────────────────────
+    def _workers(self) -> list:
+        workers = (
             self.sync_worker,
             self.ingest_worker,
             self.query_worker,
-            self.test_worker,
             self.study_worker,
             self.models_worker,
         )
+        return [worker for worker in workers if worker is not None and worker.isRunning()]
 
-    def is_busy(self) -> bool:
-        return any(w and w.isRunning() for w in self._workers())
+    def busy(self) -> bool:
+        return bool(self._workers())
 
-    def cancel_all(self, wait_ms: int = 2000) -> None:
-        """Pide a todos los hilos que terminen. Con ``wait_ms=0`` solo avisa."""
+    def stop(self) -> None:
         self._countdown_timer.stop()
-        self._stream_timer.stop()
-        for w in self._workers():
-            if w and w.isRunning():
-                if hasattr(w, "cancel"):
-                    w.cancel()
-                w.requestInterruption()
-                if wait_ms:
-                    w.wait(wait_ms)
-
-    def closeEvent(self, event) -> None:
-        self.cancel_all()
-        super().closeEvent(event)
+        for worker in self._workers():
+            worker.cancel()

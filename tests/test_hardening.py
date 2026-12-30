@@ -587,54 +587,6 @@ Repite.
         }
         return video, youtube
 
-    @unittest.skip("Edición Gemini: flujo de YouTube no incluido (ver test_gemini_engine.py)")
-    def test_resume_waiting_does_not_reupload(self):
-        video, youtube = self._pipeline_stubs()
-        target = self.s.transcripts_dir / "result.txt"
-        atomic_write(target, VTT)
-        with (
-            patch.object(pipeline, "descargar_zoom", return_value=video) as dl,
-            patch.object(pipeline, "get_authenticated_service", return_value=youtube),
-            patch.object(pipeline, "subir_a_youtube", return_value="12345678901") as up,
-            patch.object(pipeline, "descargar_subtitulos", side_effect=[None, target]),
-        ):
-            args = (
-                "https://example.invalid/rec",
-                "",
-                "Clase",
-                self.s,
-                lambda _: None,
-                lambda _: None,
-                threading.Event(),
-            )
-            self.assertEqual(pipeline.run_pipeline(*args), (None, "12345678901"))
-            self.assertEqual(pipeline.run_pipeline(*args)[0], target)
-            self.assertEqual(dl.call_count, 1)
-            self.assertEqual(up.call_count, 1)
-
-    @unittest.skip("Edición Gemini: flujo de YouTube no incluido (ver test_gemini_engine.py)")
-    def test_unknown_upload_cannot_repeat(self):
-        video, youtube = self._pipeline_stubs()
-        with (
-            patch.object(pipeline, "descargar_zoom", return_value=video),
-            patch.object(pipeline, "get_authenticated_service", return_value=youtube),
-            patch.object(pipeline, "subir_a_youtube", side_effect=TimeoutError("uncertain")) as up,
-        ):
-            args = (
-                "https://example.invalid/rec",
-                "",
-                "Clase",
-                self.s,
-                lambda _: None,
-                lambda _: None,
-                threading.Event(),
-            )
-            with self.assertRaises(TimeoutError):
-                pipeline.run_pipeline(*args)
-            with self.assertRaises(RuntimeError):
-                pipeline.run_pipeline(*args)
-            self.assertEqual(up.call_count, 1)
-
     def client(self):
         c = bc.BlackboardClient.__new__(bc.BlackboardClient)
         c.base = "https://example.invalid"

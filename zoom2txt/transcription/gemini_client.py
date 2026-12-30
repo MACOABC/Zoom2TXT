@@ -14,7 +14,7 @@ from pathlib import Path
 
 from zoom2txt import background
 from zoom2txt.google_errors import classify_error
-from zoom2txt.progress import STAGE_CAPTIONS, report
+from zoom2txt.progress import STAGE_TRANSCRIBE, report
 from zoom2txt.security import redact
 from zoom2txt.transcription import timing
 from zoom2txt.transcription.quality import (
@@ -220,7 +220,7 @@ class GeminiTranscriber:
         self._wait(0, cancel)
         remaining = self._turns.wait_seconds(model, tokens, self._clock())
         if remaining > 1:
-            report(log, STAGE_CAPTIONS, None, f"Esperando el turno de Gemini ({remaining:.0f} s)…")
+            report(log, STAGE_TRANSCRIBE, None, f"Esperando el turno de Gemini ({remaining:.0f} s)…")
             self._wait(remaining, cancel)
         self._turns.note(model, tokens, self._clock())
 

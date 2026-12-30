@@ -269,6 +269,19 @@ def save_deck(store, result: StudyResult, scope: str) -> str:
     return deck_id
 
 
+def result_from_deck(deck: dict) -> StudyResult:
+    """El mazo guardado, listo para volver a abrirlo sin gastar cuota."""
+    return StudyResult(
+        kind=deck["deck_type"],
+        tool=deck["tool"],
+        title=deck["title"],
+        items=deck["items"],
+        citations=deck["citations"],
+        model_used=deck["model"],
+        deck_id=deck["id"],
+    )
+
+
 def list_decks(store, kind: str | None = None) -> list[dict]:
     decks = [d for d in store.list("study_deck") if d.get("items")]
     if kind:

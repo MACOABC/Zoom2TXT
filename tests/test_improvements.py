@@ -50,22 +50,6 @@ class ImprovementsTests(unittest.TestCase):
             for i in range(3)
         ]
 
-    @unittest.skip("Edición Gemini: flujo de YouTube no incluido (ver test_gemini_engine.py)")
-    def test_upload_pass_never_queries_or_waits_for_captions(self):
-        video, api = self._pipeline_stubs()
-        with (
-            patch.object(pipeline, "get_authenticated_service", return_value=api),
-            patch.object(pipeline, "descargar_zoom", return_value=video),
-            patch.object(pipeline, "subir_a_youtube", return_value="testVIDEO01"),
-            patch.object(pipeline, "descargar_subtitulos") as captions,
-            patch.object(pipeline, "eliminar_video") as delete,
-        ):
-            self.assertEqual(self.run_job(defer_captions=True), (None, "testVIDEO01"))
-        captions.assert_not_called()
-        delete.assert_not_called()
-        api.videos.assert_not_called()
-        self.assertEqual(StateStore(self.s).get("job", "fixture")["status"], "waiting_captions")
-
     def test_all_uploads_precede_round_robin_caption_checks(self):
         state = StateStore(self.s)
         events = []
@@ -140,80 +124,6 @@ class ImprovementsTests(unittest.TestCase):
         self.assertTrue(all(row["status"] == "waiting_captions" for row in state.list("job")))
         self.assertFalse(Registry(self.s).records())
 
-    @unittest.skip("Edición Gemini: flujo de YouTube no incluido (ver test_gemini_engine.py)")
-    def test_compulsory_deletion_retries_without_uploading_or_transcribing_again(self):
-        video, api = self._pipeline_stubs()
-        txt = self.s.transcripts_dir / "synthetic.txt"
-        txt.write_text("Texto verificado", encoding="utf-8")
-        self.s.auto_delete_youtube = False  # Old saved preference cannot disable cleanup.
-        state = StateStore(self.s)
-        with (
-            patch.object(pipeline, "get_authenticated_service", return_value=api),
-            patch.object(pipeline, "descargar_zoom", return_value=video) as download,
-            patch.object(pipeline, "subir_a_youtube", return_value="testVIDEO01") as upload,
-            patch.object(pipeline, "descargar_subtitulos", return_value=txt) as captions,
-            patch.object(
-                pipeline, "eliminar_video", side_effect=[TimeoutError("fixture"), None]
-            ) as delete,
-        ):
-            self.run_job()
-            first = state.get("job", "fixture")
-            self.assertEqual(first["status"], "cleanup_pending")
-            self.assertTrue(first["cleanup_pending"])
-            self.assertEqual(first["txt_hash"], digest(txt))
-            pipeline.retry_pending_cleanup(self.s, lambda _: None, threading.Event())
-            completed = state.get("job", "fixture")
-            self.assertEqual(completed["status"], "done")
-            self.assertTrue(completed["youtube_deleted"])
-            self.assertFalse(completed["cleanup_pending"])
-            self.run_job()
-        self.assertEqual(download.call_count, 1)
-        self.assertEqual(upload.call_count, 1)
-        self.assertEqual(captions.call_count, 1)
-        self.assertEqual(delete.call_count, 2)
-
-    @unittest.skip("Edición Gemini: flujo de YouTube no incluido (ver test_gemini_engine.py)")
-    def test_missing_optional_copy_does_not_delay_remote_deletion(self):
-        _, api = self._pipeline_stubs()
-        txt = self.s.transcripts_dir / "synthetic.txt"
-        txt.write_text("Texto verificado", encoding="utf-8")
-        self.s.drive_dir = str(self.root / "unavailable-copy")
-        state = StateStore(self.s)
-        state.put(
-            "job",
-            "fixture",
-            status="cleanup_pending",
-            txt=str(txt),
-            txt_hash=digest(txt),
-            video_id="testVIDEO01",
-            cleanup_pending=True,
-        )
-        with (
-            patch.object(pipeline, "get_authenticated_service", return_value=api),
-            patch.object(pipeline, "eliminar_video") as delete,
-        ):
-            self.run_job()
-        delete.assert_called_once()
-        job = state.get("job", "fixture")
-        self.assertTrue(job["youtube_deleted"])
-        self.assertEqual(job["status"], "sync_pending")
-
-    @unittest.skip("Edición Gemini: flujo de YouTube no incluido (ver test_gemini_engine.py)")
-    def test_empty_transcript_never_triggers_remote_deletion(self):
-        video, api = self._pipeline_stubs()
-        txt = self.s.transcripts_dir / "empty.txt"
-        txt.write_bytes(b"")
-        with (
-            patch.object(pipeline, "get_authenticated_service", return_value=api),
-            patch.object(pipeline, "descargar_zoom", return_value=video),
-            patch.object(pipeline, "subir_a_youtube", return_value="testVIDEO01"),
-            patch.object(pipeline, "descargar_subtitulos", return_value=txt),
-            patch.object(pipeline, "eliminar_video") as delete,
-        ):
-            with self.assertRaisesRegex(ValueError, "TXT"):
-                self.run_job()
-        delete.assert_not_called()
-
     def test_modified_transcript_keeps_deletion_pending(self):
         txt = self.s.transcripts_dir / "synthetic.txt"
         txt.write_text("Original", encoding="utf-8")
@@ -242,30 +152,6 @@ class ImprovementsTests(unittest.TestCase):
         with patch.object(workers, "run_pipeline", return_value=(txt, "testVIDEO01")):
             workers.QueueWorker([item], "", self.s).run()
         self.assertFalse(Registry(self.s).is_processed(item["course_id"], item["meeting_id"]))
-
-    @unittest.skip("Edición Gemini: flujo de YouTube no incluido (ver test_gemini_engine.py)")
-    def test_cleanup_after_restart_updates_recording_registry(self):
-        _, api = self._pipeline_stubs()
-        txt = self.s.transcripts_dir / "synthetic.txt"
-        txt.write_text("Texto", encoding="utf-8")
-        state = StateStore(self.s)
-        state.put(
-            "job",
-            "fixture",
-            status="cleanup_pending",
-            txt=str(txt),
-            txt_hash=digest(txt),
-            video_id="testVIDEO01",
-            cleanup_pending=True,
-            course_id="c",
-            meeting_id="m",
-        )
-        with (
-            patch.object(pipeline, "get_authenticated_service", return_value=api),
-            patch.object(pipeline, "eliminar_video"),
-        ):
-            pipeline.retry_pending_cleanup(self.s, lambda _: None, threading.Event())
-        self.assertTrue(Registry(self.s).is_processed("c", "m"))
 
     def test_network_failure_does_not_request_another_blackboard_login(self):
         client = bc.BlackboardClient("https://example.invalid")

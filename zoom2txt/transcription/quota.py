@@ -6,7 +6,6 @@ import hashlib
 import time
 
 from zoom2txt.ai_models import next_pacific_midnight
-from zoom2txt.workflow import DailyLimitReached
 
 MODEL = "gemini-transcribe-1"
 LEGACY_TRANSCRIBE_MODEL = "gemini-3.5-transcribe"
@@ -30,7 +29,7 @@ QUOTA_MESSAGE = (
 )
 
 
-class GeminiDailyQuota(DailyLimitReached):
+class GeminiDailyQuota(RuntimeError):
     """Se agotó la cuota gratuita diaria de Gemini: la clase sigue mañana."""
 
     def __init__(self, message: str = QUOTA_MESSAGE, retry_after: float = 0.0):

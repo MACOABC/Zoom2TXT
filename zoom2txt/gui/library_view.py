@@ -1,20 +1,16 @@
-"""Biblioteca: reconoce en disco las transcripciones ya generadas, las resume en
-indicadores y gráficos, y permite encontrarlas por nombre, curso o por lo que se
-dijo en clase. Cada una se abre en el lector integrado o se lleva al asistente."""
+"""Biblioteca: tus transcripciones, para encontrarlas por nombre, curso o por lo que se dijo.
+
+Cada una se lee en el lector integrado o se lleva al asistente."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt, QThread, QTimer, QUrl, Signal
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtCore import QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtWidgets import (
-    QAbstractItemView,
     QApplication,
     QComboBox,
-    QGridLayout,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
     QListWidget,
     QListWidgetItem,
@@ -27,9 +23,15 @@ from PySide6.QtWidgets import (
 
 from zoom2txt import library
 from zoom2txt.config import Settings
-from zoom2txt.gui import style, widgets
+from zoom2txt.gui import files, widgets
 from zoom2txt.gui.charts import BarChart
-from zoom2txt.gui.command_palette import _fold, highlight_snippet
+from zoom2txt.gui.command_palette import fold, highlight_snippet
+from zoom2txt.rag_engine import RAGEngine
+from zoom2txt.security import redact
+
+PATH_ROLE = Qt.ItemDataRole.UserRole
+SEARCH_ROLE = Qt.ItemDataRole.UserRole + 2  # el texto por el que se encuentra la fila
+MIN_CONTENT_QUERY = 3
 
 
 class LibraryLoader(QThread):
@@ -38,368 +40,301 @@ class LibraryLoader(QThread):
 
     def __init__(self, settings, parent=None):
         super().__init__(parent)
-        self.settings = settings
+        self._settings = settings
 
     def run(self):
         try:
-            self.loaded.emit(library.scan_library(self.settings, self.isInterruptionRequested))
-        except Exception as exc:
-            self.failed.emit(str(exc))
-
-
-class _SortItem(QTableWidgetItem):
-    """Celda que muestra un texto formateado pero se ordena por su valor real."""
-
-    def __init__(self, text: str, key):
-        super().__init__(text)
-        self._key = key
-
-    def __lt__(self, other) -> bool:
-        if isinstance(other, _SortItem):
-            return self._key < other._key
-        return super().__lt__(other)
+            self.loaded.emit(library.scan_library(self._settings, self.isInterruptionRequested))
+        except Exception as exc:  # noqa: BLE001 — la pantalla muestra el motivo
+            self.failed.emit(redact(exc))
 
 
 class _HitRow(QWidget):
+    """Una coincidencia dentro del texto de una clase."""
+
     def __init__(self, hit: dict):
         super().__init__()
         lay = QVBoxLayout(self)
         lay.setContentsMargins(10, 8, 10, 8)
         lay.setSpacing(2)
-        where = " · ".join(x for x in (hit.get("course_name", ""), hit.get("locator", "")) if x)
-        head = widgets.ElidedLabel(hit.get("title", "") + (f"  —  {where}" if where else ""))
+        title = library.friendly_title(hit["title"], is_class=hit["source_type"] == "transcript")
+        head = widgets.ElidedLabel(
+            " · ".join(filter(None, (title, hit["course_name"], hit["locator"])))
+        )
         head.setObjectName("h3")
-        lay.addWidget(head)
-        excerpt = QLabel(highlight_snippet(hit.get("snippet", "")))
+        excerpt = QLabel(highlight_snippet(hit["snippet"]))
         excerpt.setTextFormat(Qt.TextFormat.RichText)
         excerpt.setObjectName("muted")
         excerpt.setWordWrap(True)
+        lay.addWidget(head)
         lay.addWidget(excerpt)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
 
 
 class LibraryView(QWidget):
     ask_requested = Signal(str)
+    read_requested = Signal(str, str, str, object)  # (ruta, título, búsqueda, fuente o None)
 
     def __init__(self, settings: Settings):
         super().__init__()
-        self.settings = settings
-        self._loader = None
-        self._stats: library.LibraryStats | None = None
-        self._engine = None
+        self._settings = settings
+        self._loader: LibraryLoader | None = None
+        self._engine: RAGEngine | None = None
         self._hits: list[dict] = []
-        self._card_columns = 0
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(14)
+        lay.setSpacing(12)
+        lay.addLayout(self._build_filters())
 
-        top = QHBoxLayout()
-        top.setSpacing(8)
-        self.search = widgets.SearchField("Buscar por nombre, curso o por algo dicho en clase…")
-        self.search.textChanged.connect(self._schedule_filter)
-        self.course_filter = QComboBox()
-        self.course_filter.setAccessibleName("Filtrar la biblioteca por curso")
-        self.course_filter.setMinimumWidth(170)
-        self.course_filter.addItem("Todos los cursos", "")
-        self.course_filter.currentIndexChanged.connect(self._apply_filter)
-        open_dir = widgets.button("Abrir carpeta", "folder-open", "secondary")
-        open_dir.clicked.connect(self._open_transcripts)
-        refresh = widgets.icon_button("refresh-cw", "Actualizar la biblioteca")
-        refresh.clicked.connect(self.refresh)
-        top.addWidget(self.search, 1)
-        top.addWidget(self.course_filter)
-        top.addWidget(open_dir)
-        top.addWidget(refresh)
-        lay.addLayout(top)
-
-        self.cards_host = QWidget()
-        self.cards_grid = QGridLayout(self.cards_host)
-        self.cards_grid.setContentsMargins(0, 0, 0, 0)
-        self.cards_grid.setSpacing(12)
+        cards = QHBoxLayout()
+        cards.setSpacing(12)
         self.card_txt = widgets.KpiCard("file-check", "Transcripciones", "SUCCESS")
         self.card_words = widgets.KpiCard("text-search", "Palabras", "LINK")
-        self.card_courses = widgets.KpiCard("graduation-cap", "Cursos", "VIOLET")
         self.card_videos = widgets.KpiCard("hard-drive", "Videos en disco", "INFO")
-        self._stat_cards = [self.card_txt, self.card_words, self.card_courses, self.card_videos]
-        lay.addWidget(self.cards_host)
+        for card in (self.card_txt, self.card_words, self.card_videos):
+            cards.addWidget(card, 1)
+        self.cards = QWidget()
+        cards.setContentsMargins(0, 0, 0, 0)
+        self.cards.setLayout(cards)
+        lay.addWidget(self.cards)
 
-        self.hint = QLabel("")
-        self.hint.setObjectName("muted")
-        self.hint.setWordWrap(True)
-        lay.addWidget(self.hint)
-
-        self.table = QTableWidget(0, 5)
-        self.table.setHorizontalHeaderLabels(
-            ["Clase", "Curso", "Semana", "Palabras aprox.", "Actualizado"]
+        self.table = widgets.data_table(
+            (("Clase", 0), ("Curso", 0), ("Palabras", 100), ("Guardada", 120)), rows=6, select=True
         )
-        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        self.table.verticalHeader().setVisible(False)
-        self.table.setColumnWidth(2, 80)
-        self.table.setColumnWidth(3, 130)
-        self.table.setColumnWidth(4, 160)
-        style.configure_table(self.table)
-        self.table.setMinimumHeight(style.HEADER_HEIGHT + 6 * style.ROW_HEIGHT + 2)
-        self.table.setShowGrid(False)
-        self.table.setMouseTracking(True)
+        self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         self.table.setSortingEnabled(True)
-        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._context_menu)
-        self.table.doubleClicked.connect(self._open_selected)
+        self.table.doubleClicked.connect(self._read)
+        self.table.itemSelectionChanged.connect(self._selection_changed)
         lay.addWidget(self.table, 3)
-
         self.empty = widgets.EmptyState(
             "library",
             "Tu biblioteca está vacía",
-            "Procesa clases en «Clases» o «Manual» y sus transcripciones aparecerán aquí, "
-            "listas para leer, buscar y consultar con el asistente.",
+            "Cuando transcribas una clase, su texto aparecerá aquí para leerlo, buscar en él y "
+            "consultarlo con el asistente.",
         )
         self.empty.setObjectName("card")
         self.empty.hide()
         lay.addWidget(self.empty, 3)
+        lay.addLayout(self._build_actions())
 
-        self.hits_title = QLabel("Dentro del contenido")
+        self.hits_title = QLabel("Dentro de tus clases")
         self.hits_title.setObjectName("eyebrow")
-        self.hits_title.hide()
-        lay.addWidget(self.hits_title)
         self.hits_list = QListWidget()
         self.hits_list.setObjectName("palette")
         self.hits_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.hits_list.setMinimumHeight(150)
+        self.hits_list.setMinimumHeight(180)
         self.hits_list.itemActivated.connect(self._open_hit)
         self.hits_list.itemClicked.connect(self._open_hit)
+        self.hits_title.hide()
         self.hits_list.hide()
+        lay.addWidget(self.hits_title)
         lay.addWidget(self.hits_list, 2)
 
-        self.charts_host = QWidget()
-        charts = QHBoxLayout(self.charts_host)
+        charts = QHBoxLayout()
         charts.setContentsMargins(0, 0, 0, 0)
         charts.setSpacing(12)
         self.chart_week = BarChart("Clases por semana", [])
         self.chart_course = BarChart("Clases por curso", [], accent="VIOLET")
         charts.addWidget(self.chart_week, 1)
         charts.addWidget(self.chart_course, 1)
-        lay.addWidget(self.charts_host)
+        self.charts = QWidget()
+        self.charts.setLayout(charts)
+        lay.addWidget(self.charts)
 
         self._filter_timer = QTimer(self)
         self._filter_timer.setSingleShot(True)
         self._filter_timer.setInterval(180)
         self._filter_timer.timeout.connect(self._apply_filter)
-        self._reflow_cards()
+
+    def _build_filters(self) -> QHBoxLayout:
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        self.search = widgets.SearchField("Buscar por nombre, curso o por algo dicho en clase…")
+        self.search.textChanged.connect(lambda: self._filter_timer.start())
+        self.course_filter = QComboBox()
+        self.course_filter.setAccessibleName("Filtrar la biblioteca por curso")
+        self.course_filter.setMinimumWidth(190)
+        self.course_filter.currentIndexChanged.connect(lambda: self._apply_filter())
+        folder = widgets.button("Abrir carpeta", "folder-open", "secondary")
+        folder.clicked.connect(lambda: files.open_folder(self._settings.transcripts_dir))
+        refresh = widgets.icon_button("refresh-cw", "Actualizar la biblioteca")
+        refresh.clicked.connect(self.refresh)
+        top.addWidget(self.search, 1)
+        top.addWidget(self.course_filter)
+        top.addWidget(folder)
+        top.addWidget(refresh)
+        return top
+
+    def _build_actions(self) -> QHBoxLayout:
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.hint = QLabel()
+        self.hint.setObjectName("muted")
+        self.hint.setWordWrap(True)
+        row.addWidget(self.hint, 1)
+        self.actions = (
+            ("Leer", "book-open", self._read),
+            ("Preguntar al asistente", "sparkles", self._ask),
+            ("Copiar el texto", "copy", self._copy),
+            ("Mostrar en su carpeta", "folder-open", self._reveal),
+        )
+        self.action_buttons = []
+        for text, icon, run in self.actions[:2]:
+            button = widgets.button(text, icon, "secondary")
+            button.clicked.connect(run)
+            button.hide()
+            row.addWidget(button)
+            self.action_buttons.append(button)
+        return row
+
+    # ── Estado ────────────────────────────────────────────────────
+    def busy(self) -> bool:
+        return self._loader is not None and self._loader.isRunning()
+
+    def stop(self) -> None:
+        if self._loader is not None:
+            self._loader.requestInterruption()
+
+    def settings_changed(self) -> None:
+        self._engine = None  # puede ser otra cuenta, con otras fuentes
 
     # ── Datos ─────────────────────────────────────────────────────
     def refresh(self) -> None:
-        if self._loader and self._loader.isRunning():
+        if self.busy():
             return
-        self.hint.setText("Leyendo biblioteca… Puedes seguir usando la aplicación.")
-        self._loader = LibraryLoader(self.settings, self)
+        if not self.table.rowCount():
+            self.hint.setText("Leyendo tus transcripciones…")
+        self._loader = LibraryLoader(self._settings, self)
         self._loader.loaded.connect(self._loaded)
         self._loader.failed.connect(
-            lambda msg: self.hint.setText("No se pudo leer la biblioteca: " + msg)
+            lambda text: self.hint.setText("No se pudo leer la biblioteca: " + text)
         )
         self._loader.start()
 
-    def _loaded(self, stats):
-        self._stats = stats
-        self._fill_cards(stats)
-        self._fill_charts(stats)
+    def _loaded(self, stats: library.LibraryStats) -> None:
+        count = len(stats.items)
+        words = f"{stats.total_words:,}".replace(",", " ")
+        average = round(stats.total_words / count) if count else 0
+        courses = len(stats.by_course)
+        self.card_txt.set_value(str(count), f"de {courses} curso{'s' if courses != 1 else ''}")
+        self.card_words.set_value(words, f"unas {average} por clase" if count else "")
+        self.card_videos.set_value(str(stats.videos), library.human_size(stats.videos_size))
+        self.chart_week.set_data([(f"S{week}", n) for week, n in sorted(stats.by_week.items())])
+        self.chart_course.set_data(stats.by_course.most_common())
         self._fill_courses(stats)
         self._fill_table(stats)
         self._apply_filter()
-
-    def _fill_cards(self, stats: library.LibraryStats) -> None:
-        self.card_txt.set_value(str(stats.txt_count), "listas para NotebookLM")
-        self.card_words.set_value(
-            f"{stats.total_words:,}".replace(",", " "), f"~{stats.avg_words} por clase"
-        )
-        self.card_courses.set_value(str(len(stats.by_course)), "con clases guardadas")
-        self.card_videos.set_value(str(stats.videos), library.human_size(stats.videos_size))
-
-    def resizeEvent(self, event) -> None:
-        super().resizeEvent(event)
-        self._reflow_cards()
-
-    def _reflow_cards(self) -> None:
-        columns = 4 if self.width() >= 800 else 2
-        if self._card_columns == columns:
-            return
-        while self.cards_grid.count():
-            self.cards_grid.takeAt(0)
-        for column in range(4):
-            self.cards_grid.setColumnStretch(column, 1 if column < columns else 0)
-        for index, card in enumerate(self._stat_cards):
-            self.cards_grid.addWidget(card, index // columns, index % columns)
-        self._card_columns = columns
-
-    def _fill_charts(self, stats: library.LibraryStats) -> None:
-        week_data = [(f"S{w}", stats.by_week[w]) for w in sorted(stats.by_week)]
-        self.chart_week.set_data(week_data)
-        course_data = [
-            (self._abbrev(name), n)
-            for name, n in sorted(stats.by_course.items(), key=lambda x: -x[1])
-        ]
-        self.chart_course.set_data(course_data)
 
     def _fill_courses(self, stats: library.LibraryStats) -> None:
         previous = self.course_filter.currentData()
         self.course_filter.blockSignals(True)
         self.course_filter.clear()
         self.course_filter.addItem("Todos los cursos", "")
-        for name in sorted(stats.by_course, key=str.casefold):
-            self.course_filter.addItem(f"{name} ({stats.by_course[name]})", name)
-        index = self.course_filter.findData(previous)
-        self.course_filter.setCurrentIndex(max(0, index))
+        for name, count in sorted(stats.by_course.items(), key=lambda row: fold(row[0])):
+            self.course_filter.addItem(f"{name} ({count})", name)
+        self.course_filter.setCurrentIndex(max(0, self.course_filter.findData(previous)))
         self.course_filter.blockSignals(False)
 
-    @staticmethod
-    def _abbrev(name: str) -> str:
-        # 'AprendizDeMaquina' → 'AprDeMaq' (primeras letras de mayúsculas)
-        import re
-
-        parts = re.findall(r"[A-Z][a-z]*", name) or [name]
-        return "".join(p[:3] for p in parts)[:10]
-
     def _fill_table(self, stats: library.LibraryStats) -> None:
+        selected = self._selected_path()
         self.table.setSortingEnabled(False)
-        self.table.setRowCount(0)
-        for it in sorted(stats.items, key=lambda x: x.modified, reverse=True):
-            row = self.table.rowCount()
-            self.table.insertRow(row)
-            name_item = QTableWidgetItem(it.name)
-            name_item.setData(Qt.ItemDataRole.UserRole, str(it.path))
-            week_item = _SortItem(f"S{it.week}" if it.week else "—", it.week or 0)
-            words_item = _SortItem(f"{it.words:,}".replace(",", " "), int(it.words))
-            date_item = _SortItem(it.modified.strftime("%d/%m/%Y %H:%M"), it.modified.timestamp())
-            cells = [name_item, QTableWidgetItem(it.course), week_item, words_item, date_item]
-            for col, cell in enumerate(cells):
-                cell.setToolTip(str(cell.text()))
-                if col in (2, 3):
-                    cell.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                self.table.setItem(row, col, cell)
+        self.table.setRowCount(len(stats.items))
+        for row, item in enumerate(sorted(stats.items, key=lambda x: x.modified, reverse=True)):
+            title = library.friendly_title(item.name)
+            name = widgets.SortItem(title, item.order)
+            name.setToolTip(item.name)
+            name.setData(PATH_ROLE, str(item.path))
+            name.setData(SEARCH_ROLE, fold(f"{title} {item.name} {item.course}"))
+            course = QTableWidgetItem(item.course)
+            course.setToolTip(item.course)
+            words = widgets.SortItem(f"{item.words:,}".replace(",", " "), item.words)
+            saved = widgets.SortItem(f"{item.modified:%d/%m/%Y}", item.modified)
+            for column, cell in enumerate((name, course, words, saved)):
+                self.table.setItem(row, column, cell)
         self.table.setSortingEnabled(True)
+        for row in range(self.table.rowCount()):
+            if selected and self.table.item(row, 0).data(PATH_ROLE) == selected:
+                self.table.selectRow(row)
 
     # ── Filtro y búsqueda de contenido ────────────────────────────
-    def _schedule_filter(self) -> None:
-        self._filter_timer.start()
-
     def _apply_filter(self) -> None:
-        query = _fold(self.search.text()).strip()
-        course = self.course_filter.currentData() or ""
+        query = self.search.text().strip()
+        words = fold(query).split()
+        course = self.course_filter.currentData()
+        total = self.table.rowCount()
         visible = 0
-        for row in range(self.table.rowCount()):
-            name = self.table.item(row, 0)
-            course_cell = self.table.item(row, 1)
-            haystack = _fold(f"{name.text()} {course_cell.text()}")
-            match = all(word in haystack for word in query.split()) if query else True
-            if course and course_cell.text() != course:
-                match = False
+        for row in range(total):
+            text = self.table.item(row, 0).data(SEARCH_ROLE)
+            match = all(word in text for word in words) and (
+                not course or self.table.item(row, 1).text() == course
+            )
             self.table.setRowHidden(row, not match)
             visible += match
-        total = self.table.rowCount()
-        self._search_content(self.search.text().strip())
-        has_any = total > 0
-        self.table.setVisible(has_any)
-        self.empty.setVisible(not has_any)
-        self.charts_host.setVisible(has_any and not query)
-        self.cards_host.setVisible(not query or has_any)
-        if not has_any:
+        self._search_content(query)
+        self.table.setVisible(total > 0)
+        self.empty.setVisible(not total)
+        self.cards.setVisible(total > 0 and not query)
+        self.charts.setVisible(total > 0 and not query)
+        if not total:
             self.hint.setText("")
         elif query or course:
-            extra = f" · {len(self._hits)} coincidencias dentro del contenido" if self._hits else ""
-            self.hint.setText(f"{visible} de {total} transcripciones coinciden por nombre{extra}.")
+            self.hint.setText(f"{visible} de {total} transcripciones.")
         else:
-            self.hint.setText(
-                "Doble clic para leer. Clic derecho para más acciones. "
-                "Texto consolidado sin etiquetas ni repeticiones técnicas."
-            )
+            self.hint.setText("Doble clic para leer una clase.")
 
     def _search_content(self, query: str) -> None:
         self._hits = []
         self.hits_list.clear()
-        if len(query) >= 3:
-            try:
-                if self._engine is None:
-                    from zoom2txt.rag_engine import RAGEngine
-
-                    self._engine = RAGEngine(self.settings)
-                self._hits = self._engine.search_text(query, limit=20)
-            except Exception:  # noqa: BLE001 — sin índice todavía: solo filtra por nombre
-                self._hits = []
+        if len(query) >= MIN_CONTENT_QUERY:
+            self._engine = self._engine or RAGEngine(self._settings)
+            self._hits = self._engine.search_text(query, limit=20)
         for hit in self._hits:
             item = QListWidgetItem(self.hits_list)
             row = _HitRow(hit)
             item.setSizeHint(QSize(0, max(56, row.sizeHint().height())))
             self.hits_list.setItemWidget(item, row)
-            row.show()
         self.hits_title.setVisible(bool(self._hits))
         self.hits_list.setVisible(bool(self._hits))
 
-    # ── Acciones ──────────────────────────────────────────────────
+    # ── Acciones sobre la clase elegida ───────────────────────────
     def _selected_path(self) -> str:
-        row = self.table.currentRow()
-        if row < 0:
-            return ""
-        item = self.table.item(row, 0)
-        return str(item.data(Qt.ItemDataRole.UserRole) or "") if item else ""
+        rows = self.table.selectionModel().selectedRows()
+        return rows[0].data(PATH_ROLE) if rows else ""
 
-    def _open_reader(self, path: str, title: str = "", query: str = "", source_id=None) -> None:
-        if not path:
-            return
-        from zoom2txt.gui.reader_dialog import ReaderDialog
+    def _selection_changed(self) -> None:
+        for button in self.action_buttons:
+            button.setVisible(bool(self._selected_path()))
 
-        dialog = ReaderDialog(
-            self.settings, Path(path), title=title, parent=self.window(), query=query,
-            engine=self._engine, source_id=source_id,
-        )  # fmt: skip
-        dialog.ask_requested.connect(self.ask_requested.emit)
-        dialog.exec()
-
-    def _open_selected(self) -> None:
+    def _read(self) -> None:
         path = self._selected_path()
-        if path and Path(path).exists():
-            self._open_reader(path, query=self.search.text().strip())
+        name = Path(path).name[: -len(library.TXT_SUFFIX)]
+        title = library.friendly_title(name, with_course=True)
+        self.read_requested.emit(path, title, self.search.text().strip(), None)
+
+    def _ask(self) -> None:
+        self.ask_requested.emit(self._selected_path())
+
+    def _copy(self) -> None:
+        text = Path(self._selected_path()).read_text(encoding="utf-8", errors="replace")
+        QApplication.clipboard().setText(text)
+
+    def _reveal(self) -> None:
+        files.reveal(Path(self._selected_path()))
 
     def _open_hit(self, item: QListWidgetItem) -> None:
-        row = self.hits_list.row(item)
-        if 0 <= row < len(self._hits):
-            hit = self._hits[row]
-            self._open_reader(hit["path"], hit["title"], self.search.text().strip(), hit["source_id"])
+        hit = self._hits[self.hits_list.row(item)]
+        self.read_requested.emit(
+            hit["path"], hit["title"], self.search.text().strip(), hit["source_id"]
+        )
 
     def _context_menu(self, position) -> None:
         index = self.table.indexAt(position)
         if not index.isValid():
             return
         self.table.selectRow(index.row())
-        path = self._selected_path()
-        if not path:
-            return
         menu = QMenu(self)
-        menu.addAction("Leer en Zoom2TXT", self._open_selected)
-        menu.addAction("Preguntar al asistente sobre esta clase", lambda: self.ask_requested.emit(path))
-        menu.addSeparator()
-        menu.addAction("Copiar el texto completo", lambda: self._copy_text(path))
-        menu.addAction("Abrir con el programa habitual", lambda: self._open_external(path))
-        menu.addAction("Mostrar en su carpeta", lambda: self._open_external(str(Path(path).parent)))
+        for text, _, run in self.actions:
+            menu.addAction(text, run)
         menu.exec(self.table.viewport().mapToGlobal(position))
-
-    @staticmethod
-    def _copy_text(path: str) -> None:
-        try:
-            QApplication.clipboard().setText(
-                Path(path).read_text(encoding="utf-8", errors="replace")
-            )
-        except OSError:
-            pass
-
-    @staticmethod
-    def _open_external(path: str) -> None:
-        if path and Path(path).exists():
-            QDesktopServices.openUrl(QUrl.fromLocalFile(path))
-
-    def _open_transcripts(self) -> None:
-        d = self.settings.transcripts_dir
-        d.mkdir(parents=True, exist_ok=True)
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(d)))

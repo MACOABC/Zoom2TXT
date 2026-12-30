@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import re
+import socket
+import ssl
 from dataclasses import dataclass
 
 
@@ -46,11 +49,32 @@ def _retry_seconds(text: str) -> float:
     return float(match.group(1)) if match else 0.0
 
 
+# Red caída o sin ruta: Windows las entrega como OSError con su número propio (100xx).
+_NO_ROUTE = {errno.ENETDOWN, errno.ENETUNREACH, errno.EHOSTUNREACH, 10050, 10051, 10064, 10065}
+
+
 def _is_network(exc: BaseException) -> bool:
-    if isinstance(exc, OSError):  # incluye ConnectionError y TimeoutError
+    if isinstance(exc, ConnectionError | TimeoutError | socket.gaierror | ssl.SSLError):
         return True
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    if isinstance(status, int):
+        return status >= 500  # el servidor contestó: solo una caída suya es pasajera
     names = " ".join(f"{cls.__module__}.{cls.__name__}" for cls in type(exc).__mro__)
-    return bool(re.search(r"httpx|httpcore|urllib3|requests\.|Timeout|Connect|Transport", names))
+    if re.search(r"httpx|httpcore|urllib3|requests\.|Timeout|Connect|Transport", names):
+        return True
+    # Disco lleno, archivo en uso o inexistente también son OSError, pero no son la red.
+    return isinstance(exc, OSError) and exc.errno in _NO_ROUTE
+
+
+def is_network_error(exc: BaseException | None) -> bool:
+    """¿El fallo, o lo que lo causó, fue la conexión?"""
+    seen: set[int] = set()
+    while exc is not None and id(exc) not in seen:
+        if _is_network(exc):
+            return True
+        seen.add(id(exc))
+        exc = exc.__cause__
+    return False
 
 
 def classify_error(exc: BaseException) -> ErrorInfo:

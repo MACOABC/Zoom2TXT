@@ -7,6 +7,10 @@ import time
 from zoom2txt.security import redact
 
 
+class ProcessTimeout(RuntimeError):
+    """El programa externo tardó más de lo permitido y se detuvo."""
+
+
 def run_process(args, cancel=None, timeout=3600, on_line=None):
     """Ejecuta un proceso hijo con cancelación cooperativa y límite de tiempo.
 
@@ -26,7 +30,7 @@ def run_process(args, cancel=None, timeout=3600, on_line=None):
                         "Operación cancelada. Puedes retomarla desde el historial."
                     )
                 if time.monotonic() - started > timeout:
-                    raise TimeoutError(
+                    raise ProcessTimeout(
                         "La operación tardó demasiado. No se descartó el resultado anterior."
                     )
                 try:
@@ -76,7 +80,7 @@ def _run_streaming(args, proc, cancel, timeout, started, on_line):
         if cancel is not None and cancel.is_set():
             raise InterruptedError("Operación cancelada. Puedes retomarla desde el historial.")
         if time.monotonic() - started > timeout:
-            raise TimeoutError(
+            raise ProcessTimeout(
                 "La operación tardó demasiado. No se descartó el resultado anterior."
             )
         time.sleep(0.2)

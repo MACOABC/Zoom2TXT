@@ -1,356 +1,322 @@
-"""Offline product tour with synthetic academic data only."""
+"""Demostración sin conexión: la app de verdad con tres cursos inventados.
+
+La ventana, la cola, la biblioteca y el buscador son los de siempre. Solo se simula lo que
+saldría a Internet: la búsqueda en Blackboard, la transcripción y las respuestas de Gemini."""
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, QTimer
+import re
+from datetime import date, timedelta
+from pathlib import Path
 
 from zoom2txt import study
+from zoom2txt.blackboard.registry import Registry, recording_key, short_name_for
 from zoom2txt.config import DATA_DIR, Settings
-from zoom2txt.gui.main_window import PAGE_ASSISTANT, PAGE_CLASSES, PAGE_LIBRARY, MainWindow
-from zoom2txt.rag_engine import RAGEngine, RAGResponse, ingest_file
-from zoom2txt.storage import atomic_write
+from zoom2txt.gui.classes_view import ClassesView
+from zoom2txt.gui.command_palette import fold
+from zoom2txt.gui.main_window import PAGE_HEALTH, PAGE_MANUAL, PAGE_MATERIAL, MainWindow
+from zoom2txt.gui.queue_controller import QueueController
+from zoom2txt.gui.queue_worker import QueueWorker
+from zoom2txt.gui.workers import ScanWorker
+from zoom2txt.rag_engine import Passage, RAGEngine, RAGResponse, ingest_file
+from zoom2txt.storage import StateStore, atomic_write, digest
+from zoom2txt.transcription.gemini_engine import write_transcript
+from zoom2txt.transcription.timing import MARK, mark
+from zoom2txt.workflow import WorkLedger, local_now
 
-DEMO_COURSES = (
-    "ARQUITECTURA DE SOFTWARE / DEMO-101",
-    "SEGURIDAD APLICADA / DEMO-202",
-    "ANALÍTICA DE DATOS / DEMO-303",
+CURRENT_WEEK = 6  # las cinco semanas anteriores ya tienen sus clases publicadas
+SCAN_SECONDS = 1.2
+# Segundos de cada paso simulado y lo que dice la barra mientras tanto.
+STEPS = ((3.0, "Video ficticio"), (1.0, ""), (4.0, "Texto ficticio"), (0.6, ""))
+TICKS = 12
+
+# Curso → lo que se dijo en cada semana. Todo es inventado.
+COURSES = {
+    "ARQUITECTURA DE SOFTWARE / DEMO-101": (
+        "Hoy vemos los atributos de calidad: rendimiento, seguridad, disponibilidad y facilidad de "
+        "cambio. | Una arquitectura es el conjunto de decisiones que luego cuesta caro cambiar. | "
+        "Tarea para la semana 2: elijan una aplicación que usen a diario y describan sus dos "
+        "atributos de calidad más importantes.",
+        "La regla de dependencia dice que el código solo puede apuntar hacia adentro, hacia el "
+        "dominio. | Un puerto es una interfaz que define el dominio; un adaptador la implementa con "
+        "una tecnología concreta. | Así pueden cambiar la base de datos sin tocar las reglas del "
+        "negocio.",
+        "Comparamos monolito modular y microservicios. | El monolito modular es más simple de operar; "
+        "los microservicios permiten desplegar cada parte por separado, a cambio de más "
+        "comunicación por red. | Para el examen parcial deben justificar cuándo conviene cada uno.",
+        "CQRS separa las escrituras, llamadas comandos, de las lecturas, llamadas consultas. | Sirve "
+        "cuando se lee mucho más de lo que se escribe. | La entrega del proyecto parcial es en la "
+        "semana 7 e incluye un diagrama de contexto y uno de contenedores.",
+        "Los patrones de resiliencia evitan que una falla se propague: tiempo límite, reintento con "
+        "espera creciente e interruptor. | El interruptor deja de llamar a un servicio que está "
+        "fallando y prueba de nuevo después de un rato. | Esto entra en el examen parcial.",
+    ),
+    "SEGURIDAD APLICADA / DEMO-202": (
+        "Confidencialidad, integridad y disponibilidad son los tres objetivos de la seguridad de la "
+        "información. | Un riesgo combina la probabilidad de una amenaza con su impacto.",
+        "El modelado de amenazas con STRIDE revisa seis categorías, desde suplantación hasta "
+        "elevación de privilegios. | Tarea: modelar las amenazas del inicio de sesión de una tienda.",
+        "Nunca guarden contraseñas en texto plano: usen una función lenta con sal, como Argon2. | La "
+        "autenticación en dos pasos reduce mucho el daño de una contraseña filtrada.",
+        "La inyección SQL ocurre cuando los datos del usuario se mezclan con la consulta; se evita con "
+        "parámetros. | En el examen parcial habrá un fragmento de código para encontrar la falla.",
+        "El registro de eventos permite detectar un ataque a tiempo. | Un SIEM junta los registros de "
+        "muchos equipos y avisa cuando varios forman un patrón sospechoso.",
+    ),
+    "ANALÍTICA DE DATOS / DEMO-303": (
+        "El ciclo de un proyecto de datos empieza por la pregunta del negocio, no por el modelo. | "
+        "Limpiar los datos suele tomar más tiempo que analizarlos.",
+        "La mediana resiste los valores extremos; el promedio, no. | Un diagrama de caja muestra la "
+        "mediana, los cuartiles y los valores atípicos de un vistazo.",
+        "Correlación no implica causalidad: puede haber una tercera variable detrás de las dos. | "
+        "Tarea: buscar una noticia que confunda ambas cosas y explicar por qué.",
+        "Separen siempre los datos de entrenamiento y los de prueba. | Un modelo sobreajustado "
+        "memoriza el entrenamiento y falla con datos nuevos.",
+        "La validación cruzada reparte los datos en grupos y prueba con cada uno por turno. | El "
+        "examen parcial incluye interpretar una matriz de confusión.",
+    ),
+}
+SYLLABUS = (
+    "Sílabo de Arquitectura de Software (DEMO-101). Evaluación: examen parcial 30 %, examen final "
+    "30 %, proyecto 40 %. El examen parcial es en la semana 8 y cubre las semanas 1 a 7. Conceptos "
+    "clave: SOLID, arquitectura hexagonal, CQRS y pruebas unitarias."
 )
-DEMO_STAGE_LABELS = (
-    "Descargando MP4…",
-    "Preparando el audio…",
-    "Transcribiendo con Gemini…",
-    "Verificando TXT…",
-)
 
 
+# ── Datos ficticios ───────────────────────────────────────────────
 def demo_settings() -> Settings:
-    """Create an isolated profile; callers set ZOOM2TXT_DATA_DIR first."""
-    settings = Settings(
+    """Perfil aislado. Antes hay que apuntar ``ZOOM2TXT_DATA_DIR`` a una carpeta temporal."""
+    return Settings(
         zoom_user="demo-user",
         blackboard_url="https://campus.example.invalid",
-        term_start="2026-08-24",
-        videos_dir=DATA_DIR / "videos-sinteticos",
-        transcripts_dir=DATA_DIR / "transcripciones-sinteticas",
-        materials_dir=DATA_DIR / "material-sintetico",
-        wizard_done=False,
+        videos_dir=DATA_DIR / "videos-ficticios",
+        transcripts_dir=DATA_DIR / "transcripciones-ficticias",
+        materials_dir=DATA_DIR / "material-ficticio",
+        wizard_done=True,
+        scan_on_start=False,
     )
-    for folder in (
-        settings.videos_dir,
-        settings.transcripts_dir,
-        settings.materials_dir,
-    ):
-        folder.mkdir(parents=True, exist_ok=True)
-    return settings
+
+
+def _term_start() -> date:
+    today = local_now().date()
+    return today - timedelta(days=today.weekday(), weeks=CURRENT_WEEK - 1)
 
 
 def demo_recordings() -> list[dict]:
-    dates = ("2026-09-01", "2026-09-02", "2026-09-03")
+    """Una clase por curso y semana, con la misma forma que las encontradas en Blackboard."""
     rows = []
-    for index, (course, day) in enumerate(zip(DEMO_COURSES, dates, strict=True), 1):
-        rows.append(
-            {
-                "course_id": f"demo-course-{index}",
-                "course_name": course,
-                "meeting_id": f"demo-recording-{index}",
-                "job_key": f"demo-job-{index}",
-                "name": f"{course.split(' / ')[0].title().replace(' ', '')}_Semana02_{day}",
-                "start_time": day + "T17:00:00-05:00",
-                "sort_key": day,
-                "play_url": f"demo://recording/{index}",
-            }
-        )
+    for number, (course, lessons) in enumerate(COURSES.items(), start=1):
+        course_id = f"demo-course-{number}"
+        for week, lesson in enumerate(lessons, start=1):
+            day = _term_start() + timedelta(weeks=week - 1, days=number)
+            meeting_id = f"demo-recording-{number}-{week}"
+            rows.append(
+                {
+                    "job_key": recording_key(course_id, meeting_id),
+                    "course_id": course_id,
+                    "course_name": course,
+                    "meeting_id": meeting_id,
+                    "week": week,
+                    "name": f"{short_name_for(course)}_Semana{week:02d}_{day}",
+                    "start_time": f"{day} {15 + number}:00:00",
+                    "duration": 95,
+                    "text": lesson,
+                }
+            )
     return rows
 
 
+def _transcribed(record: dict) -> bool:
+    """Las clases que ya están listas al abrir: quedan cuatro para probar la cola."""
+    return record["week"] < 4 or (record["week"] == 4 and record["course_id"] != "demo-course-3")
+
+
+def save_demo_transcript(settings: Settings, store: StateStore, record: dict) -> Path:
+    """Deja una clase ficticia como la dejaría el flujo real: TXT, historial y asistente."""
+    paragraphs = [
+        f"{mark(420 * index)} {text}" for index, text in enumerate(record["text"].split(" | "))
+    ]
+    folder = settings.transcripts_dir / store.namespace
+    txt = write_transcript(folder, record["name"], "\n\n".join(paragraphs))
+    store.put(
+        "job",
+        record["job_key"],
+        name=record["name"],
+        display_name=record["name"],
+        course_id=record["course_id"],
+        course_name=record["course_name"],
+        status="done",
+        txt=str(txt),
+        txt_hash=digest(txt),
+    )
+    Registry(settings, store).mark_done(
+        record["course_id"], record["meeting_id"], record["name"], txt
+    )
+    ingest_file(
+        settings,
+        txt,
+        course_id=record["course_id"],
+        course_name=record["course_name"],
+        title=record["name"],
+        store=store,
+    )
+    return txt
+
+
+def fill_demo(settings: Settings) -> None:
+    """Llena el perfil con los cursos inventados."""
+    settings.term_start = _term_start().isoformat()
+    store = StateStore(settings)
+    ledger = WorkLedger(settings, store)
+    recordings = demo_recordings()
+    courses = {record["course_id"]: record["course_name"] for record in recordings}
+    ledger.remember_courses([{"id": key, "name": name} for key, name in courses.items()])
+    for course_id, name in courses.items():
+        ledger.remember_course(
+            course_id, name, [r for r in recordings if r["course_id"] == course_id]
+        )
+        ledger.set_expected(course_id, 1)
+    for record in filter(_transcribed, recordings):
+        save_demo_transcript(settings, store, record)
+    syllabus = settings.materials_dir / "Silabo_Arquitectura.txt"
+    atomic_write(syllabus, SYLLABUS)
+    ingest_file(
+        settings, syllabus, "demo-course-1", courses["demo-course-1"], title="Sílabo", store=store
+    )
+
+
+# ── Lo que saldría a Internet ─────────────────────────────────────
+class DemoScan(ScanWorker):
+    def run(self) -> None:
+        if not self.cancel_event.wait(SCAN_SECONDS):
+            self.log.emit(f"[+] Demostración: {len(COURSES)} cursos ficticios revisados, sin conexión.")
+            self.done.emit([])
+
+
+class DemoQueueWorker(QueueWorker):
+    """La cola de verdad: reordena, pausa y continúa igual. Cada clase es una simulación."""
+
+    def _run_class(self, item: dict) -> Path | None:
+        for step, (seconds, detail) in enumerate(STEPS):
+            self.stage.emit(step)
+            for tick in range(1, TICKS + 1):
+                if self.cancel_event.wait(seconds / TICKS):
+                    return None
+                self.progress.emit(step, tick / TICKS, detail)
+        record = next(r for r in demo_recordings() if r["job_key"] == item["job_key"])
+        return save_demo_transcript(self._settings, self._store, record)
+
+
+def _best_sentences(question: str, passages: list[Passage], limit: int = 4) -> list[str]:
+    """Las frases de las fuentes que más palabras comparten con la pregunta, con su cita."""
+    asked = {word[:5] for word in re.findall(r"\w{4,}", fold(question))}
+    scored = []
+    for passage in passages:
+        for sentence in re.split(r"(?<=[.])\s+", " ".join(MARK.sub("", passage.text).split())):
+            shared = asked & {word[:5] for word in re.findall(r"\w{4,}", fold(sentence))}
+            scored.append((len(shared), f"{sentence} [{passage.number}]"))
+    scored.sort(key=lambda pair: -pair[0])  # con el mismo puntaje se conserva el orden de las clases
+    return [sentence for _, sentence in scored[:limit]]
+
+
+_FLASHCARDS = (
+    ("¿Qué establece la regla de dependencia?",
+     "Que el código solo puede apuntar hacia adentro: el dominio no conoce la infraestructura."),
+    ("¿Qué es un puerto en arquitectura hexagonal?",
+     "Una interfaz que define el dominio para pedir lo que necesita del exterior."),
+    ("¿Qué separa CQRS?", "Las escrituras (comandos) de las lecturas (consultas)."),
+    ("¿Qué hace un interruptor?",
+     "Deja de llamar a un servicio que está fallando y prueba de nuevo después de un rato."),
+)  # fmt: skip
+_QUIZ = (
+    ("¿Hacia dónde apuntan las dependencias?",
+     ("Hacia la base de datos", "Hacia el dominio", "Hacia la interfaz", "Hacia el framework"), 1,
+     "La regla de dependencia exige que todo apunte hacia el dominio."),
+    ("¿Qué patrón permite cambiar la base de datos sin tocar el negocio?",
+     ("Singleton", "Puertos y adaptadores", "Active Record", "Fachada"), 1,
+     "El adaptador implementa el puerto que definió el dominio."),
+    ("¿Cuándo conviene CQRS?",
+     ("Cuando casi no hay lecturas", "Cuando se lee mucho más de lo que se escribe",
+      "Siempre", "Solo en monolitos"), 1,
+     "Separar lecturas de escrituras ayuda cuando su carga es muy distinta."),
+)  # fmt: skip
+
+
+def _demo_study(tool_key: str, count: int) -> study.StudyResult:
+    tool = study.TOOLS[tool_key]
+    if tool.kind == "flashcards":
+        items = [{"front": front, "back": back, "source": 0} for front, back in _FLASHCARDS]
+    else:
+        items = [
+            {"question": question, "options": list(options), "answer": answer,
+             "explanation": why, "source": 0}
+            for question, options, answer, why in _QUIZ
+        ]  # fmt: skip
+    return study.StudyResult(
+        kind=tool.kind,
+        tool=tool.key,
+        title="Arquitectura de Software (demo)",
+        items=items[: max(1, count)],
+        model_used="demostración",
+    )
+
+
+# ── Ventana ───────────────────────────────────────────────────────
 class DemoMainWindow(MainWindow):
-    """Safe, network-free tour of the discovery and processing experience."""
-
     def __init__(self, settings: Settings):
-        self._demo_queue: list[int] = []
-        self._demo_position = 0
-        self._demo_stage = 0
-        self._demo_tick = 0
+        fill_demo(settings)
         super().__init__(settings)
-        self._refresh_courses()
         self.setWindowTitle("Zoom2TXT Gemini · Demostración")
-        self.settings_btn.setEnabled(False)
-        self.settings_btn.setToolTip("Las cuentas están desactivadas en la demostración.")
-        self.history_btn.setEnabled(False)
-        self.history_btn.setToolTip("La demostración no conserva historial.")
-        for index, button in enumerate(self._nav_buttons):
-            if index not in (PAGE_CLASSES, PAGE_LIBRARY, PAGE_ASSISTANT):
-                button.setEnabled(False)
-                button.setToolTip(
-                    "Esta sección requiere una cuenta real y está desactivada en la demostración."
-                )
-        self.quota_title.setText("Demostración")
-        self.quota_note.setText("Datos sintéticos, sin red")
-        self._setup_demo_assistant()
+        self.setAcceptDrops(False)
+        for button in (
+            self.nav[PAGE_MANUAL], self.nav[PAGE_MATERIAL], self.nav[PAGE_HEALTH], self.settings_btn
+        ):  # fmt: skip
+            button.setEnabled(False)
+            button.setToolTip("Necesita tus cuentas, así que no está en la demostración.")
+        self.home.fixed_notice = (
+            "Demostración sin conexión: los cursos y las clases son inventados. Prueba a transcribir "
+            "las pendientes o a preguntarle algo al asistente."
+        )
+        self.home.refresh()
+        self.assistant.demo_responder = self._answer
+        self.assistant.demo_study = _demo_study
 
-    def _initial_page(self) -> int:
-        return PAGE_CLASSES
+    def _make_queue(self) -> QueueController:
+        return QueueController(self.settings, self, DemoQueueWorker)
 
-    def _setup_demo_assistant(self) -> None:
-        demo_txt = (
-            self.settings.transcripts_dir
-            / "ArquitecturaDeSoftware_Semana02_2026-09-01_Para_NotebookLM.txt"
-        )
-        atomic_write(
-            demo_txt,
-            (
-                "ARQUITECTURA DE SOFTWARE / DEMO-101\n\n"
-                "En esta clase de Semana 2 revisamos los patrones de arquitectura limpia (Clean Architecture), "
-                "la regla de dependencia hacia el dominio y el desacoplamiento de bases de datos mediante puertos "
-                "y adaptadores. El examen parcial evaluará las Semanas 1 a 7 el 15 de octubre.\n"
-            ),
-        )
-        ingest_file(
-            self.settings,
-            demo_txt,
-            course_id="demo-course-1",
-            course_name=DEMO_COURSES[0],
-            source_type="transcript",
-        )
-        demo_mat = self.settings.materials_dir / "Silabo_Arquitectura_Semana01.txt"
-        atomic_write(
-            demo_mat,
-            (
-                "Sílabo oficial de Arquitectura de Software (DEMO-101).\n"
-                "Conceptos clave: SOLID, Arquitectura Hexagonal, CQRS y pruebas unitarias.\n"
-                "Entrega del proyecto parcial: Semana 7.\n"
-            ),
-        )
-        ingest_file(
-            self.settings,
-            demo_mat,
-            course_id="demo-course-1",
-            course_name=DEMO_COURSES[0],
-            source_type="txt",
-        )
-        self.assistant._initial_sync_done = True
-        self.assistant.demo_responder = self._demo_rag_answer
-        self.assistant.demo_study = self._demo_study
-        self.assistant.refresh()
+    def _make_classes(self) -> ClassesView:
+        return ClassesView(self.settings, self.queue, DemoScan)
 
-    def _demo_rag_answer(self, question: str, active_ids: list[int]) -> RAGResponse:
-        chunks, _ = self.assistant.engine.retrieve(
+    def _on_open(self) -> None:
+        """Nada que recuperar ni que buscar: los datos ya están."""
+
+    def _ready_for(self, items: list[dict]) -> bool:
+        return True
+
+    def _may_close(self) -> bool:
+        return True
+
+    def _answer(self, question: str, active_ids: list[int]) -> RAGResponse:
+        """Contesta copiando frases de las clases ficticias, citadas como lo hace Gemini."""
+        assistant = self.assistant
+        plan = assistant.engine.build_context(
             question,
-            course_id=self.assistant.current_course_id(),
-            all_courses=self.assistant.is_all_courses_mode(),
-            active_source_ids=active_ids,
-            use_embeddings=False,
+            assistant.current_course_id(),
+            assistant.is_all_courses_mode(),
+            active_ids,
         )
-        passages = RAGEngine.passages_from_chunks(chunks)
-        by_title = {p.title: p.number for p in passages}
-        clase = by_title.get("ArquitecturaDeSoftware_Semana02_2026-09-01")
-        silabo = by_title.get("Silabo_Arquitectura_Semana01")
-
-        def cite(number) -> str:
-            return f" [{number}]" if number else ""
-
+        if not plan.passages:
+            return RAGResponse("Marca al menos una fuente para ver cómo se cita.", [], [], "demostración")
+        lines = "\n".join(f"- {text}" for text in _best_sentences(question, plan.passages))
         answer = (
-            "### Respuesta de demostración (sin conexión)\n\n"
-            "Según las fuentes del curso ARQUITECTURA DE SOFTWARE / DEMO-101:\n"
-            "- Se estudió **Clean Architecture**, la regla de dependencia hacia el dominio y el "
-            f"patrón de puertos y adaptadores{cite(clase)}.\n"
-            "- Los conceptos clave incluyen **SOLID, Arquitectura Hexagonal y CQRS**, y la entrega "
-            "del proyecto parcial está programada para la **Semana 7** (examen parcial el "
-            f"**15 de octubre**){cite(silabo) or cite(clase)}."
+            "Así se ve una respuesta con sus citas. Sin conexión, la demostración copia las frases "
+            f"que mejor calzan con tu pregunta:\n\n{lines}"
         )
         return RAGResponse(
             answer=answer,
-            citations=RAGEngine.citations_for(answer, passages),
-            model_used="demo-sin-conexion",
-            chunks=chunks,
-            mode="retrieval" if passages else "none",
-            passages=passages,
+            citations=RAGEngine.citations_for(answer, plan.passages),
+            chunks=plan.chunks,
+            model_used="demostración",
+            mode=plan.mode,
+            passages=plan.passages,
         )
-
-    def _demo_study(self, tool_key: str, count: int) -> study.StudyResult:
-        """Tarjetas y simulacro sintéticos para recorrer la interfaz sin API."""
-        tool = study.TOOLS[tool_key]
-        if tool.kind == "flashcards":
-            items = [
-                {"front": "¿Qué establece la regla de dependencia?",
-                 "back": "Que el código solo puede depender hacia adentro: el dominio no conoce la "
-                         "infraestructura.", "source": 1},
-                {"front": "¿Qué es un puerto en arquitectura hexagonal?",
-                 "back": "Una interfaz definida por el dominio que describe lo que necesita del "
-                         "exterior.", "source": 1},
-                {"front": "¿Qué separa CQRS?",
-                 "back": "Las operaciones de escritura (comandos) de las de lectura (consultas).",
-                 "source": 2},
-                {"front": "¿Cuándo es la entrega del proyecto parcial?",
-                 "back": "En la Semana 7 del ciclo.", "source": 2},
-            ]
-        else:
-            items = [
-                {"question": "¿Hacia dónde apuntan las dependencias en Clean Architecture?",
-                 "options": ["Hacia la base de datos", "Hacia el dominio", "Hacia la interfaz",
-                             "Hacia el framework"],
-                 "answer": 1,
-                 "explanation": "La regla de dependencia exige que todo dependa del dominio.",
-                 "source": 1},
-                {"question": "¿Qué patrón desacopla la base de datos del dominio?",
-                 "options": ["Singleton", "Puertos y adaptadores", "Active Record", "Fachada"],
-                 "answer": 1,
-                 "explanation": "Los adaptadores implementan los puertos definidos por el dominio.",
-                 "source": 1},
-                {"question": "¿Qué semanas evalúa el examen parcial?",
-                 "options": ["1 a 4", "1 a 7", "8 a 16", "Todas"],
-                 "answer": 1,
-                 "explanation": "La clase indica que el parcial evalúa las Semanas 1 a 7.",
-                 "source": 1},
-            ]
-        return study.StudyResult(
-            kind=tool.kind,
-            tool=tool.key,
-            title="Arquitectura de Software (demo)",
-            items=items[: max(1, count)],
-            model_used="demo-sin-conexion",
-        )  # fmt: skip
-
-    def _setup_tray(self) -> None:
-        self.tray = None
-
-    def _refresh_backlog_notice(self) -> None:
-        if hasattr(self, "backlog_notice"):
-            self.backlog_notice.setText(
-                "Recorrido seguro: 3 grabaciones ficticias · 0 conexiones externas."
-            )
-
-    def _load_saved_work(self) -> None:
-        QTimer.singleShot(80, self._show_demo_inventory)
-
-    def _scan(self) -> None:
-        self._show_demo_inventory()
-
-    def _refresh_courses(self):
-        self._set_courses(
-            [{"id": f"demo-course-{i}", "name": name} for i, name in enumerate(DEMO_COURSES, 1)]
-        )
-
-    def _show_demo_inventory(self) -> None:
-        self._reset_stages()
-        self.console.clear()
-        course_id = self.course_combo.currentData()
-        ranges = self._selected_week_ranges()
-        if self.weeks_chk.isChecked() and not ranges:
-            self.scan_status.setText("Marca al menos una semana, o desactiva el filtro por semana.")
-            return
-        self._on_scan_found(
-            [
-                item
-                for item in demo_recordings()
-                if (course_id is None or item["course_id"] == course_id)
-                and (not ranges or any(lo <= item["sort_key"][:10] <= hi for lo, hi in ranges))
-            ]
-        )
-        self.scan_btn.setText("Reiniciar demostración")
-        self.process_btn.setText("Simular flujo completo")
-        self.skip_all_btn.hide()
-        self.delete_chk.setEnabled(False)
-        self.scan_status.setText(
-            "Modo demo · datos sintéticos. No se conecta a Blackboard, Zoom ni Gemini."
-        )
-        for row in range(self.table.rowCount()):
-            self._set_class_status(
-                row, "Lista para simular", "Grabación ficticia preparada para el recorrido."
-            )
-        self._log(
-            "[i] Inventario sintético cargado. Ninguna credencial ni servicio externo está activo."
-        )
-
-    def _process_queue(self) -> None:
-        if self._demo_queue:
-            return
-        selected = [
-            row
-            for row in range(self.table.rowCount())
-            if self.table.item(row, 0).checkState() == Qt.CheckState.Checked
-        ]
-        if not selected:
-            self.scan_status.setText(
-                "Selecciona al menos una clase ficticia para iniciar el recorrido."
-            )
-            return
-        self._demo_queue = selected
-        self._queue_items = [self._scan_items[row] for row in selected]
-        self._demo_position = 0
-        self._demo_stage = 0
-        self.table.setEnabled(False)
-        self.scan_btn.setEnabled(False)
-        self.process_btn.setEnabled(False)
-        self.course_controls.setEnabled(False)
-        self._advance_demo()
-
-    def _advance_demo(self) -> None:
-        if not self._demo_queue:
-            return
-        row = self._demo_queue[self._demo_position]
-        item = self._scan_items[row]
-        self._active_queue_index = self._demo_position
-        self._on_stage(self._demo_stage)
-        self._set_class_status(
-            row, DEMO_STAGE_LABELS[self._demo_stage], "Simulación local; no se envían datos."
-        )
-        self.queue_label.setText(
-            f"Clase {self._demo_position + 1}/{len(self._demo_queue)} · {item['course_name']}"
-        )
-        self.queue_label.show()
-        self._queue_total = len(self._demo_queue)
-        self._set_activity("Simulando", None, "info", True)
-        if self._demo_stage == 0:
-            self._log(f"[*] Preparando {item['name']} con datos sintéticos…")
-        if self._demo_stage < 3:
-            if self._demo_stage < 2 and self._demo_tick < 4:
-                # Avance simulado de descarga y subida, como en una clase real.
-                self._demo_tick += 1
-                total = 286.0
-                done = total * self._demo_tick / 4
-                self._on_progress(
-                    self._demo_stage, self._demo_tick / 4, f"{done:.0f} de {total:.0f} MB · 9.4 MB/s"
-                )
-                QTimer.singleShot(150, self._advance_demo)
-                return
-            self._demo_tick = 0
-            self._demo_stage += 1
-            QTimer.singleShot(300, self._advance_demo)
-            return
-
-        transcript = self.settings.transcripts_dir / f"{item['name']}_Para_NotebookLM.txt"
-        atomic_write(
-            transcript,
-            (
-                f"{item['course_name']}\n\n"
-                "Transcripción sintética para demostrar el flujo de Zoom2TXT. "
-                "No contiene una clase, una cuenta ni información personal real.\n"
-            ),
-        )
-        self._set_class_status(row, "TXT verificado", f"Archivo sintético: {transcript.name}")
-        self.table.item(row, 0).setCheckState(Qt.CheckState.Unchecked)
-        self._log(f"[+] TXT sintético verificado: {transcript.name}")
-        self._demo_position += 1
-        self._demo_stage = 0
-        if self._demo_position < len(self._demo_queue):
-            QTimer.singleShot(360, self._advance_demo)
-            return
-
-        for stage in self.stage_rows:
-            stage.set_state("done")
-        self._result_path = transcript
-        self.open_btn.show()
-        self.table.setEnabled(True)
-        self.scan_btn.setEnabled(True)
-        self.course_controls.setEnabled(True)
-        self.process_btn.setEnabled(True)
-        self.process_btn.hide()
-        self.scan_status.setText(
-            "Demostración completada. Abre Biblioteca para revisar los TXT sintéticos."
-        )
-        self.queue_label.setText(f"{len(self._demo_queue)} TXT sintéticos verificados")
-        self._set_activity(
-            "Demostración lista", f"{len(self._demo_queue)} TXT sintéticos verificados", "success"
-        )
-        self._demo_queue = []
-        self._active_queue_index = None

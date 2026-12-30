@@ -24,6 +24,7 @@ _PATHS = {
     "arrow-left": '<path d="m12 19-7-7 7-7"/> <path d="M19 12H5"/>',
     "arrow-right": '<path d="M5 12h14"/> <path d="m12 5 7 7-7 7"/>',
     "arrow-up": '<path d="m5 12 7-7 7 7"/> <path d="M12 19V5"/>',
+    "audio-lines": '<path d="M2 10v3"/> <path d="M6 6v11"/> <path d="M10 3v18"/> <path d="M14 8v7"/> <path d="M18 5v13"/> <path d="M22 10v3"/>',
     "bell": '<path d="M10.268 21a2 2 0 0 0 3.464 0"/> <path d="M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326"/>',
     "book-marked": '<path d="M10 2v8l3-3 3 3V2"/> <path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H19a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H6.5a1 1 0 0 1 0-5H20"/>',
     "book-open": '<path d="M12 7v14"/> <path d="M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z"/>',
@@ -169,7 +170,20 @@ def pixmap(name: str, color: str | None = None, size: int = 18, stroke: float = 
     return pm
 
 
-def icon(name: str, color: str | None = None, size: int = 18, stroke: float = 2.0) -> QIcon:
+def icon(
+    name: str, color: str | None = None, size: int = 18, stroke: float = 2.0, gap: int = 0
+) -> QIcon:
+    """``gap`` son los píxeles libres a cada lado: Qt pega el icono al texto de un botón."""
+    picture = pixmap(name, color, size, stroke)
+    if gap:
+        scale = picture.devicePixelRatio()
+        wide = QPixmap(round((size + 2 * gap) * scale), round(size * scale))
+        wide.setDevicePixelRatio(scale)
+        wide.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(wide)
+        painter.drawPixmap(gap, 0, picture)
+        painter.end()
+        picture = wide
     ico = QIcon()
-    ico.addPixmap(pixmap(name, color, size, stroke))
+    ico.addPixmap(picture)
     return ico

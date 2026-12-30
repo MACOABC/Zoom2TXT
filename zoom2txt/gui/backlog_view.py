@@ -1,240 +1,166 @@
-"""Read-only local backlog and explicitly configured weekly expectations."""
+"""Semanas: compara las grabaciones publicadas con las sesiones que tiene cada curso."""
 
-from PySide6.QtCore import Signal
+from __future__ import annotations
+
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QAbstractItemView,
     QDialog,
     QDialogButtonBox,
     QFormLayout,
+    QFrame,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
-    QPushButton,
     QScrollArea,
     QSpinBox,
-    QTableWidget,
     QTableWidgetItem,
-    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
-from zoom2txt.blackboard import weeks
-from zoom2txt.gui import style
-from zoom2txt.workflow import DAILY_LIMIT, WorkLedger
+from zoom2txt.config import Settings
+from zoom2txt.gui import widgets
+from zoom2txt.workflow import WorkLedger
+
+USUAL_SESSIONS = 2
+
+
+def week_status(row: dict) -> tuple[str, str]:
+    """Qué se puede afirmar de una semana de un curso: (texto, tono)."""
+    if row["error"]:
+        return "No se pudo revisar", "warning"
+    if row["expected"] is None:
+        return "Indica tu horario", "neutral"
+    if row["expected"] == 0:
+        return "Sin comparar", "neutral"
+    if not row["closed"]:
+        return "Semana en curso", "neutral"
+    if not row["fresh"]:
+        return "Busca para comprobar", "neutral"
+    if row["missing"]:
+        return f"Falta{'n' if row['missing'] > 1 else ''} {row['missing']}", "warning"
+    return "Completas", "success"
 
 
 class BacklogView(QWidget):
-    search_requested = Signal()
+    scan_requested = Signal()
     changed = Signal()
 
-    def __init__(self, settings, parent=None):
+    def __init__(self, settings: Settings, parent=None):
         super().__init__(parent)
-        self.settings = settings
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 8, 0, 0)
-        layout.setSpacing(16)
+        self._settings = settings
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(12)
+        card = QFrame()
+        card.setObjectName("card")
+        top = QHBoxLayout(card)
+        top.setContentsMargins(16, 14, 16, 14)
+        top.setSpacing(10)
         self.summary = QLabel()
-        self.summary.setObjectName("h2")
+        self.summary.setObjectName("h3")
         self.summary.setWordWrap(True)
-        layout.addWidget(self.summary)
-        self.policy = QLabel()
-        self.policy.setWordWrap(True)
-        self.policy.setObjectName("muted")
-        layout.addWidget(self.policy)
-        actions = QHBoxLayout()
-        plan = QPushButton("Clases esperadas por semana…")
-        plan.clicked.connect(self.configure_plan)
-        refresh = QPushButton("Buscar en Blackboard")
-        refresh.setProperty("variant", "primary")
-        refresh.clicked.connect(self.search_requested.emit)
-        actions.addWidget(plan)
-        actions.addStretch()
-        actions.addWidget(refresh)
-        layout.addLayout(actions)
-        tabs = QTabWidget()
-        self.pending_table = self._table(["Curso", "Semana", "Fecha", "Estado"])
-        self.weekly_table = self._table(["Curso", "Semana", "En Zoom", "Horario", "Revisión"])
-        for col, width in ((1, 76), (2, 88), (3, 88), (4, 208)):
-            self.weekly_table.horizontalHeader().setSectionResizeMode(
-                col, QHeaderView.ResizeMode.Fixed
-            )
-            self.weekly_table.setColumnWidth(col, width)
-        self.weekly_table.horizontalHeaderItem(2).setToolTip(
-            "Grabaciones publicadas encontradas en Zoom"
-        )
-        self.weekly_table.horizontalHeaderItem(3).setToolTip(
-            "Sesiones semanales que configuraste para este curso"
-        )
-        from zoom2txt.gui import widgets
+        self.plan_btn = widgets.button("Mi horario…", "calendar-days", "secondary")
+        self.plan_btn.clicked.connect(self.configure_plan)
+        scan_btn = widgets.button("Buscar clases nuevas", "search", "primary")
+        scan_btn.clicked.connect(self.scan_requested)
+        top.addWidget(self.summary, 1)
+        top.addWidget(self.plan_btn)
+        top.addWidget(scan_btn)
+        lay.addWidget(card)
 
-        for table, column in ((self.pending_table, 3), (self.weekly_table, 4)):
-            table.setMouseTracking(True)
-            table.setItemDelegateForColumn(column, widgets.StatusDelegate(table))
-        self.pending_table.horizontalHeader().setSectionResizeMode(
-            3, QHeaderView.ResizeMode.Fixed
+        self.table = widgets.data_table(
+            (("Curso", 0), ("Semana", 82), ("Publicadas", 100), ("Tu horario", 100),
+             ("Por transcribir", 124), ("Grabaciones", 200)),
+            status=5,
+            rows=5,
+        )  # fmt: skip
+        self.empty = widgets.EmptyState(
+            "calendar-clock",
+            "Todavía no hay semanas que comparar",
+            "Busca tus clases e indica el inicio del ciclo en la página Clases.",
         )
-        self.pending_table.setColumnWidth(3, 230)
-        tabs.addTab(self.pending_table, "Por transcribir")
-        tabs.addTab(self.weekly_table, "Revisión semanal")
-        layout.addWidget(tabs, 1)
-        self.note = QLabel()
-        self.note.setWordWrap(True)
-        self.note.setObjectName("muted")
-        layout.addWidget(self.note)
-
-    @staticmethod
-    def _table(headers):
-        table = QTableWidget(0, len(headers))
-        style.configure_table(table)
-        table.setHorizontalHeaderLabels(headers)
-        table.setMinimumHeight(220)
-        table.setAlternatingRowColors(True)
-        table.setShowGrid(False)
-        table.verticalHeader().hide()
-        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        table.horizontalHeader().setMinimumSectionSize(65)
-        table.setColumnWidth(0, 220)
-        return table
-
-    @staticmethod
-    def _fill(table, rows):
-        table.setRowCount(len(rows))
-        for i, row in enumerate(rows):
-            for j, value in enumerate(row):
-                item = QTableWidgetItem(str(value))
-                item.setToolTip(str(value))
-                table.setItem(i, j, item)
-
-    def refresh(self):
-        ledger = WorkLedger(self.settings)
-        daily = ledger.daily()
-        pending = ledger.pending()
-        self.summary.setText(
-            f"{len(pending)} pendientes guardadas · {daily['used']}/{DAILY_LIMIT} clases iniciadas hoy"
+        self.empty.setObjectName("card")
+        lay.addWidget(self.table, 1)
+        lay.addWidget(self.empty, 1)
+        note = QLabel(
+            "Un feriado, un cambio de horario o dos sesiones en una sola grabación también "
+            "explican una diferencia."
         )
-        self.policy.setText(
-            f"Puedes iniciar {daily['remaining']} clases nuevas hoy. El contador se renueva el "
-            f"{daily['next_day']} a las 00:00 (Lima). Reintentar una clase iniciada hoy no ocupa otro lugar; "
-            "una clase con tramos ya transcritos continúa sin ocupar otro lugar. Es un límite de la app para cuidar la cuota gratuita de Gemini."
-        )
-        from zoom2txt.core.pipeline import has_partial_transcription
+        note.setObjectName("faint")
+        note.setWordWrap(True)
+        lay.addWidget(note)
 
-        monday = weeks.parse_start(self.settings.term_start)
-        rows = []
-        for item in pending:
-            job = ledger.store.get("job", item["id"])
-            if job.get("status") == "transcribing" or has_partial_transcription(
-                self.settings, item["id"]
-            ):
-                status = "Tramos guardados · reanudable"
-            elif job.get("video_id"):
-                status = "Subida · por completar"
-            elif item["id"] in daily["jobs"]:
-                status = "Iniciada hoy · reintentable"
-            elif daily["remaining"] == 0:
-                status = f"En cola · desde {daily['next_day']}"
-            else:
-                status = "Pendiente"
-            week = weeks.week_of_str(monday, item["start_time"]) if monday else None
-            rows.append(
-                [
-                    item["course_name"],
-                    f"S{week}" if week else "—",
-                    item["start_time"],
-                    status,
-                ]
-            )
-        self._fill(self.pending_table, rows)
-        rows = []
-        for item in ledger.weekly():
-            if item["error"]:
-                status = "Búsqueda incompleta"
-            elif item["expected"] is None:
-                status = "Configura tu horario"
-            elif item["expected"] == 0:
-                status = "Sin comparación"
-            elif not item["closed"]:
-                status = "Semana en curso"
-            elif not item["fresh"]:
-                status = "Busca para comprobar"
-            elif item["missing"]:
-                status = f"{item['missing']} sin aparecer · revisar"
-            else:
-                status = "Cantidad esperada lista"
-            rows.append(
-                [
-                    item["course"],
-                    f"S{item['week']}",
-                    item["published"],
-                    item["expected"] if item["expected"] is not None else "—",
-                    status,
-                ]
-            )
-        self._fill(self.weekly_table, rows)
-        if not ledger.courses():
-            self.note.setText(
-                "Todavía no hay un inventario guardado. Busca clases una vez para descubrir tus cursos y sus grabaciones."
-            )
+    def refresh(self) -> None:
+        ledger = WorkLedger(self._settings)
+        rows = sorted(ledger.weekly(), key=lambda row: (-row["week"], row["course"]))
+        missing = sum(row["missing"] or 0 for row in rows)
+        if missing:
+            sessions = "1 sesión" if missing == 1 else f"{missing} sesiones"
+            self.summary.setText(f"{sessions} de tu horario sin grabación publicada.")
+        elif any(row["expected"] for row in rows):
+            self.summary.setText("No falta ninguna grabación en las semanas ya revisadas.")
         else:
-            self.note.setText(
-                "Último inventario guardado, de todo el ciclo: no depende del filtro de semanas. "
-                "Buscar actualiza los datos; no descarga nada por sí solo. Solo se compara una semana cerrada "
-                "después de revisarla. Feriados, cambios de horario o dos sesiones en una grabación pueden explicar diferencias. "
-                "Las omisiones se restauran en Historial."
+            self.summary.setText(
+                "Indica cuántas sesiones tiene cada curso y la app te avisa si falta una grabación."
             )
+        self.plan_btn.setEnabled(bool(ledger.courses()))
+        self.table.setVisible(bool(rows))
+        self.empty.setVisible(not rows)
+        self.table.setRowCount(len(rows))
+        for index, row in enumerate(rows):
+            expected = "—" if row["expected"] is None else row["expected"]
+            values = (row["course"], f"S{row['week']}", row["published"], expected, row["pending"])
+            for column, value in enumerate(values):
+                cell = QTableWidgetItem(str(value))
+                if column:
+                    cell.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                else:
+                    cell.setToolTip(row["course"])
+                self.table.setItem(index, column, cell)
+            text, tone = week_status(row)
+            self.table.setItem(index, 5, widgets.status_item(text, tone, row["error"]))
 
-    def configure_plan(self):
-        ledger = WorkLedger(self.settings)
-        courses = ledger.courses()
-        if not courses:
-            self.note.setText("Primero pulsa «Buscar en Blackboard» para identificar tus cursos.")
-            return
+    def configure_plan(self) -> None:
+        ledger = WorkLedger(self._settings)
         dialog = QDialog(self)
-        dialog.setWindowTitle("Tu horario semanal")
+        dialog.setWindowTitle("Mi horario")
         dialog.resize(560, 380)
-        layout = QVBoxLayout(dialog)
-        info = QLabel(
-            "Indica las sesiones habituales de cada curso. El 2 es solo una sugerencia: "
-            "se aplica al guardar. Usa 0 para no comparar ese curso. No se omite ni se descarga ninguna clase."
-        )
+        lay = QVBoxLayout(dialog)
+        lay.setContentsMargins(20, 18, 20, 16)
+        lay.setSpacing(12)
+        info = QLabel("¿Cuántas sesiones por semana tiene cada curso? Usa 0 para no compararlo.")
         info.setWordWrap(True)
-        layout.addWidget(info)
+        lay.addWidget(info)
         host = QWidget()
         form = QFormLayout(host)
         form.setSpacing(12)
-        fields = {}
-        for course in courses:
-            spin = QSpinBox()
-            spin.setRange(0, 14)
-            previous = ledger.store.get("weekly_plan", course["id"])
-            spin.setValue(
-                previous.get("count", 2)
-                if previous.get("term_start") == self.settings.term_start
-                else 2
-            )
+        fields: dict[str, QSpinBox] = {}
+        for course in ledger.courses():
+            plan = ledger.store.get("weekly_plan", course["id"])
+            same_term = plan.get("term_start") == self._settings.term_start
+            field = QSpinBox()
+            field.setRange(0, 14)
+            field.setValue(plan["count"] if same_term else USUAL_SESSIONS)
+            field.setAccessibleName(f"Sesiones por semana de {course['name']}")
             label = QLabel(course["name"])
             label.setWordWrap(True)
-            spin.setAccessibleName("Sesiones por semana de " + course["name"])
-            form.addRow(label, spin)
-            fields[course["id"]] = spin
+            form.addRow(label, field)
+            fields[course["id"]] = field
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setWidget(host)
-        layout.addWidget(scroll, 1)
+        lay.addWidget(scroll, 1)
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
         )
-        buttons.button(QDialogButtonBox.StandardButton.Save).setText("Guardar horario")
+        buttons.button(QDialogButtonBox.StandardButton.Save).setText("Guardar")
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Cancelar")
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
-        layout.addWidget(buttons)
+        lay.addWidget(buttons)
         if dialog.exec() == QDialog.DialogCode.Accepted:
-            for cid, spin in fields.items():
-                ledger.set_expected(cid, spin.value())
+            for course_id, field in fields.items():
+                ledger.set_expected(course_id, field.value())
             self.refresh()
             self.changed.emit()

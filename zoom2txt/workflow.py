@@ -1,25 +1,15 @@
-"""Persistent daily admissions and observed course/week inventory.
+"""Inventario de las grabaciones de cada curso y su avance por semana del ciclo.
 
-Edición Gemini: el tope diario es una regla local de la app; la cuota real de
-Gemini se detecta y se respeta aparte (el motor se detiene al agotarla).
-Inventory contains metadata only; signed URLs stay in encrypted job/session files.
-"""
+Guarda datos de la clase, nunca enlaces ni cookies: esos van cifrados por separado."""
 
-import json
-import time
-from datetime import datetime, timedelta
+from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from zoom2txt.blackboard import weeks
 from zoom2txt.blackboard.registry import Registry, recording_key
 from zoom2txt.storage import StateStore
 
-DAILY_LIMIT = 12
 LOCAL_ZONE = ZoneInfo("America/Lima")
-
-
-class DailyLimitReached(RuntimeError):
-    pass
 
 
 def local_now():
@@ -31,47 +21,9 @@ class WorkLedger:
         self.settings = settings
         self.store = store or StateStore(settings)
 
-    def daily(self, now=None):
-        now = now or local_now()
-        day = now.astimezone(LOCAL_ZONE).date().isoformat()
-        row = self.store.get("daily_admissions", day)
-        admitted = set(row.get("jobs", []))
-        return {
-            "day": day,
-            "used": len(admitted),
-            "remaining": max(0, DAILY_LIMIT - len(admitted)),
-            "jobs": admitted,
-            "next_day": (now.astimezone(LOCAL_ZONE).date() + timedelta(days=1)).isoformat(),
-        }
-
-    def admit(self, key, now=None):
-        day = self.daily(now)["day"]
-        with self.store.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            row = db.execute(
-                "SELECT payload FROM records WHERE namespace=? AND kind=? AND id=?",
-                (self.store.namespace, "daily_admissions", day),
-            ).fetchone()
-            data = json.loads(row[0]) if row else {"jobs": []}
-            jobs = set(data["jobs"])
-            if key in jobs:
-                return True
-            if len(jobs) >= DAILY_LIMIT:
-                return False
-            jobs.add(key)
-            db.execute(
-                "INSERT OR REPLACE INTO records VALUES(?,?,?,?,?)",
-                (
-                    self.store.namespace,
-                    "daily_admissions",
-                    day,
-                    json.dumps({"jobs": sorted(jobs)}),
-                    time.time(),
-                ),
-            )
-        return True
-
-    def remember_course(self, course_id, name, records, now=None):
+    def remember_course(self, course_id, name, records, now=None, *, complete=True):
+        """Guarda las grabaciones vistas en un curso. Con ``complete=False`` no se da por
+        retirada ninguna de las anteriores: la lista llegó incompleta."""
         stamp = (now or local_now()).timestamp()
         seen = set()
         for record in records:
@@ -89,6 +41,9 @@ class WorkLedger:
                 term_start=self.settings.term_start,
                 available=True,
             )
+        if not complete:
+            self.course_error(course_id, name, "Hay grabaciones sin una fecha válida")
+            return
         for old in self.store.list("catalog"):
             if old.get("course_id") == course_id and old["id"] not in seen:
                 self.store.put("catalog", old["id"], available=False)
@@ -175,7 +130,6 @@ class WorkLedger:
     def overview(self, now=None):
         """Resumen para el panel de inicio: una sola pasada por el inventario."""
         now = now or local_now()
-        daily = self.daily(now)
         courses = self.courses()
         inventory = self.inventory(courses)
         done = Registry(self.settings, self.store).processed_keys()
@@ -195,7 +149,6 @@ class WorkLedger:
                         slot[1] += 1
         weekly = self.weekly(now, inventory=inventory, done=done, courses=courses)
         return {
-            "daily": daily,
             "inventory": len(inventory),
             "pending": pending,
             "transcribed": len(inventory) - len(pending),

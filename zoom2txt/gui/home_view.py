@@ -1,10 +1,11 @@
-"""Inicio: el estado del ciclo de un vistazo y el siguiente paso recomendado.
+"""Inicio: el ciclo de un vistazo y el siguiente paso recomendado.
 
-Solo lee el inventario local (lo que la última búsqueda guardó); no se conecta
-a Blackboard, Zoom ni Gemini por sí mismo.
-"""
+Lee solo lo guardado en esta PC; no se conecta a Blackboard, Zoom ni Gemini."""
 
 from __future__ import annotations
+
+from collections.abc import Callable
+from datetime import date
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
@@ -12,126 +13,118 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
-    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
 from zoom2txt.blackboard import weeks
-from zoom2txt.config import Settings
+from zoom2txt.config import Settings, credentials_status
 from zoom2txt.gui import widgets
-from zoom2txt.workflow import DAILY_LIMIT, WorkLedger
+from zoom2txt.gui.activity_dock import summarize
+from zoom2txt.gui.queue_controller import QueueController, entry_status
+from zoom2txt.work_items import job_status, setup_notice
+from zoom2txt.workflow import WorkLedger
 
-PAGE_CLASSES, PAGE_LIBRARY, PAGE_BACKLOG, PAGE_HEALTH, PAGE_ASSISTANT = 0, 3, 4, 5, 6
+PAGE_CLASSES, PAGE_LIBRARY, PAGE_ASSISTANT = 0, 3, 6
+SHOWN = 6  # clases que caben en «Próximas por transcribir»
+WIDE = 900
 
 
-def _thousands(value: int) -> str:
-    return f"{int(value):,}".replace(",", " ")
-
-
-class _PendingRow(QFrame):
-    def __init__(self, course: str, date: str, week: int | None, status: str):
+class _PendingRow(QWidget):
+    def __init__(self, course: str, when: str, status: str, tone: str):
         super().__init__()
-        self.setObjectName("plain")
         lay = QHBoxLayout(self)
         lay.setContentsMargins(0, 7, 0, 7)
         lay.setSpacing(10)
         lay.addWidget(widgets.icon_label("video", "FAINT", 16), 0, Qt.AlignmentFlag.AlignTop)
         text = QVBoxLayout()
         text.setSpacing(1)
-        name = widgets.ElidedLabel(course)
-        text.addWidget(name)
-        try:
-            year, month, day = date.split("-")
-            shown = f"{day}/{month}/{year}"
-        except ValueError:
-            shown = date
-        when = QLabel(shown + (f" · Semana {week}" if week else ""))
-        when.setObjectName("faint")
-        text.addWidget(when)
+        text.addWidget(widgets.ElidedLabel(course))
+        label = QLabel(when)
+        label.setObjectName("faint")
+        text.addWidget(label)
         lay.addLayout(text, 1)
-        lay.addWidget(
-            widgets.chip(status, widgets.status_tone(status)), 0, Qt.AlignmentFlag.AlignVCenter
-        )
+        lay.addWidget(widgets.chip(status, tone), 0, Qt.AlignmentFlag.AlignVCenter)
 
 
 class HomeView(QWidget):
     scan_requested = Signal()
-    continue_requested = Signal()
+    continue_requested = Signal(list)
     navigate_requested = Signal(int)
+    setup_requested = Signal()
 
-    def __init__(self, settings: Settings, parent=None):
+    def __init__(self, settings: Settings, queue: QueueController, parent=None):
         super().__init__(parent)
-        self.settings = settings
-        self._columns = 0
+        self._settings = settings
+        self._queue = queue
+        self._wide: bool | None = None
+        self.fixed_notice = ""  # la demostración explica aquí qué se está viendo
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(16)
-
-        # ── Siguiente paso ────────────────────────────────────────
-        hero = QFrame()
-        hero.setObjectName("cardAccent")
-        hero_lay = QHBoxLayout(hero)
-        hero_lay.setContentsMargins(22, 20, 22, 20)
-        hero_lay.setSpacing(18)
-        copy = QVBoxLayout()
-        copy.setSpacing(4)
-        self.eyebrow = QLabel("TU CICLO")
-        self.eyebrow.setObjectName("eyebrow")
-        self.headline = QLabel("Empieza buscando tus clases")
-        self.headline.setObjectName("h1")
-        self.headline.setWordWrap(True)
-        self.summary = QLabel("")
-        self.summary.setObjectName("muted")
-        self.summary.setWordWrap(True)
-        copy.addWidget(self.eyebrow)
-        copy.addWidget(self.headline)
-        copy.addWidget(self.summary)
-        hero_lay.addLayout(copy, 1)
-        actions = QVBoxLayout()
-        actions.setSpacing(8)
-        self.scan_button = widgets.button("Buscar clases nuevas", "search", "primary")
-        self.scan_button.setMinimumWidth(210)
-        self.scan_button.clicked.connect(self.scan_requested.emit)
-        self.continue_button = widgets.button("Continuar trabajos guardados", "play", "secondary")
-        self.continue_button.clicked.connect(self.continue_requested.emit)
-        self.continue_button.hide()
-        actions.addStretch()
-        actions.addWidget(self.scan_button)
-        actions.addWidget(self.continue_button)
-        actions.addStretch()
-        hero_lay.addLayout(actions)
-        lay.addWidget(hero)
-
-        self.setup_banner = widgets.Banner("", "warning", "Ver estado")
-        self.setup_banner.action.clicked.connect(lambda: self.navigate_requested.emit(PAGE_HEALTH))
+        lay.addWidget(self._build_hero())
+        self.setup_banner = widgets.Banner("", "warning", "Completar")
+        self.setup_banner.action.clicked.connect(self.setup_requested)
         self.setup_banner.hide()
         lay.addWidget(self.setup_banner)
 
-        # ── Indicadores ───────────────────────────────────────────
-        self.kpi_host = QWidget()
-        self.kpi_grid = QGridLayout(self.kpi_host)
-        self.kpi_grid.setContentsMargins(0, 0, 0, 0)
-        self.kpi_grid.setSpacing(12)
+        kpis = QHBoxLayout()
+        kpis.setSpacing(12)
         self.kpi_pending = widgets.KpiCard("inbox", "Por transcribir", "WARNING")
         self.kpi_done = widgets.KpiCard("circle-check", "Clases transcritas", "SUCCESS")
-        self.kpi_today = widgets.KpiCard("zap", "Iniciadas hoy", "LINK")
         self.kpi_sources = widgets.KpiCard("sparkles", "Fuentes en el asistente", "VIOLET")
         for card, page in (
-            (self.kpi_pending, PAGE_BACKLOG),
+            (self.kpi_pending, PAGE_CLASSES),
             (self.kpi_done, PAGE_LIBRARY),
             (self.kpi_sources, PAGE_ASSISTANT),
         ):
             card.set_clickable(True)
             card.clicked.connect(lambda page=page: self.navigate_requested.emit(page))
-        self._kpis = [self.kpi_pending, self.kpi_done, self.kpi_today, self.kpi_sources]
-        lay.addWidget(self.kpi_host)
+            kpis.addWidget(card, 1)
+        lay.addLayout(kpis)
 
-        # ── Ciclo y próximas clases ───────────────────────────────
         self.lower = QGridLayout()
-        self.lower.setContentsMargins(0, 0, 0, 0)
         self.lower.setSpacing(12)
-        self.cycle_card = widgets.Card("Avance por semana", "")
+        self.lower.addWidget(self._build_cycle(), 0, 0)
+        self._build_next()
+        lay.addLayout(self.lower)
+        lay.addStretch()
+        queue.changed.connect(self._refresh_hero)
+        self._overview = WorkLedger(settings).overview()
+
+    def _build_hero(self) -> QFrame:
+        hero = QFrame()
+        hero.setObjectName("cardAccent")
+        row = QHBoxLayout(hero)
+        row.setContentsMargins(22, 20, 22, 20)
+        row.setSpacing(18)
+        copy = QVBoxLayout()
+        copy.setSpacing(4)
+        self.eyebrow = QLabel()
+        self.eyebrow.setObjectName("eyebrow")
+        self.headline = QLabel()
+        self.headline.setObjectName("h1")
+        self.headline.setWordWrap(True)
+        self.summary = QLabel()
+        self.summary.setObjectName("muted")
+        self.summary.setWordWrap(True)
+        for label in (self.eyebrow, self.headline, self.summary):
+            copy.addWidget(label)
+        row.addLayout(copy, 1)
+        actions = QVBoxLayout()
+        actions.setSpacing(8)
+        self.main_btn = widgets.button("", "play", "primary")
+        self.main_btn.setMinimumWidth(210)
+        self.main_btn.clicked.connect(lambda: self._main_action())
+        self.scan_btn = widgets.button("Buscar clases nuevas", "search", "secondary")
+        self.scan_btn.clicked.connect(self.scan_requested)
+        actions.addWidget(self.main_btn)
+        actions.addWidget(self.scan_btn)
+        row.addLayout(actions)
+        return hero
+
+    def _build_cycle(self) -> widgets.Card:
+        self.cycle_card = widgets.Card("Avance por semana")
         self.week_strip = widgets.WeekStrip(weeks.WEEKS_IN_TERM)
         self.cycle_card.body.addWidget(self.week_strip)
         legend = QHBoxLayout()
@@ -142,214 +135,145 @@ class HomeView(QWidget):
         legend.addStretch()
         self.cycle_card.body.addLayout(legend)
         self.cycle_card.body.addStretch()
+        return self.cycle_card
 
-        self.next_card = widgets.Card("Próximas por transcribir", "")
-        self.next_link = widgets.button("Ver todas", "arrow-right", "ghost")
-        self.next_link.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
-        self.next_link.clicked.connect(lambda: self.navigate_requested.emit(PAGE_BACKLOG))
-        self.next_card.add_action(self.next_link)
-        self.next_host = QWidget()
-        self.next_list = QVBoxLayout(self.next_host)
-        self.next_list.setContentsMargins(0, 0, 0, 0)
+    def _build_next(self) -> None:
+        self.next_card = widgets.Card("Próximas por transcribir")
+        self.next_btn = widgets.button("Ver todas", "arrow-right", "ghost")
+        self.next_btn.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
+        self.next_btn.clicked.connect(lambda: self.navigate_requested.emit(PAGE_CLASSES))
+        self.next_card.add_action(self.next_btn)
+        self.next_list = QVBoxLayout()
         self.next_list.setSpacing(0)
-        self.next_card.body.addWidget(self.next_host)
+        self.next_card.body.addLayout(self.next_list)
         self.next_empty = widgets.EmptyState(
-            "circle-check", "Estás al día", "No hay clases pendientes en el inventario guardado."
+            "circle-check", "Nada pendiente", "Aquí aparecen las clases que falta transcribir."
         )
         self.next_card.body.addWidget(self.next_empty)
         self.next_card.body.addStretch()
-        lay.addLayout(self.lower)
-        lay.addStretch()
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        self._reflow()
 
-    # ── Disposición adaptable ─────────────────────────────────────
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        self._reflow()
-
-    def _reflow(self) -> None:
-        columns = 4 if self.width() >= 900 else 2
-        if columns == self._columns:
-            return
-        self._columns = columns
-        while self.kpi_grid.count():
-            self.kpi_grid.takeAt(0)
-        for index, card in enumerate(self._kpis):
-            self.kpi_grid.addWidget(card, index // columns, index % columns)
-        for column in range(4):
-            self.kpi_grid.setColumnStretch(column, 1 if column < columns else 0)
-        while self.lower.count():
-            self.lower.takeAt(0)
-        if columns == 4:
-            self.lower.addWidget(self.cycle_card, 0, 0)
-            self.lower.addWidget(self.next_card, 0, 1)
+        wide = self.width() >= WIDE
+        if wide != self._wide:
+            self._wide = wide
+            self.lower.addWidget(self.next_card, 0 if wide else 1, 1 if wide else 0)
             self.lower.setColumnStretch(0, 3)
-            self.lower.setColumnStretch(1, 2)
-        else:
-            self.lower.addWidget(self.cycle_card, 0, 0)
-            self.lower.addWidget(self.next_card, 1, 0)
-            self.lower.setColumnStretch(0, 1)
-            self.lower.setColumnStretch(1, 0)
+            self.lower.setColumnStretch(1, 2 if wide else 0)
 
     # ── Datos ─────────────────────────────────────────────────────
     def refresh(self, overview: dict | None = None) -> None:
-        try:
-            ledger = WorkLedger(self.settings)
-            overview = overview or ledger.overview()
-            stats = ledger.store.knowledge_stats()
-            jobs = ledger.store.get_many("job")
-        except Exception:  # noqa: BLE001 — la portada nunca debe impedir usar la app
-            self.headline.setText("No se pudo leer el inventario local")
-            self.summary.setText("Vuelve a buscar tus clases; no se ha borrado ningún dato.")
-            return
-        daily = overview["daily"]
-        pending = overview["pending"]
-        current = overview["current_week"]
-        has_inventory = bool(overview["courses"])
-        monday = weeks.parse_start(self.settings.term_start)
-
-        self.eyebrow.setText(
-            f"SEMANA {current} DE {weeks.WEEKS_IN_TERM}" if current else "TU CICLO"
-        )
-        from zoom2txt.core.pipeline import has_partial_transcription
-
-        waiting = sum(
-            1 for job in jobs.values() if job.get("status") == "waiting_captions" and not job.get("txt")
-        )
-        saved_pieces = {
-            row["id"]
-            for row in pending
-            if jobs.get(row["id"], {}).get("status") == "transcribing"
-            or has_partial_transcription(self.settings, row["id"])
-        }
-        resumable = sum(
-            1
-            for row in pending
-            if row["id"] in saved_pieces
-            or jobs.get(row["id"], {}).get("video_id")
-            or jobs.get(row["id"], {}).get("video")
-        )
-        self.continue_button.setVisible(bool(resumable))
-        if not has_inventory:
-            self.headline.setText("Empieza buscando tus clases")
-            self.summary.setText(
-                "La primera búsqueda guarda el inventario de tus cursos. Después verás aquí "
-                "qué falta, cómo va cada semana y cuántas clases puedes iniciar hoy."
-            )
-        elif pending:
-            noun = "clase por transcribir" if len(pending) == 1 else "clases por transcribir"
-            self.headline.setText(f"Tienes {len(pending)} {noun}")
-            parts = []
-            if resumable:
-                parts.append(
-                    f"{resumable} ya {'tiene' if resumable == 1 else 'tienen'} trabajo guardado y "
-                    "se retoman sin repetir pasos"
-                )
-            if waiting:
-                parts.append(
-                    f"{waiting} {'tiene' if waiting == 1 else 'tienen'} tramos ya transcritos"
-                )
-            parts.append(
-                f"hoy puedes iniciar {daily['remaining']} más"
-                if daily["remaining"]
-                else f"el cupo de hoy está completo; continúa el {daily['next_day']}"
-            )
-            self.summary.setText(" ".join(part[0].upper() + part[1:] + "." for part in parts))
-        else:
-            self.headline.setText("Estás al día")
-            self.summary.setText(
-                "No hay clases pendientes en el inventario guardado. Busca de nuevo cuando "
-                "tus profesores publiquen grabaciones."
-            )
-        if overview["partial"]:
-            self.summary.setText(
-                self.summary.text() + " El último inventario quedó incompleto: vuelve a buscar."
-            )
-
-        self.kpi_pending.set_value(
-            str(len(pending)),
-            "en el inventario guardado" if has_inventory else "busca para crear el inventario",
-        )
+        ledger = WorkLedger(self._settings)
+        self._overview = overview or ledger.overview()
+        self._refresh_hero()
+        self._refresh_setup()
+        pending = self._overview["pending"]
+        published = self._overview["inventory"]
+        stats = ledger.store.knowledge_stats()
+        self.kpi_pending.set_value(str(len(pending)), "en la última búsqueda")
         self.kpi_done.set_value(
-            str(overview["transcribed"]), f"de {overview['inventory']} publicadas en el ciclo"
+            str(self._overview["transcribed"]), f"de {published} publicadas en el ciclo"
         )
-        self.kpi_today.set_value(
-            f"{daily['used']}/{DAILY_LIMIT}",
-            f"puedes iniciar {daily['remaining']} más"
-            if daily["remaining"]
-            else f"se renueva el {daily['next_day']}",
-        )
+        words = f"{stats['words']:,}".replace(",", " ")
         self.kpi_sources.set_value(
             str(stats["sources"]),
-            f"{_thousands(stats['words'])} palabras para consultar" if stats["words"] else "aún sin indexar",
+            f"{words} palabras para consultar" if stats["words"] else "se añaden solas",
         )
-
-        self.week_strip.set_data(overview["by_week"], current)
+        has_term = weeks.parse_start(self._settings.term_start) is not None
+        self.week_strip.set_data(self._overview["by_week"], self._overview["current_week"])
+        self.week_strip.setVisible(has_term)
         self.cycle_card.set_subtitle(
-            "Clases transcritas sobre publicadas en cada semana del ciclo."
-            if monday
-            else "Configura el inicio de clases (en Clases → Configurar inicio) para ver tu avance."
+            "Clases transcritas sobre publicadas en cada semana."
+            if has_term
+            else "Indica el inicio de clases en la página Clases para ver tu avance."
         )
-        self.week_strip.setVisible(bool(monday))
+        self._refresh_next(pending, ledger)
 
+    def _refresh_next(self, pending: list[dict], ledger: WorkLedger) -> None:
         while self.next_list.count():
-            item = self.next_list.takeAt(0)
-            widget = item.widget()
-            if widget is not None:
-                widget.hide()
-                widget.deleteLater()
-        for index, row in enumerate(pending[:6]):
-            job = jobs.get(row["id"], {})
-            if row["id"] in saved_pieces:
-                status = "Tramos guardados"
-            elif job.get("status") == "waiting_captions":
-                status = "Texto en proceso"
-            elif job.get("video_id"):
-                status = "Continuar"
-            elif job.get("video"):
-                status = "Video en esta PC"
-            else:
-                status = "Pendiente"
-            week = weeks.week_of_str(monday, row["start_time"]) if monday else None
+            widget = self.next_list.takeAt(0).widget()
+            widget.hide()
+            widget.deleteLater()
+        monday = weeks.parse_start(self._settings.term_start)
+        jobs = ledger.store.get_many("job")
+        for index, record in enumerate(pending[:SHOWN]):
             if index:
-                line = widgets.divider()
-                self.next_list.addWidget(line)
-                line.show()
-            entry = _PendingRow(
-                row.get("course_name", "Curso"), row["start_time"][:10], week, status
+                self.next_list.addWidget(widgets.divider())
+            entry = self._queue.find(record["id"])
+            status, tone = (
+                entry_status(entry, self._queue.step)
+                if entry
+                else job_status(jobs.get(record["id"], {}))
             )
-            self.next_list.addWidget(entry)
-            entry.show()
-        self.next_host.setVisible(bool(pending))
+            day = date.fromisoformat(record["start_time"][:10])
+            week = weeks.week_of_str(monday, record["start_time"]) if monday else None
+            when = f"{day:%d/%m/%Y}" + (f" · Semana {week}" if week else "")
+            self.next_list.addWidget(_PendingRow(record["course_name"], when, status, tone))
         self.next_empty.setVisible(not pending)
-        self.next_link.setVisible(len(pending) > 6)
-        self.next_card.set_subtitle(
-            f"{len(pending)} en total · las más antiguas primero" if pending else ""
-        )
-        self._check_setup()
+        self.next_btn.setVisible(len(pending) > SHOWN)
+        self.next_card.set_subtitle("Primero las más antiguas" if pending else "")
 
-    def _check_setup(self) -> None:
-        if type(self.window()).__name__ == "DemoMainWindow":
-            self.setup_banner.hide()
+    def _refresh_setup(self) -> None:
+        if self.fixed_notice:
+            self.setup_banner.show_message(self.fixed_notice, "info")
+            self.setup_banner.action.hide()
             return
-        try:
-            from zoom2txt.config import credentials_status
-
-            missing = credentials_status(self.settings)
-        except Exception:  # noqa: BLE001 — el almacén de credenciales varía por sistema
-            missing = []
+        missing = credentials_status(self._settings)
+        self.setup_banner.setVisible(bool(missing))
         if missing:
-            labels = {
-                "blackboard": "la dirección de tu Blackboard",
-                "zoom": "tu usuario del campus",
-                "gemini": "tu clave de Gemini",
-            }
-            self.setup_banner.show_message(
-                "Falta completar la configuración: "
-                + ", ".join(labels.get(item, item) for item in missing)
-                + ". Al procesar se abrirá el asistente para terminarla.",
-                "warning",
+            self.setup_banner.show_message(setup_notice(missing), "warning")
+
+    def _refresh_hero(self) -> None:
+        """El estado de hoy y un solo botón principal: lo que más conviene hacer ahora."""
+        current = self._overview["current_week"]
+        self.eyebrow.setText(f"SEMANA {current} DE {weeks.WEEKS_IN_TERM}" if current else "TU CICLO")
+        pending = len(self._overview["pending"])
+        unfinished = self._queue.unfinished()
+        self.scan_btn.show()
+        if self._queue.running():
+            state = summarize(self._queue)
+            self._show(state.title, state.text, "Ver el avance", "activity", self._open_classes)
+        elif unfinished:
+            state = summarize(self._queue)
+            self._show(
+                state.title,
+                state.text,
+                "Continuar",
+                "play",
+                lambda: self.continue_requested.emit(unfinished),
+            )
+        elif pending:
+            noun = "clase por transcribir" if pending == 1 else "clases por transcribir"
+            partial = " La última búsqueda no pudo revisar todos los cursos."
+            self._show(
+                f"Tienes {pending} {noun}",
+                "Elige cuáles y la app hace el resto: puedes minimizarla mientras trabaja."
+                + (partial if self._overview["partial"] else ""),
+                "Elegir clases",
+                "list-checks",
+                self._open_classes,
             )
         else:
-            self.setup_banner.hide()
+            known = bool(self._overview["courses"])
+            self.scan_btn.hide()
+            self._show(
+                "Estás al día" if known else "Empieza buscando tus clases",
+                "Busca de nuevo cuando tus profesores publiquen grabaciones."
+                if known
+                else "La app entra a tu Blackboard y encuentra las grabaciones de cada curso.",
+                "Buscar clases nuevas",
+                "search",
+                self.scan_requested.emit,
+            )
+
+    def _show(
+        self, headline: str, summary: str, button: str, icon: str, action: Callable[[], None]
+    ) -> None:
+        self.headline.setText(headline)
+        self.summary.setText(summary)
+        self.main_btn.setText(button)
+        widgets.set_icon(self.main_btn, icon, "ON_ACCENT")
+        self._main_action = action
+
+    def _open_classes(self) -> None:
+        self.navigate_requested.emit(PAGE_CLASSES)

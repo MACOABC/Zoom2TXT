@@ -51,7 +51,7 @@ from zoom2txt.documents import (
     minute_label,
     skip_words,
 )
-from zoom2txt.library import TXT_SUFFIX, _course_from_name
+from zoom2txt.library import NO_COURSE, TXT_SUFFIX, CourseResolver
 from zoom2txt.question_scope import QuestionScope, infer_source_week, parse_question
 from zoom2txt.storage import StateStore, digest, digest_cached, file_ok
 
@@ -321,102 +321,6 @@ def cosine_similarity(vec_a: np.ndarray, vec_b: np.ndarray) -> float:
 
 
 # ── Text Chunker Inteligente (~600-800 palabras, solapamiento 100) ──
-# ── Resolución de Cursos y Auto-Ingesta ──────────────────────────
-class CourseResolver:
-    """Relaciona un archivo con su curso usando lo que la app ya sabe. Carga los
-    catálogos una sola vez, así sincronizar cientos de archivos no repite
-    consultas por cada uno."""
-
-    def __init__(self, store: StateStore):
-        self.known_courses: dict[str, str] = {}
-        self.short_to_course: dict[str, tuple[str, str]] = {}
-        meta = store.get("meta", "current_courses")
-        for choice in meta.get("choices", []):
-            if choice.get("id") and choice.get("name"):
-                self._remember(str(choice["id"]), str(choice["name"]), override=True)
-        for course in store.list("course"):
-            if course.get("id") and course.get("name"):
-                self._remember(str(course["id"]), str(course["name"]), override=True)
-        for course in store.list_rag_courses():
-            if course.get("id") and course.get("name"):
-                self._remember(str(course["id"]), str(course["name"]), override=False)
-        self.recordings = store.list("recording")
-        self.jobs = store.list("job")
-        self.catalog = store.list("catalog")
-
-    def _remember(self, cid: str, name: str, override: bool) -> None:
-        short = short_name_for(name).lower()
-        if override:
-            self.known_courses[cid] = name
-            self.short_to_course[short] = (cid, name)
-        else:
-            self.known_courses.setdefault(cid, name)
-            self.short_to_course.setdefault(short, (cid, name))
-
-    def resolve(self, file_path: Path, course_id: str = "", course_name: str = "") -> tuple[str, str]:
-        cid = str(course_id or "").strip()
-        cname = str(course_name or "").strip()
-        if cid and not cname and cid in self.known_courses:
-            cname = self.known_courses[cid]
-        if cid and cname:
-            return cid, cname
-
-        resolved_str = str(file_path.resolve()) if file_path.exists() else str(file_path)
-        if file_path.name.endswith(TXT_SUFFIX):
-            stem = file_path.name[: -len(TXT_SUFFIX)]
-        else:
-            stem = file_path.stem
-
-        for rec in self.recordings:
-            rec_path = rec.get("path", "")
-            rec_name = rec.get("name", "")
-            if (rec_path and Path(rec_path).name == file_path.name) or (rec_name and rec_name == stem):
-                rcid = str(rec.get("course_id", "")).strip()
-                if rcid:
-                    cid = cid or rcid
-                    cname = cname or self.known_courses.get(rcid, "")
-                    break
-
-        if not cid:
-            for job in self.jobs:
-                job_txt = job.get("txt", "")
-                job_name = job.get("name", "") or job.get("display_name", "")
-                if (job_txt and (job_txt == resolved_str or Path(job_txt).name == file_path.name)) or (
-                    job_name and job_name == stem
-                ):
-                    jcid = str(job.get("course_id", "")).strip()
-                    if jcid:
-                        cid = jcid
-                        cname = cname or self.known_courses.get(jcid, "")
-                        break
-
-        if cid and not cname:
-            for cat in self.catalog:
-                if str(cat.get("course_id", "")) == cid and cat.get("course_name"):
-                    cname = str(cat["course_name"])
-                    break
-
-        prefix = _course_from_name(stem)
-        if not cid and prefix.lower() in self.short_to_course:
-            cid, cname = self.short_to_course[prefix.lower()]
-        if not cid:
-            cid = prefix or "general"
-        if not cname:
-            cname = self.known_courses.get(cid, prefix or cid)
-        return cid, cname
-
-
-def _resolve_course_identity(
-    settings: Settings,
-    store: StateStore,
-    file_path: Path,
-    course_id: str = "",
-    course_name: str = "",
-) -> tuple[str, str]:
-    """Determina (course_id, course_name) vinculando con los registros existentes de Zoom2TXT."""
-    return CourseResolver(store).resolve(file_path, course_id, course_name)
-
-
 def clean_source_title(file_path: Path, title: str = "") -> str:
     if title:
         cleaned = title.strip()
@@ -800,11 +704,11 @@ def sync_existing_transcripts(
 
 def sync_existing_materials(
     settings: Settings,
-    course_id: str | None = None,
     progress_callback: Callable[[int, int, str], None] | None = None,
     cancelled: Callable[[], bool] | None = None,
 ) -> dict[str, int]:
-    """Escanea los materiales descargados (.pdf, .pptx, .docx, .txt, .md) y los indexa por curso."""
+    """Indexa por curso todo lo que haya en la carpeta de materiales. Un archivo suelto conserva
+    el curso que ya tuviera."""
     store = StateStore(settings)
     foreign_namespaces = _known_foreign_namespaces(store)
     candidates: list[tuple[Path, str, str]] = []
@@ -820,8 +724,6 @@ def sync_existing_materials(
         p_str = mat.get("path", "")
         key = str(mat.get("id", ""))
         cid = key.split(":")[0] if ":" in key else ""
-        if course_id is not None and cid and cid != course_id:
-            continue
         if p_str:
             p = Path(p_str)
             if (
@@ -835,6 +737,10 @@ def sync_existing_materials(
                     candidates.append((p, cid, known_courses.get(cid, "")))
 
     if settings.materials_dir.exists():
+        indexed_course = {
+            source["file_path"]: (source["course_id"], source["course_name"])
+            for source in store.list_knowledge_sources(all_courses=True)
+        }
         folder_index = {
             f"{short_name_for(kcname)}_{kcid.strip('_')}": (kcid, kcname)
             for kcid, kcname in known_courses.items()
@@ -874,10 +780,10 @@ def sync_existing_materials(
                         break
                 if inferred_cid:
                     break
-            if course_id is not None and inferred_cid and inferred_cid != course_id:
-                continue
+            if not inferred_cid:
+                inferred_cid, inferred_cname = indexed_course.get(resolved, NO_COURSE)
             seen_paths.add(resolved)
-            candidates.append((p, inferred_cid or (course_id or "general"), inferred_cname))
+            candidates.append((p, inferred_cid, inferred_cname))
 
     indexed = 0
     skipped = 0
@@ -1108,10 +1014,7 @@ class RAGEngine:
         self.store = store or StateStore(self.settings)
         self.rate_limiter = rate_limiter or RateLimiter(max_rpm=10)
         self.router = ModelRouter(self.store)
-        self.gateway = GeminiGateway(self._get_api_key, self.router)
-
-    def _get_api_key(self) -> str:
-        return (self.settings.gemini_api_key or load_gemini_api_key() or "").strip()
+        self.gateway = GeminiGateway(load_gemini_api_key, self.router)
 
     # ── Ámbito ────────────────────────────────────────────────────
     def _scoped_source_ids(
@@ -1254,7 +1157,7 @@ class RAGEngine:
             self.settings.use_semantic_embeddings if use_embeddings is None else use_embeddings
         )
         used_semantic = False
-        if should_embed and self._get_api_key() and not self.rate_limiter.near_limit():
+        if should_embed and load_gemini_api_key() and not self.rate_limiter.near_limit():
             try:
                 used_semantic = self._rerank_with_embeddings(question, candidates, lexical)
             except Exception:  # noqa: BLE001 — sin cuota o sin red: responde el índice local
@@ -1670,7 +1573,7 @@ class RAGEngine:
             question, course_id, all_courses, active_source_ids, weeks, top_k,
             context_mode, history, task,
         )  # fmt: skip
-        api_key = self._get_api_key()
+        api_key = load_gemini_api_key()
 
         if not plan.passages:
             if not api_key:
@@ -1793,7 +1696,7 @@ class RAGEngine:
         tool = study.TOOLS[tool_key]
         if tool.kind not in ("flashcards", "quiz"):
             raise ValueError("Esta herramienta se genera en la conversación.")
-        if not self._get_api_key():
+        if not load_gemini_api_key():
             raise RuntimeError(
                 "Configura tu GEMINI_API_KEY gratuita de Google AI Studio (aistudio.google.com/apikey) para generar respuestas."
             )
