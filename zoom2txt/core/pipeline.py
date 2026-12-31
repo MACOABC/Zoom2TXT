@@ -16,6 +16,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from zoom2txt import class_cards
+from zoom2txt.assistant import Assistant
 from zoom2txt.config import DATA_DIR, Settings, load_gemini_api_key
 from zoom2txt.download.zoom_downloader import ZoomDownloadError, descargar_zoom
 from zoom2txt.knowledge import ingest_file
@@ -468,7 +470,19 @@ def _deliver(job: _Class, txt: Path) -> Path:
             job.settings, txt, course_id, course_name, "transcript", job.title, job.store
         ),
     )
+    if job.settings.class_cards:
+        _optional(job.log, "La ficha de esta clase queda pendiente", lambda: _prepare_card(job, txt))
     return txt
+
+
+def _prepare_card(job: _Class, txt: Path) -> None:
+    """Resumen, temas, tareas y fechas de la clase, si no los tiene o si su texto cambió."""
+    ai = Assistant(job.settings, job.store)
+    location = str(txt.resolve())
+    for source in class_cards.missing(job.store):
+        if source["file_path"] == location and ai.ready():
+            job.log("[i] Preparando la ficha de la clase: resumen, temas, tareas y fechas…")
+            ai.make_card(source, cancel=job.cancel)
 
 
 def _optional(log: Log, failure: str, action: Callable[[], object]) -> None:

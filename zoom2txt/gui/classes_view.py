@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import copy
 import re
-from datetime import datetime
+from datetime import date, datetime
 
 from PySide6.QtCore import QDate, Qt, Signal
 from PySide6.QtWidgets import (
@@ -36,7 +36,6 @@ from zoom2txt.work_items import job_status, pending_items
 from zoom2txt.workflow import LOCAL_ZONE, WorkLedger
 
 CHECK, COURSE, NAME, WEEK, DATE, STATUS = range(6)
-_WEEKDAYS = ("lun", "mar", "mié", "jue", "vie", "sáb", "dom")
 _FORBIDDEN = re.compile(r'[<>:"/\\|?*]')
 
 
@@ -47,10 +46,9 @@ def file_title(text: str) -> str:
 
 def _short_date(start_time: str) -> str:
     try:
-        day = datetime.fromisoformat(start_time[:10])
+        return wk.short_date(date.fromisoformat(start_time[:10]))
     except ValueError:
         return start_time[:10]
-    return f"{_WEEKDAYS[day.weekday()]} {day:%d/%m/%Y}"
 
 
 class ClassesView(QWidget):

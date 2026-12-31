@@ -4,6 +4,7 @@ Cada una se lee en el lector integrado o se lleva al asistente."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 from PySide6.QtCore import QSize, Qt, QThread, QTimer, Signal
@@ -21,11 +22,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from zoom2txt import library
+from zoom2txt import class_cards, library
+from zoom2txt.assistant import Assistant
 from zoom2txt.config import Settings
 from zoom2txt.gui import files, widgets
 from zoom2txt.gui.charts import BarChart
 from zoom2txt.gui.command_palette import highlight_snippet
+from zoom2txt.gui.workers import CardsWorker
+from zoom2txt.knowledge import sync_transcripts
 from zoom2txt.search import find_text
 from zoom2txt.security import redact
 from zoom2txt.storage import StateStore
@@ -37,6 +41,7 @@ MIN_CONTENT_QUERY = 3
 
 class LibraryLoader(QThread):
     loaded = Signal(object)
+    without_card = Signal(object)  # las clases que todavía no tienen ficha
     failed = Signal(str)
 
     def __init__(self, settings, parent=None):
@@ -46,6 +51,8 @@ class LibraryLoader(QThread):
     def run(self):
         try:
             self.loaded.emit(library.scan_library(self._settings, self.isInterruptionRequested))
+            sync_transcripts(self._settings, cancelled=self.isInterruptionRequested)
+            self.without_card.emit(class_cards.missing(StateStore(self._settings)))
         except Exception as exc:  # noqa: BLE001 — la pantalla muestra el motivo
             self.failed.emit(redact(exc))
 
@@ -76,16 +83,28 @@ class LibraryView(QWidget):
     ask_requested = Signal(str)
     read_requested = Signal(str, str, object)  # (ruta, título, opciones del lector)
 
-    def __init__(self, settings: Settings):
+    def __init__(
+        self,
+        settings: Settings,
+        make_assistant: Callable[[Settings, StateStore], Assistant] = Assistant,
+    ):
         super().__init__()
         self._settings = settings
+        self._make_assistant = make_assistant
         self._loader: LibraryLoader | None = None
+        self._cards_worker: CardsWorker | None = None
+        self._without_card: list[dict] = []
         self._store: StateStore | None = None
         self._hits: list[dict] = []
+        self._count = ""  # lo que se dice cuando no hay una clase elegida
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(12)
         lay.addLayout(self._build_filters())
+        self.cards_banner = widgets.Banner("", "info", "Preparar fichas")
+        self.cards_banner.action.clicked.connect(self._prepare_or_stop)
+        self.cards_banner.hide()
+        lay.addWidget(self.cards_banner)
 
         cards = QHBoxLayout()
         cards.setSpacing(12)
@@ -192,23 +211,36 @@ class LibraryView(QWidget):
 
     # ── Estado ────────────────────────────────────────────────────
     def busy(self) -> bool:
+        return self._loading() or self._preparing()
+
+    def _loading(self) -> bool:
         return self._loader is not None and self._loader.isRunning()
+
+    def _preparing(self) -> bool:
+        return self._cards_worker is not None and self._cards_worker.isRunning()
 
     def stop(self) -> None:
         if self._loader is not None:
             self._loader.requestInterruption()
+        if self._cards_worker is not None:
+            self._cards_worker.cancel()
 
     def settings_changed(self) -> None:
         self._store = None  # puede ser otra cuenta, con otras fuentes
 
+    def _saved(self) -> StateStore:
+        self._store = self._store or StateStore(self._settings)
+        return self._store
+
     # ── Datos ─────────────────────────────────────────────────────
     def refresh(self) -> None:
-        if self.busy():
+        if self._loading():
             return
         if not self.table.rowCount():
             self.hint.setText("Leyendo tus transcripciones…")
         self._loader = LibraryLoader(self._settings, self)
         self._loader.loaded.connect(self._loaded)
+        self._loader.without_card.connect(self._show_without_card)
         self._loader.failed.connect(
             lambda text: self.hint.setText("No se pudo leer la biblioteca: " + text)
         )
@@ -259,6 +291,44 @@ class LibraryView(QWidget):
             if selected and self.table.item(row, 0).data(PATH_ROLE) == selected:
                 self.table.selectRow(row)
 
+    # ── Fichas que faltan ─────────────────────────────────────────
+    def _show_without_card(self, sources: list[dict]) -> None:
+        if self._preparing():
+            return
+        self._without_card = sources
+        self.cards_banner.hide()
+        self.cards_banner.action.setText("Preparar fichas")
+        if sources and self._settings.class_cards:
+            count = widgets.plural(len(sources), "clase todavía no tiene", "clases todavía no tienen")
+            self.cards_banner.show_message(
+                f"{count} ficha: su resumen, sus temas con el minuto y las tareas y fechas que "
+                "mencionó el profesor. Gemini las prepara con el texto que ya tienes."
+            )
+
+    def _prepare_or_stop(self) -> None:
+        if self._preparing():
+            self._cards_worker.cancel()
+            self.cards_banner.setText("Deteniendo…")
+            return
+        ai = self._make_assistant(self._settings, StateStore(self._settings))
+        self._cards_worker = CardsWorker(ai, self._without_card, self)
+        self._cards_worker.progress.connect(self._show_cards_progress)
+        self._cards_worker.done.connect(self._on_cards_done)
+        self._cards_worker.start()
+        self.cards_banner.action.setText("Detener")
+
+    def _show_cards_progress(self, number: int, total: int, title: str) -> None:
+        name = library.friendly_title(title, with_course=True)
+        self.cards_banner.show_message(f"Preparando la ficha {number} de {total}: {name}…")
+
+    def _on_cards_done(self, made: int, problem: str) -> None:
+        self._cards_worker.wait()
+        self._show_without_card(class_cards.missing(StateStore(self._settings)))
+        if problem:
+            ready = widgets.plural(made, "ficha lista", "fichas listas")
+            self.cards_banner.show_message(f"{ready}. Las demás quedan pendientes: {problem}", "warning")
+        self._selection_changed()
+
     # ── Filtro y búsqueda de contenido ────────────────────────────
     def _apply_filter(self) -> None:
         query = self.search.text().strip()
@@ -278,18 +348,18 @@ class LibraryView(QWidget):
         self.cards.setVisible(total > 0 and not query)
         self.charts.setVisible(total > 0 and not query)
         if not total:
-            self.hint.setText("")
+            self._count = ""
         elif query or course:
-            self.hint.setText(f"{visible} de {total} transcripciones.")
+            self._count = f"{visible} de {total} transcripciones."
         else:
-            self.hint.setText("Doble clic para leer una clase.")
+            self._count = "Elige una clase para ver de qué trató, o ábrela con doble clic."
+        self._selection_changed()
 
     def _search_content(self, query: str) -> None:
         self._hits = []
         self.hits_list.clear()
         if len(query) >= MIN_CONTENT_QUERY:
-            self._store = self._store or StateStore(self._settings)
-            self._hits = find_text(self._store, query, limit=20)
+            self._hits = find_text(self._saved(), query, limit=20)
         for hit in self._hits:
             item = QListWidgetItem(self.hits_list)
             row = _HitRow(hit)
@@ -304,8 +374,12 @@ class LibraryView(QWidget):
         return rows[0].data(PATH_ROLE) if rows else ""
 
     def _selection_changed(self) -> None:
+        """Los botones de la clase elegida y, si ya tiene ficha, de qué trató."""
+        path = self._selected_path()
         for button in self.action_buttons:
-            button.setVisible(bool(self._selected_path()))
+            button.setVisible(bool(path))
+        card = class_cards.find(self._saved(), path) if path else {}
+        self.hint.setText(card.get("summary", "") or self._count)
 
     def _read(self) -> None:
         path = self._selected_path()

@@ -6,6 +6,7 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta
 
 WEEKS_IN_TERM = 16
+DAYS = ("lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo")
 
 
 def parse_start(term_start: str) -> date | None:
@@ -15,6 +16,11 @@ def parse_start(term_start: str) -> date | None:
         return None
     # normaliza al lunes de esa semana
     return d - timedelta(days=d.weekday())
+
+
+def short_date(day: date, year: bool = True) -> str:
+    """«jue 17/09/2026», o «jue 17/09» sin el año."""
+    return f"{DAYS[day.weekday()][:3]} {day:%d/%m/%Y}"[: None if year else -5]
 
 
 def week_bounds(monday_week1: date, week: int) -> tuple[date, date]:

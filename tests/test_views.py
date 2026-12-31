@@ -1,29 +1,36 @@
 """Las páginas: qué muestran con los datos guardados y qué piden al pulsar cada botón."""
 
 import json
+import threading
 import unittest
 from datetime import date, timedelta
 from pathlib import Path
+from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
 
 import test_hardening as base
 from cache_fixtures import write_cache
-from PySide6.QtCore import QObject, Qt, Signal
-from PySide6.QtWidgets import QLabel, QMessageBox
+from PySide6.QtCore import QObject, Qt, QThread, Signal
+from PySide6.QtWidgets import QLabel, QMessageBox, QScrollArea, QVBoxLayout, QWidget
 from ui_fixtures import FakeQueueWorker, class_item, observe, save_inventory, wait_until
 
+from zoom2txt import class_cards
+from zoom2txt.ai_gateway import AIAuthError
 from zoom2txt.blackboard.registry import Registry
 from zoom2txt.core import pipeline
 from zoom2txt.gui import activity_dock, backlog_view, classes_view, material_view
 from zoom2txt.gui.activity_dock import ActivityDock
 from zoom2txt.gui.backlog_view import BacklogView
+from zoom2txt.gui.class_card import AgendaRow
 from zoom2txt.gui.classes_view import CHECK, COURSE, DATE, NAME, STATUS, ClassesView
 from zoom2txt.gui.history_dialog import HistoryDialog
 from zoom2txt.gui.home_view import PAGE_CLASSES, HomeView
 from zoom2txt.gui.library_view import LibraryView
 from zoom2txt.gui.manual_view import ManualView
 from zoom2txt.gui.material_view import MaterialView
+from zoom2txt.gui.page_stack import PageStack
 from zoom2txt.gui.queue_controller import QueueController
+from zoom2txt.knowledge import ingest_file
 from zoom2txt.storage import StateStore, digest
 from zoom2txt.work_items import job_status
 from zoom2txt.workflow import WorkLedger, local_now
@@ -67,8 +74,12 @@ class ViewTestCase(unittest.TestCase):
         self.views = []
 
     def tearDown(self):
-        for view in self.views:
-            view.deleteLater()  # antes de borrar la carpeta: puede tener algo programado
+        for view in self.views:  # antes de borrar la carpeta: puede tener algo en marcha
+            if hasattr(view, "stop"):
+                view.stop()
+            for thread in view.findChildren(QThread):
+                thread.wait(5_000)
+            view.deleteLater()
         base.HardeningTests.tearDown(self)
 
     def keep(self, view):
@@ -95,11 +106,87 @@ class ViewTestCase(unittest.TestCase):
         return item, txt
 
 
+class PageStackTests(unittest.TestCase):
+    def page(self, *children):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        for child in children:
+            layout.addWidget(child)
+        return page
+
+    def test_only_the_visible_page_counts(self):
+        tall = QWidget()
+        tall.setMinimumHeight(800)
+        text = QLabel("palabra " * 60)
+        text.setWordWrap(True)
+        stack = PageStack()
+        self.addCleanup(stack.deleteLater)
+        stack.add(self.page(text))
+        stack.add(self.page(tall))
+        self.assertLess(stack.minimumSizeHint().height(), 300)
+        stack.show_page(1)
+        self.assertGreaterEqual(stack.minimumSizeHint().height(), 800)
+        self.assertEqual((stack.index(), stack.page().isHidden()), (1, False))
+        stack.show_page(0)
+        self.assertGreater(stack.heightForWidth(200), stack.heightForWidth(900))
+
+    def test_a_long_text_is_never_cut(self):
+        text = QLabel("palabra " * 60)
+        text.setWordWrap(True)
+        stack = PageStack()
+        stack.add(self.page(text))
+        host = QWidget()
+        QVBoxLayout(host).addWidget(stack)
+        area = QScrollArea()
+        self.addCleanup(area.deleteLater)
+        area.setWidgetResizable(True)
+        area.setWidget(host)
+        area.resize(260, 120)
+        area.show()
+
+        def whole():
+            return text.height() >= text.heightForWidth(text.width())
+
+        self.assertTrue(wait_until(whole))
+        text.setText("palabra " * 120)
+        self.assertFalse(whole())
+        self.assertTrue(wait_until(whole))  # el alto se ajusta si el texto cambia
+
+
 class HomeTests(ViewTestCase):
     def home(self, queue=None):
         view = self.keep(HomeView(self.s, queue or self.queue()))
         view.refresh()
         return view
+
+    def test_the_agenda_shows_what_the_teachers_asked(self):
+        store = StateStore(self.s)
+        today = local_now().date()
+        path = self.s.transcripts_dir / f"Curso_Semana04_{today}_Para_NotebookLM.txt"
+        path.write_text("Lo que se dijo.", encoding="utf-8")
+        number = ingest_file(self.s, path, "c1", "Curso Uno", store=store)
+        source = next(s for s in store.list_knowledge_sources(all_courses=True) if s["id"] == number)
+        days = [(today + timedelta(days=n)).isoformat() for n in range(6)]
+        home = self.home()
+        self.assertFalse(home.agenda_empty.isHidden())
+        save_card(store, source, [("tarea", f"Tarea {n}", day, False) for n, day in enumerate(days)])
+        home.refresh()
+
+        rows = home.agenda_card.findChildren(AgendaRow)
+        shown = [row for row in rows if not row.isHidden()]
+        self.assertEqual(len(shown), 4)
+        self.assertEqual(home.agenda_btn.text(), "Ver los 6")
+        chips = [row.findChildren(QLabel)[-1].text() for row in shown]
+        self.assertEqual(chips, ["hoy", "mañana", "en 2 días", "en 3 días"])
+        read = observe(home.read_requested)
+        shown[1].clicked.emit()
+        self.assertEqual(
+            read, [(str(path.resolve()), f"Curso · Semana 4 · {today:%d/%m/%Y}", {"quote": "Lo que se dijo."})]
+        )
+        shown[0].done.emit()
+        home.agenda_btn.click()
+        rows = [row for row in home.agenda_card.findChildren(AgendaRow) if not row.isHidden()]
+        self.assertEqual(len(rows), 5)
 
     def test_the_main_button_always_offers_the_next_step(self):
         queue = self.queue()
@@ -555,6 +642,17 @@ class MaterialTests(ViewTestCase):
         self.assertFalse(view.busy())
 
 
+def save_card(store, source, notices=()):
+    placed = {"locator": "min 5", "quote": "Lo que se dijo.", "snippet": "Lo que se dijo."}
+    topics = [{"title": "Tema", "idea": "Una idea.", **placed}]
+    notices = [
+        {"kind": kind, "text": text, "date": day, "whole_week": week, **placed}
+        for kind, text, day, week in notices
+    ]
+    card = {"summary": "De qué trató la clase.", "topics": topics, "notices": notices}
+    return class_cards.save(store, source, card, "gemini-3.5-flash-lite")
+
+
 class LibraryTests(ViewTestCase):
     def library(self):
         view = self.keep(LibraryView(self.s))
@@ -585,8 +683,6 @@ class LibraryTests(ViewTestCase):
         self.assertTrue(view.table.isHidden())
 
     def test_it_searches_by_name_and_by_what_was_said(self):
-        from zoom2txt.knowledge import ingest_file
-
         _, txt = self.finished_class(1, "La fotosíntesis convierte la luz en energía química.")
         self.finished_class(2, "Hoy no se habla de plantas.")
         ingest_file(self.s, txt, course_id="curso-prueba", course_name="Curso de prueba")
@@ -615,6 +711,57 @@ class LibraryTests(ViewTestCase):
         self.assertEqual(asked, [(str(txt),)])
         view._copy()
         self.assertEqual(base.APP.clipboard().text(), "uno dos tres")
+
+
+    def test_it_prepares_the_cards_that_are_missing(self):
+        for number in (1, 2):
+            self.finished_class(number, f"clase {number} " + "palabra " * 200)
+        go_on = threading.Event()
+
+        def make_card(source, *, cancel):
+            while not go_on.wait(0.01):
+                if cancel.is_set():
+                    raise InterruptedError
+            return save_card(StateStore(self.s), source)
+
+        view = self.keep(LibraryView(self.s, lambda *_: NS(make_card=make_card)))
+        view.refresh()
+        self.assertTrue(wait_until(lambda: not view.cards_banner.isHidden()))
+        self.assertIn("2 clases todavía no tienen ficha", view.cards_banner.text())
+
+        view.cards_banner.action.click()
+        self.assertTrue(wait_until(lambda: "ficha 1 de 2: Clase" in view.cards_banner.text()))
+        view.cards_banner.action.click()  # «Detener»
+        self.assertTrue(wait_until(lambda: not view.busy()))
+        base.APP.processEvents()
+        self.assertIn("2 clases", view.cards_banner.text())
+
+        go_on.set()
+        view.cards_banner.action.click()
+        self.assertTrue(wait_until(view.cards_banner.isHidden))
+        self.assertFalse(view.busy())
+        view.table.selectRow(0)
+        self.assertEqual(view.hint.text(), "De qué trató la clase.")
+
+    def test_it_does_not_offer_cards_if_you_turned_them_off(self):
+        self.finished_class(1, "palabra " * 200)
+        self.s.class_cards = False
+        view = self.library()
+        self.assertTrue(view.cards_banner.isHidden())
+
+    def test_a_problem_with_the_cards_is_explained(self):
+        self.finished_class(1, "palabra " * 200)
+
+        def make_card(source, *, cancel):
+            raise AIAuthError("Falta tu clave de Gemini.")
+
+        view = self.keep(LibraryView(self.s, lambda *_: NS(make_card=make_card)))
+        view.refresh()
+        self.assertTrue(wait_until(lambda: not view.cards_banner.isHidden()))
+        view.cards_banner.action.click()
+        self.assertTrue(wait_until(lambda: view.cards_banner.tone() == "warning"))
+        self.assertIn("0 fichas listas", view.cards_banner.text())
+        self.assertIn("Falta tu clave", view.cards_banner.text())
 
 
 class DockTests(ViewTestCase):

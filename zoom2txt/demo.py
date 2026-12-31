@@ -11,19 +11,18 @@ from collections.abc import Callable
 from datetime import date, timedelta
 from pathlib import Path
 
-from zoom2txt import study
+from zoom2txt import class_cards, study
 from zoom2txt.assistant import Answer, Assistant
 from zoom2txt.blackboard.registry import Registry, recording_key, short_name_for
 from zoom2txt.citations import cite
 from zoom2txt.config import DATA_DIR, Settings
-from zoom2txt.context import Passage
-from zoom2txt.gui.assistant_view import AssistantView
+from zoom2txt.context import Passage, choose
 from zoom2txt.gui.classes_view import ClassesView
 from zoom2txt.gui.main_window import PAGE_HEALTH, PAGE_MANUAL, PAGE_MATERIAL, MainWindow
 from zoom2txt.gui.queue_controller import QueueController
 from zoom2txt.gui.queue_worker import QueueWorker
 from zoom2txt.gui.workers import ScanWorker
-from zoom2txt.knowledge import ingest_file
+from zoom2txt.knowledge import class_source, ingest_file
 from zoom2txt.search import root, words
 from zoom2txt.storage import StateStore, atomic_write, digest
 from zoom2txt.transcription.gemini_engine import write_transcript
@@ -37,52 +36,121 @@ STEPS = ((3.0, "Video ficticio"), (1.0, ""), (4.0, "Texto ficticio"), (0.6, ""))
 TICKS = 12
 TYPING_SECONDS = 0.015  # por palabra de una respuesta
 
-# Curso → lo que se dijo en cada semana. Todo es inventado.
+# Curso → sus clases, una por semana: de qué trató y lo que se dijo, como (tema, texto). Un aviso
+# del profesor lleva su tipo en lugar del tema y, si se sabe, para cuándo es: «examen 8» es en la
+# semana 8 y «entrega 7.2», el martes de la 7. Todo es inventado.
 COURSES = {
     "ARQUITECTURA DE SOFTWARE / DEMO-101": (
-        "Hoy vemos los atributos de calidad: rendimiento, seguridad, disponibilidad y facilidad de "
-        "cambio. | Una arquitectura es el conjunto de decisiones que luego cuesta caro cambiar. | "
-        "Tarea para la semana 2: elijan una aplicación que usen a diario y describan sus dos "
-        "atributos de calidad más importantes.",
-        "La regla de dependencia dice que el código solo puede apuntar hacia adentro, hacia el "
-        "dominio. | Un puerto es una interfaz que define el dominio; un adaptador la implementa con "
-        "una tecnología concreta. | Así pueden cambiar la base de datos sin tocar las reglas del "
-        "negocio.",
-        "Comparamos monolito modular y microservicios. | El monolito modular es más simple de operar; "
-        "los microservicios permiten desplegar cada parte por separado, a cambio de más "
-        "comunicación por red. | Para el examen parcial deben justificar cuándo conviene cada uno.",
-        "CQRS separa las escrituras, llamadas comandos, de las lecturas, llamadas consultas. | Sirve "
-        "cuando se lee mucho más de lo que se escribe. | La entrega del proyecto parcial es en la "
-        "semana 7 e incluye un diagrama de contexto y uno de contenedores.",
-        "Los patrones de resiliencia evitan que una falla se propague: tiempo límite, reintento con "
-        "espera creciente e interruptor. | El interruptor deja de llamar a un servicio que está "
-        "fallando y prueba de nuevo después de un rato. | Esto entra en el examen parcial.",
+        (
+            "Qué hace buena a una arquitectura y por qué conviene decidirla temprano.",
+            ("Atributos de calidad", "Hoy vemos los atributos de calidad: rendimiento, seguridad, "
+             "disponibilidad y facilidad de cambio."),
+            ("Qué es una arquitectura", "Una arquitectura es el conjunto de decisiones que luego "
+             "cuesta caro cambiar."),
+            ("tarea 2.2", "Tarea para la semana 2: elijan una aplicación que usen a diario y describan "
+             "sus dos atributos de calidad más importantes."),
+        ),
+        (
+            "Cómo proteger las reglas del negocio de los cambios de tecnología.",
+            ("Regla de dependencia", "La regla de dependencia dice que el código solo puede apuntar "
+             "hacia adentro, hacia el dominio."),
+            ("Puertos y adaptadores", "Un puerto es una interfaz que define el dominio; un adaptador la "
+             "implementa con una tecnología concreta."),
+            ("Para qué sirve", "Así pueden cambiar la base de datos sin tocar las reglas del negocio."),
+        ),
+        (
+            "Qué se gana y qué se paga al dividir un sistema en servicios.",
+            ("Monolito modular", "Comparamos monolito modular y microservicios. El monolito modular es "
+             "más simple de operar."),
+            ("Microservicios", "Los microservicios permiten desplegar cada parte por separado, a cambio "
+             "de más comunicación por red."),
+            ("examen 8", "Para el examen parcial deben justificar cuándo conviene cada uno."),
+        ),
+        (
+            "Una forma de separar lo que escribe de lo que lee, y las condiciones del proyecto.",
+            ("CQRS", "CQRS separa las escrituras, llamadas comandos, de las lecturas, llamadas "
+             "consultas."),
+            ("Cuándo conviene", "Sirve cuando se lee mucho más de lo que se escribe."),
+            ("entrega 7.2", "La entrega del proyecto parcial es el martes de la semana 7 e incluye un "
+             "diagrama de contexto y uno de contenedores."),
+        ),
+        (
+            "Cómo evitar que la falla de un servicio tumbe a los demás.",
+            ("Patrones de resiliencia", "Los patrones de resiliencia evitan que una falla se propague: "
+             "tiempo límite, reintento con espera creciente e interruptor."),
+            ("Interruptor", "El interruptor deja de llamar a un servicio que está fallando y prueba de "
+             "nuevo después de un rato."),
+            ("examen 8", "Esto entra en el examen parcial."),
+        ),
     ),
     "SEGURIDAD APLICADA / DEMO-202": (
-        "Confidencialidad, integridad y disponibilidad son los tres objetivos de la seguridad de la "
-        "información. | Un riesgo combina la probabilidad de una amenaza con su impacto.",
-        "El modelado de amenazas con STRIDE revisa seis categorías, desde suplantación hasta "
-        "elevación de privilegios. | Tarea: modelar las amenazas del inicio de sesión de una tienda.",
-        "Nunca guarden contraseñas en texto plano: usen una función lenta con sal, como Argon2. | La "
-        "autenticación en dos pasos reduce mucho el daño de una contraseña filtrada.",
-        "La inyección SQL ocurre cuando los datos del usuario se mezclan con la consulta; se evita con "
-        "parámetros. | En el examen parcial habrá un fragmento de código para encontrar la falla.",
-        "El registro de eventos permite detectar un ataque a tiempo. | Un SIEM junta los registros de "
-        "muchos equipos y avisa cuando varios forman un patrón sospechoso.",
+        (
+            "Los tres objetivos de la seguridad y cómo se mide un riesgo.",
+            ("Los tres objetivos", "Confidencialidad, integridad y disponibilidad son los tres objetivos "
+             "de la seguridad de la información."),
+            ("Qué es un riesgo", "Un riesgo combina la probabilidad de una amenaza con su impacto."),
+        ),
+        (
+            "Una lista ordenada para pensar cómo podrían atacar un sistema.",
+            ("STRIDE", "El modelado de amenazas con STRIDE revisa seis categorías, desde suplantación "
+             "hasta elevación de privilegios."),
+            ("tarea 3.3", "Tarea: modelar las amenazas del inicio de sesión de una tienda."),
+        ),
+        (
+            "Cómo guardar contraseñas y qué hacer si una se filtra.",
+            ("Guardar contraseñas", "Nunca guarden contraseñas en texto plano: usen una función lenta con "
+             "sal, como Argon2."),
+            ("Dos pasos", "La autenticación en dos pasos reduce mucho el daño de una contraseña "
+             "filtrada."),
+        ),
+        (
+            "Qué es una inyección SQL y cómo se evita.",
+            ("Inyección SQL", "La inyección SQL ocurre cuando los datos del usuario se mezclan con la "
+             "consulta; se evita con parámetros."),
+            ("examen 8.3", "En el examen parcial, el miércoles de la semana 8, habrá un fragmento de "
+             "código para encontrar la falla."),
+        ),
+        (
+            "Para qué sirve registrar lo que pasa en cada equipo.",
+            ("Registro de eventos", "El registro de eventos permite detectar un ataque a tiempo."),
+            ("SIEM", "Un SIEM junta los registros de muchos equipos y avisa cuando varios forman un "
+             "patrón sospechoso."),
+        ),
     ),
     "ANALÍTICA DE DATOS / DEMO-303": (
-        "El ciclo de un proyecto de datos empieza por la pregunta del negocio, no por el modelo. | "
-        "Limpiar los datos suele tomar más tiempo que analizarlos.",
-        "La mediana resiste los valores extremos; el promedio, no. | Un diagrama de caja muestra la "
-        "mediana, los cuartiles y los valores atípicos de un vistazo.",
-        "Correlación no implica causalidad: puede haber una tercera variable detrás de las dos. | "
-        "Tarea: buscar una noticia que confunda ambas cosas y explicar por qué.",
-        "Separen siempre los datos de entrenamiento y los de prueba. | Un modelo sobreajustado "
-        "memoriza el entrenamiento y falla con datos nuevos.",
-        "La validación cruzada reparte los datos en grupos y prueba con cada uno por turno. | El "
-        "examen parcial incluye interpretar una matriz de confusión.",
+        (
+            "Por dónde empieza un proyecto de datos y en qué se va el tiempo.",
+            ("El ciclo de un proyecto", "El ciclo de un proyecto de datos empieza por la pregunta del "
+             "negocio, no por el modelo."),
+            ("Limpieza de datos", "Limpiar los datos suele tomar más tiempo que analizarlos."),
+        ),
+        (
+            "Cómo resumir datos sin que un valor extremo engañe.",
+            ("Mediana y promedio", "La mediana resiste los valores extremos; el promedio, no."),
+            ("Diagrama de caja", "Un diagrama de caja muestra la mediana, los cuartiles y los valores "
+             "atípicos de un vistazo."),
+        ),
+        (
+            "Por qué dos cosas pueden moverse juntas sin que una cause la otra.",
+            ("Correlación y causalidad", "Correlación no implica causalidad: puede haber una tercera "
+             "variable detrás de las dos."),
+            ("tarea 7.4", "Tarea para el jueves de la semana 7: buscar una noticia que confunda ambas "
+             "cosas y explicar por qué."),
+        ),
+        (
+            "Cómo saber si un modelo aprendió o solo memorizó.",
+            ("Entrenamiento y prueba", "Separen siempre los datos de entrenamiento y los de prueba."),
+            ("Sobreajuste", "Un modelo sobreajustado memoriza el entrenamiento y falla con datos "
+             "nuevos."),
+        ),
+        (
+            "Una forma más justa de medir un modelo.",
+            ("Validación cruzada", "La validación cruzada reparte los datos en grupos y prueba con cada "
+             "uno por turno."),
+            ("examen 8", "El examen parcial incluye interpretar una matriz de confusión."),
+        ),
     ),
-}
+}  # fmt: skip
 SYLLABUS = (
     "Sílabo de Arquitectura de Software (DEMO-101). Evaluación: examen parcial 30 %, examen final "
     "30 %, proyecto 40 %. El examen parcial es en la semana 8 y cubre las semanas 1 a 7. Conceptos "
@@ -128,7 +196,8 @@ def demo_recordings() -> list[dict]:
                     "name": f"{short_name_for(course)}_Semana{week:02d}_{day}",
                     "start_time": f"{day} {15 + number}:00:00",
                     "duration": 95,
-                    "text": lesson,
+                    "summary": lesson[0],
+                    "parts": lesson[1:],
                 }
             )
     return rows
@@ -142,7 +211,7 @@ def _transcribed(record: dict) -> bool:
 def save_demo_transcript(settings: Settings, store: StateStore, record: dict) -> Path:
     """Deja una clase ficticia como la dejaría el flujo real: TXT, historial y asistente."""
     paragraphs = [
-        f"{mark(420 * index)} {text}" for index, text in enumerate(record["text"].split(" | "))
+        f"{mark(420 * index)} {text}" for index, (_, text) in enumerate(record["parts"])
     ]
     folder = settings.transcripts_dir / store.namespace
     txt = write_transcript(folder, record["name"], "\n\n".join(paragraphs))
@@ -168,7 +237,29 @@ def save_demo_transcript(settings: Settings, store: StateStore, record: dict) ->
         title=record["name"],
         store=store,
     )
+    save_demo_card(store, class_source(settings, store, txt), record)
     return txt
+
+
+def save_demo_card(store: StateStore, source: dict, record: dict) -> dict:
+    """La ficha de una clase ficticia. Solo es inventado lo que habría escrito Gemini."""
+    topics, notices = [], []
+    for heading, text in record["parts"]:
+        kind, _, when = heading.partition(" ")
+        if kind not in class_cards.KINDS:
+            topics.append({"titulo": heading, "idea": text, "pasaje": 1})
+            continue
+        week, _, weekday = when.partition(".")
+        day = _term_start() + timedelta(weeks=int(week) - 1, days=int(weekday or 1) - 1)
+        notices.append(
+            {"tipo": kind, "texto": text, "fecha": str(day), "semana": not weekday, "pasaje": 1}
+        )
+    card = class_cards.parse(
+        {"resumen": record["summary"], "temas": topics, "avisos": notices},
+        choose(store, [source], "").passages,
+        source,
+    )
+    return class_cards.save(store, source, card, "demostración")
 
 
 def fill_demo(settings: Settings) -> None:
@@ -288,6 +379,10 @@ class DemoAssistant(Assistant):
             stopped=written != text,
         )
 
+    def make_card(self, source: dict, *, cancel: threading.Event | None = None) -> dict:
+        record = next(row for row in demo_recordings() if row["name"] == source["title"])
+        return save_demo_card(self.store, source, record)
+
     def make_deck(
         self, tool: study.StudyTool, sources: list[dict], *, count: int, title: str, **_options
     ) -> study.StudyResult:
@@ -325,6 +420,8 @@ def _best_sentences(wanted: str, passages: list[Passage], limit: int = 4) -> lis
 
 # ── Ventana ───────────────────────────────────────────────────────
 class DemoMainWindow(MainWindow):
+    assistant_class = DemoAssistant
+
     def __init__(self, settings: Settings):
         fill_demo(settings)
         super().__init__(settings)
@@ -346,9 +443,6 @@ class DemoMainWindow(MainWindow):
 
     def _make_classes(self) -> ClassesView:
         return ClassesView(self.settings, self.queue, DemoScan)
-
-    def _make_assistant(self) -> AssistantView:
-        return AssistantView(self.settings, make_assistant=DemoAssistant)
 
     def _on_open(self) -> None:
         """Nada que recuperar ni que buscar: los datos ya están."""

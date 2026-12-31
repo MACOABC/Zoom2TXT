@@ -2,18 +2,37 @@
 
 from __future__ import annotations
 
+import json
 import unittest
 from pathlib import Path
+from types import SimpleNamespace as NS
+from unittest.mock import patch
 
+import test_hardening as base
 from assistant_fixtures import AssistantTestCase
-from ui_fixtures import observe, window_for
+from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QLabel
+from ui_fixtures import observe, wait_until, window_for
 
+from zoom2txt.assistant import Assistant
+from zoom2txt.gui.class_card import CardRow
 from zoom2txt.gui.command_palette import CommandPalette, match_score
 from zoom2txt.gui.highlight import ScreenText
 from zoom2txt.gui.markdown import render_markdown_to_html
 from zoom2txt.gui.reader_dialog import ReaderDialog
 from zoom2txt.library import friendly_title
 from zoom2txt.storage import StateStore, atomic_write
+
+RISK = "Un riesgo combina la probabilidad de una amenaza con su impacto."
+TASK = "Para el martes traigan la lista de riesgos de su casa."
+CARD = {
+    "resumen": "Qué es un riesgo.",
+    "temas": [{"titulo": "Riesgo", "idea": "Combina probabilidad con impacto.", "pasaje": 1}],
+    "avisos": [
+        {"tipo": "tarea", "texto": "Traer la lista de riesgos.", "fecha": "2026-09-08", "pasaje": 1}
+    ],
+}
 
 
 class ReaderTests(AssistantTestCase):
@@ -49,6 +68,54 @@ class ReaderTests(AssistantTestCase):
         asked = observe(reader.ask_requested)
         reader.ask_button.click()
         self.assertEqual(asked, [(str(path),)])
+
+    def test_the_card_works_as_an_index(self):
+        path = self.write("Datos_Semana02_2026-09-01", f"[0:00] {RISK}\n\n[0:30] {TASK}\n\n{'x ' * 200}")
+        ai = Assistant(self.s)
+        self.client.models.generate_content.return_value = NS(text=json.dumps(CARD))
+        reader = self.reader(path, ai=ai, store=ai.store, find="riesgo")
+        self.assertFalse(reader.card.isHidden())
+        self.assertFalse(reader.card.prepare_btn.isHidden())
+        reader.card.prepare_btn.click()
+        self.assertFalse(reader.card.prepare_btn.isEnabled())
+        self.assertTrue(wait_until(reader.card.prepare_btn.isHidden))
+
+        topic, notice = reader.card.findChildren(CardRow)
+        self.assertIn("Tarea · mar 08/09", [label.text() for label in notice.findChildren(QLabel)])
+        notice.clicked.emit()
+        self.assertEqual(reader.search.text(), "")
+        (selection,) = reader.view.extraSelections()
+        self.assertEqual(selection.cursor.selectedText(), TASK)
+        QTest.keyClick(topic, Qt.Key.Key_Return)
+        (selection,) = reader.view.extraSelections()
+        self.assertEqual(selection.cursor.selectedText(), RISK)
+        reader.card.copy_btn.click()
+        self.assertIn("**Riesgo** (min 0)", base.APP.clipboard().text())
+
+        path.write_text(path.read_text(encoding="utf-8") + " corregido", encoding="utf-8")
+        again = self.reader(path, ai=ai, store=ai.store)
+        self.assertIn("cambió", again.card.note.text())
+        again.card_button.click()
+        self.assertTrue(again.card.isHidden())
+
+    def test_a_card_that_fails_explains_why(self):
+        path = self.write("Datos_Semana02_2026-09-01", f"[0:00] {RISK}")
+        ai = Assistant(self.s)
+        self.client.models.generate_content.side_effect = RuntimeError("API key not valid")
+        reader = self.reader(path, ai=ai, store=ai.store)
+        reader.card.prepare_btn.click()
+        self.assertTrue(wait_until(reader.card.prepare_btn.isEnabled))
+        self.assertIn("La clave API no es válida", reader.card.note.text())
+        with patch.dict("os.environ", {"GEMINI_API_KEY": ""}):
+            keyless = self.reader(path, ai=ai, store=ai.store)
+        self.assertTrue(keyless.card.prepare_btn.isHidden())
+        self.assertIn("clave de Gemini", keyless.card.note.text())
+
+    def test_only_classes_have_a_card(self):
+        path = self.s.transcripts_dir / "notas.txt"
+        atomic_write(path, RISK)
+        reader = self.reader(path, ai=Assistant(self.s))
+        self.assertTrue(reader.card.isHidden() and reader.card_button.isHidden())
 
     def test_a_cited_sentence_is_highlighted_and_searches_start_there(self):
         filler = "\n\n".join(f"Párrafo {i} sobre la varianza." for i in range(60))

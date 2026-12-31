@@ -13,6 +13,7 @@ from unittest.mock import patch
 import test_hardening as base
 from cache_fixtures import save_manifest, write_cache
 
+from zoom2txt.ai_gateway import AIError
 from zoom2txt.core import pipeline
 from zoom2txt.storage import StateStore, digest
 from zoom2txt.transcription import gemini_engine as ge
@@ -91,6 +92,34 @@ class PipelineTests(unittest.TestCase):
     def cached_job(self, key=KEY, texts=("primera clase", "repaso final"), **options):
         StateStore(self.s).put("job", key, status="transcribing", video_hash=SOURCE)
         return write_cache(self.s, key, texts, source=SOURCE, **options)
+
+    def test_each_finished_class_gets_its_card(self):
+        seen = []
+
+        def make_card(ai, source, *, cancel):
+            row = ai.store.get("job", KEY)
+            seen.append((source["title"], row["status"]))  # primero se da por hecha la clase
+            raise AIError("Google está ocupado.")
+
+        def transcribe(media, name, folder, *args, **kw):
+            path, stats = self.fake_transcribe(media, name, folder, *args, **kw)
+            path.write_text("palabra " * 200, encoding="utf-8")
+            return path, stats
+
+        with (
+            patch.object(pipeline, "load_gemini_api_key", return_value="clave-ficticia-123"),
+            patch.object(pipeline, "descargar_zoom", side_effect=self.fake_download),
+            patch.object(pipeline, "transcribir_con_gemini", side_effect=transcribe),
+            patch.object(pipeline.Assistant, "ready", return_value=True),
+            patch.object(pipeline.Assistant, "make_card", make_card),
+        ):
+            txt, _, log = self.run_pipe()
+            self.assertEqual(seen, [("Curso_Semana01_2026-04-01", "done")])
+            self.assertTrue(txt.is_file())
+            self.assertIn("La ficha de esta clase queda pendiente: Google está ocupado.", log[-1])
+            self.s.class_cards = False
+            self.run_pipe("b" * 24)
+        self.assertEqual(len(seen), 1)
 
     def test_edit_adopted_once_and_original_hash_retained(self):
         with self.normal() as tr:

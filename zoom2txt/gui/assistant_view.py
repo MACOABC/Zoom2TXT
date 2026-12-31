@@ -97,8 +97,8 @@ class AssistantView(QWidget):
     def __init__(
         self,
         settings: Settings,
-        parent=None,
         make_assistant: Callable[[Settings, StateStore], Assistant] = Assistant,
+        parent=None,
     ):
         super().__init__(parent)
         self.settings = settings

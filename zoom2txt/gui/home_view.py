@@ -17,17 +17,29 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from zoom2txt import class_cards
 from zoom2txt.blackboard import weeks
 from zoom2txt.config import Settings, credentials_status
 from zoom2txt.gui import widgets
 from zoom2txt.gui.activity_dock import summarize
+from zoom2txt.gui.class_card import AgendaRow
 from zoom2txt.gui.queue_controller import QueueController, entry_status
+from zoom2txt.library import friendly_title
+from zoom2txt.storage import StateStore
 from zoom2txt.work_items import job_status, setup_notice
-from zoom2txt.workflow import WorkLedger
+from zoom2txt.workflow import WorkLedger, local_now
 
 PAGE_CLASSES, PAGE_LIBRARY, PAGE_ASSISTANT = 0, 3, 6
 SHOWN = 6  # clases que caben en «Próximas por transcribir»
+AGENDA_SHOWN = 4
 WIDE = 900
+
+
+def _clear(layout: QVBoxLayout) -> None:
+    while layout.count():
+        widget = layout.takeAt(0).widget()
+        widget.hide()
+        widget.deleteLater()
 
 
 class _PendingRow(QWidget):
@@ -52,6 +64,7 @@ class HomeView(QWidget):
     continue_requested = Signal(list)
     navigate_requested = Signal(int)
     setup_requested = Signal()
+    read_requested = Signal(str, str, object)  # (ruta, título, opciones del lector)
 
     def __init__(self, settings: Settings, queue: QueueController, parent=None):
         super().__init__(parent)
@@ -86,6 +99,7 @@ class HomeView(QWidget):
         self.lower = QGridLayout()
         self.lower.setSpacing(12)
         self.lower.addWidget(self._build_cycle(), 0, 0)
+        self.lower.addWidget(self._build_agenda(), 1, 0)
         self._build_next()
         lay.addLayout(self.lower)
         lay.addStretch()
@@ -134,8 +148,25 @@ class HomeView(QWidget):
         legend.addWidget(widgets.chip("Sin clases publicadas"))
         legend.addStretch()
         self.cycle_card.body.addLayout(legend)
-        self.cycle_card.body.addStretch()
         return self.cycle_card
+
+    def _build_agenda(self) -> widgets.Card:
+        self.agenda_card = widgets.Card("Lo que viene")
+        self.agenda_btn = widgets.button("Ver todo", None, "ghost")
+        self.agenda_btn.setCheckable(True)
+        self.agenda_btn.toggled.connect(self._refresh_agenda)
+        self.agenda_card.add_action(self.agenda_btn)
+        self.agenda_list = QVBoxLayout()
+        self.agenda_list.setSpacing(0)
+        self.agenda_card.body.addLayout(self.agenda_list)
+        self.agenda_empty = widgets.EmptyState(
+            "calendar-clock",
+            "Nada a la vista",
+            "Cuando un profesor mencione un examen, una entrega o una tarea, aparecerá aquí.",
+        )
+        self.agenda_card.body.addWidget(self.agenda_empty)
+        self.agenda_card.body.addStretch()
+        return self.agenda_card
 
     def _build_next(self) -> None:
         self.next_card = widgets.Card("Próximas por transcribir")
@@ -157,7 +188,8 @@ class HomeView(QWidget):
         wide = self.width() >= WIDE
         if wide != self._wide:
             self._wide = wide
-            self.lower.addWidget(self.next_card, 0 if wide else 1, 1 if wide else 0)
+            place = (0, 1, 2, 1) if wide else (2, 0, 1, 1)
+            self.lower.addWidget(self.next_card, *place)
             self.lower.setColumnStretch(0, 3)
             self.lower.setColumnStretch(1, 2 if wide else 0)
 
@@ -187,12 +219,37 @@ class HomeView(QWidget):
             else "Indica el inicio de clases en la página Clases para ver tu avance."
         )
         self._refresh_next(pending, ledger)
+        self._refresh_agenda()
+
+    def _refresh_agenda(self) -> None:
+        store = StateStore(self._settings)
+        today = local_now().date()
+        items = class_cards.agenda(store, today)
+        _clear(self.agenda_list)
+        for item in items if self.agenda_btn.isChecked() else items[:AGENDA_SHOWN]:
+            if self.agenda_list.count():
+                self.agenda_list.addWidget(widgets.divider())
+            row = AgendaRow(item, today)
+            row.clicked.connect(lambda item=item: self._open_notice(item))
+            row.done.connect(lambda item=item: self._finish_notice(item))
+            self.agenda_list.addWidget(row)
+        self.agenda_empty.setVisible(not items)
+        self.agenda_btn.setVisible(len(items) > AGENDA_SHOWN)
+        self.agenda_btn.setText("Ver menos" if self.agenda_btn.isChecked() else f"Ver los {len(items)}")
+        self.agenda_card.set_subtitle(
+            "Lo que pidieron o anunciaron tus profesores en clase." if items else ""
+        )
+
+    def _open_notice(self, item: class_cards.Upcoming) -> None:
+        title = friendly_title(item.source["title"], with_course=True)
+        self.read_requested.emit(item.source["file_path"], title, {"quote": item.notice["quote"]})
+
+    def _finish_notice(self, item: class_cards.Upcoming) -> None:
+        class_cards.set_done(StateStore(self._settings), item)
+        self._refresh_agenda()
 
     def _refresh_next(self, pending: list[dict], ledger: WorkLedger) -> None:
-        while self.next_list.count():
-            widget = self.next_list.takeAt(0).widget()
-            widget.hide()
-            widget.deleteLater()
+        _clear(self.next_list)
         monday = weeks.parse_start(self._settings.term_start)
         jobs = ledger.store.get_many("job")
         for index, record in enumerate(pending[:SHOWN]):

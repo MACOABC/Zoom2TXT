@@ -96,7 +96,7 @@ class NavigationTests(unittest.TestCase):
             for page in NAV_ORDER:
                 with self.subTest(page=PAGES[page][1]):
                     window.nav[page].click()
-                    self.assertEqual(window.stack.currentIndex(), page)
+                    self.assertEqual(window.stack.index(), page)
                     self.assertEqual(window.page_title.text(), PAGES[page][2])
                     self.assertTrue(window.nav[page].isChecked())
 
@@ -109,7 +109,7 @@ class NavigationTests(unittest.TestCase):
                     window.navigate(page)
                     base.APP.processEvents()
                     self.assertLessEqual(window.width(), 1000)
-                    self.assertLessEqual(window.stack.currentWidget().minimumSizeHint().width(), 768)
+                    self.assertLessEqual(window.stack.page().minimumSizeHint().width(), 768)
 
     def test_the_sidebar_counts_pending_classes(self):
         save_inventory(self.s, [class_item(1), class_item(2)])
@@ -201,7 +201,7 @@ class QueueStartTests(unittest.TestCase):
         ):
             self.assertFalse(window.start_items([class_item()]))
             self.assertIn("Solo quedan 0.5 GB libres", warning.call_args.args[2])
-            self.assertEqual(window.stack.currentIndex(), PAGE_HEALTH)
+            self.assertEqual(window.stack.index(), PAGE_HEALTH)
             self.assertFalse(window.queue.running())
 
     def test_adding_to_a_running_queue_does_not_ask_again(self):
@@ -394,7 +394,7 @@ class ReadingTests(unittest.TestCase):
         with window_for(self.s) as window, patch.object(window.assistant, "focus_on_path") as focus:
             window.library.ask_requested.emit("D:/TXT/clase.txt")
             focus.assert_called_once_with("D:/TXT/clase.txt")
-            self.assertEqual(window.stack.currentIndex(), PAGE_ASSISTANT)
+            self.assertEqual(window.stack.index(), PAGE_ASSISTANT)
 
     def test_the_reader_opens_where_the_search_found_the_words(self):
         with window_for(self.s) as window, patch.object(main_window, "ReaderDialog") as reader:

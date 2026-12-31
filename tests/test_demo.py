@@ -8,6 +8,7 @@ from PySide6.QtCore import QThread
 from ui_fixtures import wait_until, without_tray
 
 from zoom2txt import demo
+from zoom2txt.gui.class_card import AgendaRow
 from zoom2txt.gui.main_window import (
     PAGE_ASSISTANT,
     PAGE_CLASSES,
@@ -70,6 +71,18 @@ class DemoTests(unittest.TestCase):
             self.assertTrue(window.nav[page].isEnabled())
             window.navigate(page)
         self.assertTrue(wait_until(lambda: window.library.table.rowCount() == 11))
+
+    def test_every_class_has_its_card_and_the_agenda_is_full(self):
+        window = self.window()
+        self.assertEqual(len(window.assistant.store.list("class_card")), 11)
+        rows = window.home.agenda_card.findChildren(AgendaRow)
+        self.assertEqual(sum(not row.isHidden() for row in rows), 4)
+        window.navigate(PAGE_LIBRARY)
+        self.assertTrue(wait_until(lambda: not window.library.busy()))
+        base.APP.processEvents()
+        self.assertTrue(window.library.cards_banner.isHidden())
+        source = window.assistant.store.list_knowledge_sources("demo-course-2")[0]
+        self.assertEqual(window.assistant.ai.make_card(source)["model"], "demostración")
 
     def test_the_real_queue_finishes_the_pending_classes(self):
         window = self.window()

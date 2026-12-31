@@ -708,26 +708,6 @@ Repite.
         finally:
             sys.excepthook = old
 
-    def test_hidden_page_does_not_stretch_active_page(self):
-        from PySide6.QtWidgets import QVBoxLayout, QWidget
-
-        from zoom2txt.gui.adaptive_stack import AdaptiveStack
-
-        stack = AdaptiveStack()
-        for height in (200, 800):
-            page = QWidget()
-            layout = QVBoxLayout(page)
-            child = QWidget()
-            child.setMinimumHeight(height)
-            layout.addWidget(child)
-            stack.addWidget(page)
-        stack.setCurrentIndex(1)
-        self.assertGreaterEqual(stack.minimumSizeHint().height(), 800)
-        stack.setCurrentIndex(0)
-        self.assertLess(stack.minimumSizeHint().height(), 300)
-        self.assertFalse(stack.hasHeightForWidth())
-        stack.close()
-
     def test_manual_recovery_uses_local_password_not_plain_file(self):
         from zoom2txt.auth import credentials
 

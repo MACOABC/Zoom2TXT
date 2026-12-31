@@ -50,6 +50,11 @@ MODES = {
         "info",
         "Tus fuentes no caben enteras: leyó partes repartidas de todas ellas.",
     ),
+    "cards": (
+        "Fichas de tus clases",
+        "info",
+        "Tus fuentes no caben enteras: leyó la ficha de cada clase y partes repartidas de todas.",
+    ),
     "general": (
         "Conocimiento general",
         "warning",

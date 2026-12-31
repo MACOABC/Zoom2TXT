@@ -481,6 +481,52 @@ class DeckWorker(_GeminiWorker):
     """Prepara un mazo de tarjetas o un simulacro."""
 
 
+class CardsWorker(_AssistantWorker):
+    """Prepara fichas de clase, una por una. Lo hecho queda guardado aunque se detenga."""
+
+    MAX_WAITS = 5  # veces seguidas que se espera el límite por minuto
+
+    progress = Signal(int, int, str)  # (número, total, clase)
+    done = Signal(int, str)  # (fichas preparadas, por qué faltan otras)
+
+    def __init__(self, ai, sources: list[dict], parent=None):
+        super().__init__(parent)
+        self._ai = ai
+        self._sources = sources
+
+    def run(self) -> None:
+        from zoom2txt.ai_gateway import AIAuthError, AIUnavailableError, RateLimitExceededError
+        from zoom2txt.security import redact
+
+        made = 0
+        problem = ""
+        for number, source in enumerate(self._sources, start=1):
+            self.progress.emit(number, len(self._sources), source["title"])
+            try:
+                self._prepare(source)
+                made += 1
+            except InterruptedError:
+                break
+            except Exception as exc:  # noqa: BLE001 — una clase difícil no detiene a las demás
+                problem = redact(exc)
+                if isinstance(exc, AIAuthError | AIUnavailableError | RateLimitExceededError):
+                    break
+        self.done.emit(made, problem)
+
+    def _prepare(self, source: dict) -> None:
+        from zoom2txt.ai_gateway import RateLimitExceededError
+
+        for attempt in range(self.MAX_WAITS + 1):
+            try:
+                self._ai.make_card(source, cancel=self.cancel_event)
+                return
+            except RateLimitExceededError as exc:
+                if exc.daily or attempt == self.MAX_WAITS:
+                    raise
+                if self.cancel_event.wait(exc.retry_after):
+                    raise InterruptedError from None
+
+
 class ModelRefreshWorker(QThread):
     """Pregunta a Google qué modelos admite la clave. Si falla, se sigue con los conocidos."""
 

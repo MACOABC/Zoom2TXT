@@ -25,11 +25,11 @@ from PySide6.QtWidgets import (
 )
 
 from zoom2txt import __version__, logs
+from zoom2txt.assistant import Assistant
 from zoom2txt.config import Settings, credentials_status
 from zoom2txt.core.pipeline import copies_pending, local_completion_ready
 from zoom2txt.gui import files, style, widgets
 from zoom2txt.gui.activity_dock import ActivityDock, summarize
-from zoom2txt.gui.adaptive_stack import AdaptiveStack
 from zoom2txt.gui.assistant_view import AssistantView
 from zoom2txt.gui.backlog_view import BacklogView
 from zoom2txt.gui.blackboard_login import connect_blackboard
@@ -42,6 +42,7 @@ from zoom2txt.gui.icon import make_app_icon
 from zoom2txt.gui.library_view import LibraryView
 from zoom2txt.gui.manual_view import ManualView, media_files
 from zoom2txt.gui.material_view import MaterialView
+from zoom2txt.gui.page_stack import PageStack
 from zoom2txt.gui.queue_controller import QueueController
 from zoom2txt.gui.reader_dialog import ReaderDialog
 from zoom2txt.gui.settings_dialog import SettingsDialog
@@ -125,14 +126,13 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(0, self._on_open)
 
     # ── Piezas que la demostración reemplaza ──────────────────────
+    assistant_class: type[Assistant] = Assistant
+
     def _make_queue(self) -> QueueController:
         return QueueController(self.settings, self)
 
     def _make_classes(self) -> ClassesView:
         return ClassesView(self.settings, self.queue)
-
-    def _make_assistant(self) -> AssistantView:
-        return AssistantView(self.settings)
 
     def _initial_page(self) -> int:
         return PAGE_HOME
@@ -272,7 +272,7 @@ class MainWindow(QMainWindow):
         self.material.account_needed.connect(lambda: self._ask_account(self.material))
         self.material.busy_changed.connect(lambda text: self._set_note("material", text))
         self.material.notify.connect(self.notify)
-        self.library = LibraryView(self.settings)
+        self.library = LibraryView(self.settings, self.assistant_class)
         self.library.ask_requested.connect(self.ask_about)
         self.library.read_requested.connect(self.open_reader)
         self.weeks = BacklogView(self.settings)
@@ -280,7 +280,7 @@ class MainWindow(QMainWindow):
         self.weeks.changed.connect(self.refresh_inventory)
         self.health = HealthView(self.settings)
         self.health.settings_requested.connect(self.open_settings)
-        self.assistant = self._make_assistant()
+        self.assistant = AssistantView(self.settings, self.assistant_class)
         self.assistant.settings_requested.connect(self.open_settings)
         self.assistant.read_requested.connect(self.open_reader)
         self.home = HomeView(self.settings, self.queue)
@@ -288,11 +288,12 @@ class MainWindow(QMainWindow):
         self.home.navigate_requested.connect(self.navigate)
         self.home.continue_requested.connect(self.start_items)
         self.home.setup_requested.connect(self.open_settings)
+        self.home.read_requested.connect(self.open_reader)
 
-        self.stack = AdaptiveStack()
+        self.stack = PageStack()
         for page in (self.classes, self.manual, self.material, self.library,
                      self.weeks, self.health, self.assistant, self.home):  # fmt: skip
-            self.stack.addWidget(page)
+            self.stack.add(page)
         content = QWidget()
         content.setObjectName("pageHost")
         self._page_layout = QVBoxLayout(content)
@@ -347,15 +348,14 @@ class MainWindow(QMainWindow):
         self.nav[page].setChecked(True)
         self.page_title.setText(PAGES[page][2])
         self.page_subtitle.setText(PAGES[page][3])
-        self.stack.setCurrentIndex(page)
-        self.stack.updateGeometry()
+        self.stack.show_page(page)
         self.dock.set_pinned(page in WORK_PAGES)
         if page not in (PAGE_MANUAL, PAGE_MATERIAL):  # estas dos cambian solo con sus botones
-            self.stack.currentWidget().refresh()
+            self.stack.page().refresh()
 
     def _refresh_page(self) -> None:
         """F5: busca material si se está viendo el material; si no, clases nuevas."""
-        if self.stack.currentWidget() is self.material:
+        if self.stack.page() is self.material:
             self.material.scan()
         else:
             self.scan_classes()
@@ -373,10 +373,16 @@ class MainWindow(QMainWindow):
         """``options``: qué resaltar (``quote``), qué buscar (``find``) y de qué fuente es
         (``source_id``)."""
         dialog = ReaderDialog(
-            Path(path), title, store=self.assistant.store, parent=self, **(options or {})
+            Path(path),
+            title,
+            store=self.assistant.store,
+            ai=self.assistant.ai,
+            parent=self,
+            **(options or {}),
         )
         dialog.ask_requested.connect(self.ask_about)
         dialog.exec()
+        dialog.deleteLater()
 
     def show_window(self) -> None:
         self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
@@ -477,7 +483,7 @@ class MainWindow(QMainWindow):
         overview = WorkLedger(self.settings).overview()
         pending = len(overview["pending"])
         self.nav[PAGE_CLASSES].set_badge(str(pending) if pending else "", "WARNING")
-        page = self.stack.currentWidget()
+        page = self.stack.page()
         if page is self.home:
             self.home.refresh(overview)
         elif page is self.weeks:

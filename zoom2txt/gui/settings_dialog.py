@@ -317,6 +317,13 @@ class SettingsDialog(widgets.WaitForWorkers, QDialog):
                 "simulacros, y evita los que agotaron su cuota."
             )
         )
+        self.cards_chk = _option(
+            page.card("Ficha de cada clase"),
+            "Preparar una ficha al terminar cada transcripción",
+            settings.class_cards,
+            "Un resumen, los temas con su minuto y las tareas y fechas que mencionó el profesor, que "
+            "pasan a la agenda de Inicio. Es un pedido más por clase, a un modelo con mucha cuota.",
+        )
         search = page.card("Búsqueda en tus fuentes")
         self.smart_search_chk = _option(
             search,
@@ -531,6 +538,7 @@ class SettingsDialog(widgets.WaitForWorkers, QDialog):
             gemini_model=self.model_combo.currentData(),
             ai_grounding=self.grounding_combo.currentData(),
             smart_search=self.smart_search_chk.isChecked(),
+            class_cards=self.cards_chk.isChecked(),
             notebooklm_compendium=self.compendium_chk.isChecked(),
             notebooklm_upload=self.upload_chk.isChecked(),
             notebooklm_cli=self.nlm_cli.text(),

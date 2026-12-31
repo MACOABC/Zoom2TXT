@@ -37,10 +37,13 @@ class Passage:
     number: int
     source: dict
     text: str
-    metadata: dict
+    metadata: dict = field(default_factory=dict)
+    quoted: dict | None = None  # en una línea de una ficha, la frase de la clase que la respalda
 
     def place(self, position: int = 0) -> str:
         """Minuto, página o diapositiva de lo que hay en esa posición del texto."""
+        if self.quoted:
+            return self.quoted["locator"]
         kind = self.source["source_type"]
         metadata = self.metadata
         if kind == "transcript":
@@ -50,8 +53,9 @@ class Passage:
 
 @dataclass
 class Context:
-    mode: str = "none"  # full | retrieval | sample | none
+    mode: str = "none"  # full | retrieval | sample | cards (con las fichas) | none
     passages: list[Passage] = field(default_factory=list)
+    sources: list[dict] = field(default_factory=list)  # de qué fuentes se eligió
     scope: str = ""  # clases a las que se acotó: «semanas 10 y 11»
     note: str = ""  # aclaración para el modelo
     titles: list[str] = field(default_factory=list)  # todo lo que hay, si no se leyó entero
@@ -62,9 +66,12 @@ class Context:
         current = None
         for passage in self.passages:
             source = passage.source
-            if source["id"] != current:
-                current = source["id"]
+            section = source["id"], passage.quoted is None
+            if section != current:
+                current = section
                 kind = SOURCE_KINDS.get(source["source_type"], "Archivo")
+                if passage.quoted:
+                    kind = "Ficha de la clase"
                 lines.append(f"### {kind}: {source['title']} · Curso: {source['course_name']}")
             place = passage.place()
             lines.append(f"[{passage.number}]{f' ({place})' if place else ''}\n{passage.text}\n")
@@ -95,9 +102,9 @@ def choose(
     named = scope.select(sources)
     note = _scope_note(scope, sources, named)
     if whole and _fits(store, sources, FULL_WORDS[size]):
-        return Context("full", _whole(store, sources), note=note)
+        return Context("full", _whole(store, sources), sources, note=note)
     context = Context(scope=scope.label if named else "", note=note, titles=_titles(sources))
-    sources = named or sources
+    context.sources = sources = named or sources
     if named and whole and _fits(store, sources, FULL_WORDS[size]):
         context.mode, context.passages = "full", _whole(store, sources)
         return context
@@ -200,8 +207,8 @@ def _sample(store: StateStore, sources: list[dict]) -> list[Passage]:
     classes = [source for source in ordered if source["source_type"] == "transcript"]
     materials = [source for source in ordered if source["source_type"] != "transcript"]
     places = SAMPLE_WORDS // TARGET_WORDS
-    chosen = _spread(classes, places)
-    chosen += _spread(materials, places - len(chosen))
+    chosen = spread(classes, places)
+    chosen += spread(materials, places - len(chosen))
     chunks = load(store, [source["id"] for source in chosen])
     share = dict.fromkeys(chunks, 0)
     while places > 0 and any(share[key] < len(chunks[key]) for key in chunks):
@@ -211,11 +218,11 @@ def _sample(store: StateStore, sources: list[dict]) -> list[Passage]:
                 places -= 1
     return _number(
         sorted(chosen, key=study_order),
-        {key: _spread(group, share[key]) for key, group in chunks.items()},
+        {key: spread(group, share[key]) for key, group in chunks.items()},
     )
 
 
-def _spread(items: list, count: int) -> list:
+def spread(items: list, count: int) -> list:
     """``count`` elementos repartidos de comienzo a fin."""
     if count >= len(items):
         return list(items)

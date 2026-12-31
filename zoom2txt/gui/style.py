@@ -231,6 +231,9 @@ QFrame#healthSummary {{
     border: 1px solid {g["ACCENT_LINE"]};
     border-radius: {RADIUS}px;
 }}
+QFrame#cardRow {{ background: transparent; border: 1px solid transparent; border-radius: 9px; }}
+QFrame#cardRow[clickable="true"]:hover {{ background-color: {g["SURFACE_2"]}; }}
+QFrame[clickable="true"]:focus {{ border: 1px solid {g["LINK"]}; }}
 QFrame#dock {{
     background-color: {g["SURFACE"]};
     border: none; border-top: 1px solid {g["BORDER"]};

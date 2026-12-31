@@ -550,16 +550,42 @@ class ProgressRing(QWidget):
 
 
 # ── Tarjetas ──────────────────────────────────────────────────────
-class KpiCard(QFrame):
-    """Indicador: icono en pastilla, valor grande, etiqueta y nota."""
+class Clickable(QFrame):
+    """Un marco que se pulsa como un botón, con el ratón o con el teclado."""
 
     clicked = Signal()
+
+    def set_clickable(self, clickable: bool = True) -> None:
+        shape = Qt.CursorShape.PointingHandCursor if clickable else Qt.CursorShape.ArrowCursor
+        self.setCursor(shape)
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus if clickable else Qt.FocusPolicy.NoFocus)
+        self.setProperty("clickable", clickable)
+        repolish(self)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(
+            event.position().toPoint()
+        ):
+            self._press()
+        super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+            self._press()
+        else:
+            super().keyPressEvent(event)
+
+    def _press(self) -> None:
+        if self.property("clickable"):
+            self.clicked.emit()
+
+
+class KpiCard(Clickable):
+    """Indicador: icono en pastilla, valor grande, etiqueta y nota."""
 
     def __init__(self, icon_name: str, label: str, tone: str = "LINK", parent=None):
         super().__init__(parent)
         self.setObjectName("card")
-        self._tone = tone
-        self._clickable = False
         outer = QHBoxLayout(self)
         outer.setContentsMargins(16, 14, 16, 14)
         outer.setSpacing(14)
@@ -585,17 +611,6 @@ class KpiCard(QFrame):
         if note is not None:
             self.note_label.setText(note)
             self.note_label.setVisible(bool(note))
-
-    def set_clickable(self, clickable: bool = True) -> None:
-        self._clickable = clickable
-        self.setCursor(
-            Qt.CursorShape.PointingHandCursor if clickable else Qt.CursorShape.ArrowCursor
-        )
-
-    def mouseReleaseEvent(self, event) -> None:
-        if self._clickable and event.button() == Qt.MouseButton.LeftButton:
-            self.clicked.emit()
-        super().mouseReleaseEvent(event)
 
 
 class _IconBadge(QWidget):

@@ -123,7 +123,7 @@ class StartupTests(unittest.TestCase):
         note.write_text("nota", encoding="utf-8")
 
         def use(window):
-            self.assertIs(window.stack.currentWidget(), window.manual)
+            self.assertIs(window.stack.page(), window.manual)
             self.assertEqual([file.path for file in window.manual._files], [audio])
 
         with self.opened(audio, note) as open_app:

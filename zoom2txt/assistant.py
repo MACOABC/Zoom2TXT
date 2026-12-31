@@ -9,7 +9,7 @@ import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from zoom2txt import study
+from zoom2txt import class_cards, study
 from zoom2txt.ai_gateway import (
     MISSING_KEY,
     AIAuthError,
@@ -27,6 +27,7 @@ from zoom2txt.storage import StateStore
 HISTORY_MESSAGES = 6
 HISTORY_CHARS = 1800
 HINT_SECONDS = 8.0
+CARD_SECONDS = 150.0
 MAX_ITEMS = 40
 
 _INTRO = (
@@ -105,7 +106,7 @@ class Answer:
     text: str
     citations: list[dict] = field(default_factory=list)
     model: str = ""
-    mode: str = ""  # full | retrieval | sample | general
+    mode: str = ""  # full | retrieval | sample | cards | general
     scope: str = ""  # clases a las que se acotó: «semanas 10 y 11»
     grounding: str = "strict"  # strict | tutor
     fallback_from: str = ""
@@ -145,7 +146,7 @@ class Assistant:
         """Lo que leerá el modelo (ver ``context.choose``). Con ``tool``, la pregunta es solo el
         tema en que debe centrarse, o vacía para cubrirlo todo."""
         history = [] if tool else history or []
-        return choose(
+        context = choose(
             self.store,
             sources,
             question,
@@ -156,6 +157,8 @@ class Assistant:
             whole=whole,
             hint=lambda: self._hint(question, history, cancel),
         )
+        class_cards.add_to(context, self.store)
+        return context
 
     def _hint(self, question: str, history: list[dict], cancel: threading.Event | None) -> Hint:
         """Gemini sugiere con qué otras palabras pudo decirse. Sin clave, conexión o cuota se
@@ -300,6 +303,26 @@ class Assistant:
             citations=citations,
             model_used=generation.model,
         )
+
+    # ── Fichas ────────────────────────────────────────────────────
+    def make_card(self, source: dict, *, cancel: threading.Event | None = None) -> dict:
+        """Prepara y guarda la ficha de una clase, con un modelo de cuota amplia."""
+        if not self.ready():
+            raise AIAuthError(MISSING_KEY)
+        context = choose(self.store, [source], "", deep=True, overview=True)
+        payload, generation = self.gateway.generate_json(
+            system=class_cards.PROMPT,
+            contents=_with_sources(context, class_cards.task(source, self.settings.term_start)),
+            task="light",
+            json_schema=class_cards.SCHEMA,
+            timeout=CARD_SECONDS,
+            cancel=cancel,
+        )
+        try:
+            card = class_cards.parse(payload, context.passages, source)
+        except ValueError as exc:
+            raise AIError(f"{exc} Vuelve a intentarlo.") from exc
+        return class_cards.save(self.store, source, card, generation.model)
 
 
 # ── Lo que se le escribe al modelo ────────────────────────────────

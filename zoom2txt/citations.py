@@ -36,7 +36,7 @@ def cite(answer: str, passages: list[Passage]) -> tuple[str, list[dict]]:
         claim = _claim(answer[: marker.start()])
         numbers = []
         for passage in filter(None, map(by_number.get, _numbers(marker[2]))):
-            start, end = _quote(passage.text, *claim)
+            start, end = (0, 0) if passage.quoted else _quote(passage.text, *claim)
             place = (passage.number, start)
             if place not in known:
                 known[place] = len(citations) + 1
@@ -51,6 +51,11 @@ def cite(answer: str, passages: list[Passage]) -> tuple[str, list[dict]]:
 def cite_item(claim: str, passage: Passage, number: int) -> dict:
     """La cita de una tarjeta o de una pregunta de simulacro."""
     return citation(passage, *_quote(passage.text, claim), number)
+
+
+def locate(claim: str, passage: Passage) -> dict:
+    """La frase del pasaje que respalda eso, lo que la rodea y en qué minuto o página está."""
+    return _excerpt(passage, *_quote(passage.text, claim))
 
 
 def without_marks(text: str) -> str:
@@ -126,9 +131,7 @@ def _quote(text: str, claim: str, around: str = "") -> tuple[int, int]:
 
 def citation(passage: Passage, start: int, end: int, number: int) -> dict:
     """Lo que se guarda con la respuesta para mostrar la cita y abrir la fuente en ese lugar."""
-    source, text = passage.source, passage.text
-    opening = 0 if start <= BEFORE else text.index(" ", start - BEFORE) + 1
-    closing = len(text) if end + AFTER >= len(text) else max(end, text.rfind(" ", end, end + AFTER))
+    source = passage.source
     return {
         "n": number,
         "source_id": source["id"],
@@ -137,6 +140,15 @@ def citation(passage: Passage, start: int, end: int, number: int) -> dict:
         "source_title": source["title"],
         "source_type": source["source_type"],
         "path": source["file_path"],
+        **(passage.quoted or _excerpt(passage, start, end)),
+    }
+
+
+def _excerpt(passage: Passage, start: int, end: int) -> dict:
+    text = passage.text
+    opening = 0 if start <= BEFORE else text.index(" ", start - BEFORE) + 1
+    closing = len(text) if end + AFTER >= len(text) else max(end, text.rfind(" ", end, end + AFTER))
+    return {
         "locator": passage.place(start),
         "quote": text[start:end],
         "snippet": ("… " if opening else "") + text[opening:closing] + (" …" if closing < len(text) else ""),

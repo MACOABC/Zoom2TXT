@@ -239,6 +239,13 @@ def ingest_file(
     return Reader(settings, store).read(path, course_id, course_name, kind, title)
 
 
+def class_source(settings: Settings, store: StateStore, path: Path) -> dict | None:
+    """La fuente de una clase transcrita. Si todavía no se había leído, se lee ahora."""
+    number = ingest_file(settings, path, store=store)
+    sources = store.list_knowledge_sources(all_courses=True)
+    return next((source for source in sources if source["id"] == number), None)
+
+
 # ── Ponerse al día con las carpetas ───────────────────────────────
 class _Found(NamedTuple):
     path: Path

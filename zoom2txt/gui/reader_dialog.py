@@ -1,5 +1,5 @@
 """Lector: muestra una clase o un material, resalta lo que citó el asistente y busca en el texto.
-No modifica el archivo."""
+Junto a una clase va su ficha, que sirve de índice. No modifica el archivo."""
 
 from __future__ import annotations
 
@@ -16,16 +16,22 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QApplication, QDialog, QHBoxLayout, QLabel, QTextBrowser, QVBoxLayout
 
+from zoom2txt import class_cards
+from zoom2txt.assistant import Assistant
 from zoom2txt.documents import extract_sections_from_file
 from zoom2txt.gui import files, style, widgets
+from zoom2txt.gui.class_card import PANEL_WIDTH, ClassCardPanel
 from zoom2txt.gui.highlight import ScreenText, Span, mark, reveal
-from zoom2txt.knowledge import belongs_to_another, source_text, source_title
+from zoom2txt.gui.workers import CardsWorker
+from zoom2txt.knowledge import belongs_to_another, class_source, source_text, source_title
+from zoom2txt.library import TXT_SUFFIX
 from zoom2txt.security import redact
-from zoom2txt.storage import StateStore
+from zoom2txt.storage import StateStore, digest_cached
 from zoom2txt.transcription.timing import spoken_words
 
 READING_WPM = 200
 FONT_SIZES = (12, 24)
+WITH_CARD = PANEL_WIDTH + 560  # el ancho desde el que caben la ficha y el texto
 
 
 def load_text(path: Path, store: StateStore | None = None, source_id: int | None = None) -> str:
@@ -39,7 +45,7 @@ def load_text(path: Path, store: StateStore | None = None, source_id: int | None
     return "\n\n".join(section.text for section in extract_sections_from_file(path))
 
 
-class ReaderDialog(QDialog):
+class ReaderDialog(widgets.WaitForWorkers, QDialog):
     ask_requested = Signal(str)  # ruta de lo que se está leyendo
 
     def __init__(
@@ -51,12 +57,14 @@ class ReaderDialog(QDialog):
         quote: str = "",
         store: StateStore | None = None,
         source_id: int | None = None,
+        ai: Assistant | None = None,
         parent=None,
     ):
         """``quote`` es la frase que se resalta y a la que se desplaza el texto; ``find``, lo que
-        queda escrito en el buscador."""
+        queda escrito en el buscador; ``ai``, quien prepara la ficha si es una clase."""
         super().__init__(parent)
         self.path = path
+        self._ai = ai
         self._font_px = 15
         self._matches: list[Span] = []
         self._current = 0
@@ -77,13 +85,18 @@ class ReaderDialog(QDialog):
         self.search.setText(find)
         self._search_timer.stop()
         self._run_search()
+        is_class = path.name.endswith(TXT_SUFFIX) and bool(text) and ai is not None
+        self.card_button.setVisible(is_class)
+        self.card_button.setChecked(is_class and self.width() >= WITH_CARD)
+        if is_class:
+            self._show_card()
 
     def _build(self, title: str) -> None:
         self.setWindowTitle(f"{title} · Lector")
         self.resize(940, 720)
         if self.parent() is not None:
             size = self.parentWidget().size()
-            self.resize(min(1000, size.width() - 80), max(520, size.height() - 60))
+            self.resize(min(1180, size.width() - 80), max(520, size.height() - 60))
         lay = QVBoxLayout(self)
         lay.setContentsMargins(22, 18, 22, 18)
         lay.setSpacing(12)
@@ -125,6 +138,9 @@ class ReaderDialog(QDialog):
             button.clicked.connect(action)
             return button
 
+        self.card_button = widgets.icon_button(
+            "notebook-pen", "Mostrar u ocultar la ficha de la clase", checkable=True
+        )
         self.open_file = tool("external-link", "Abrir con su programa habitual", self._open_file)
         self.open_folder = tool(
             "folder-open", "Mostrar en su carpeta", lambda: files.reveal(self.path)
@@ -139,14 +155,24 @@ class ReaderDialog(QDialog):
             self.copy_button,
             self.open_file,
             self.open_folder,
+            self.card_button,
         ):
             bar.addWidget(widget)
         lay.addLayout(bar)
 
+        self.card = ClassCardPanel(title)
+        self.card.hide()
+        self.card.quote_requested.connect(self._go_to)
+        self.card.prepare_requested.connect(self._prepare_card)
+        self.card_button.toggled.connect(self.card.setVisible)
         self.view = QTextBrowser()
         self.view.setObjectName("reader")
         self.view.setOpenLinks(False)
-        lay.addWidget(self.view, 1)
+        body = QHBoxLayout()
+        body.setSpacing(12)
+        body.addWidget(self.card)
+        body.addWidget(self.view, 1)
+        lay.addLayout(body, 1)
 
         self._search_timer = QTimer(self, singleShot=True, interval=160)
         self._search_timer.timeout.connect(self._run_search)
@@ -239,6 +265,39 @@ class ReaderDialog(QDialog):
         if place:
             self._from = place[0]
             reveal(self.view, place[0])
+
+    # ── Ficha de la clase ─────────────────────────────────────────
+    def _show_card(self) -> None:
+        card = class_cards.find(self._ai.store, self.path)
+        if card:
+            self.card.show_card(card, outdated=card["text_hash"] != digest_cached(self.path))
+        else:
+            self.card.show_missing(self._ai.ready())
+
+    def _go_to(self, quote: str) -> None:
+        """Lleva el texto a una frase, en lugar de lo que se estuviera buscando."""
+        self.search.clear()
+        self._search_timer.stop()
+        self._matches = []
+        self._quote = next(iter(self._screen.phrase(quote)), None)
+        self._paint()
+        self._reveal()
+
+    def _prepare_card(self) -> None:
+        source = class_source(self._ai.settings, self._ai.store, self.path)
+        if source is None:
+            self.card.show_note("No se pudo leer esta clase para preparar su ficha.")
+            return
+        self.card.set_busy(True)
+        worker = CardsWorker(self._ai, [source], self)
+        worker.done.connect(self._on_card_ready)
+        worker.start()
+
+    def _on_card_ready(self, made: int, problem: str) -> None:
+        self.card.set_busy(False)
+        self._show_card()
+        if not made:
+            self.card.show_note(problem or "La ficha no se preparó.")
 
     # ── Acciones ──────────────────────────────────────────────────
     def _copy_all(self) -> None:

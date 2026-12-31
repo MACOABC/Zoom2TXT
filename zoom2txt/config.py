@@ -252,6 +252,7 @@ class Settings:
     longest_per_day: bool = True
     gemini_model: str = DEFAULT_GEMINI_MODEL
     smart_search: bool = True  # Gemini sugiere con qué otras palabras pudo decirse algo
+    class_cards: bool = True  # al terminar cada clase, su ficha: resumen, temas, tareas y fechas
     # 'strict' = solo mis fuentes · 'tutor' = fuentes + conocimiento general señalado
     ai_grounding: str = "strict"
     # Preferencias de interfaz
@@ -333,6 +334,7 @@ class Settings:
             longest_per_day=flag("longest_per_day", True),
             gemini_model=model,
             smart_search=flag("smart_search", flag("use_semantic_embeddings", True)),
+            class_cards=flag("class_cards", True),
             ai_grounding=grounding if grounding in AI_GROUNDING_MODES else "strict",
             dock_expanded=flag("dock_expanded"),
             window_geometry=text("window_geometry"),
