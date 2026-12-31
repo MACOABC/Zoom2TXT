@@ -13,11 +13,11 @@ from zoom2txt import study
 from zoom2txt.blackboard.registry import Registry, recording_key, short_name_for
 from zoom2txt.config import DATA_DIR, Settings
 from zoom2txt.gui.classes_view import ClassesView
-from zoom2txt.gui.command_palette import fold
 from zoom2txt.gui.main_window import PAGE_HEALTH, PAGE_MANUAL, PAGE_MATERIAL, MainWindow
 from zoom2txt.gui.queue_controller import QueueController
 from zoom2txt.gui.queue_worker import QueueWorker
 from zoom2txt.gui.workers import ScanWorker
+from zoom2txt.library import fold
 from zoom2txt.rag_engine import Passage, RAGEngine, RAGResponse, ingest_file
 from zoom2txt.storage import StateStore, atomic_write, digest
 from zoom2txt.transcription.gemini_engine import write_transcript
@@ -214,7 +214,8 @@ def _best_sentences(question: str, passages: list[Passage], limit: int = 4) -> l
     for passage in passages:
         for sentence in re.split(r"(?<=[.])\s+", " ".join(MARK.sub("", passage.text).split())):
             shared = asked & {word[:5] for word in re.findall(r"\w{4,}", fold(sentence))}
-            scored.append((len(shared), f"{sentence} [{passage.number}]"))
+            if shared:
+                scored.append((len(shared), f"{sentence} [{passage.number}]"))
     scored.sort(key=lambda pair: -pair[0])  # con el mismo puntaje se conserva el orden de las clases
     return [sentence for _, sentence in scored[:limit]]
 
@@ -305,9 +306,14 @@ class DemoMainWindow(MainWindow):
             assistant.is_all_courses_mode(),
             active_ids,
         )
-        if not plan.passages:
-            return RAGResponse("Marca al menos una fuente para ver cómo se cita.", [], [], "demostración")
-        lines = "\n".join(f"- {text}" for text in _best_sentences(question, plan.passages))
+        sentences = _best_sentences(question, plan.passages)
+        if not sentences:
+            return RAGResponse(
+                "Ninguna frase de las fuentes marcadas calza con tu pregunta. Prueba con: «¿Qué entra "
+                "en el examen parcial?».",
+                [], [], "demostración",
+            )  # fmt: skip
+        lines = "\n".join(f"- {text}" for text in sentences)
         answer = (
             "Así se ve una respuesta con sus citas. Sin conexión, la demostración copia las frases "
             f"que mejor calzan con tu pregunta:\n\n{lines}"

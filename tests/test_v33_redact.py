@@ -49,6 +49,12 @@ class RedactTests(unittest.TestCase):
         self.assertHidden("Authorization: Bearer eyJhbGciOi.SECRETO", "Bearer", "eyJhbGciOi", "SECRETO")
         self.assertHidden("authorization=Basic SECRETOBASICO", "Basic", "SECRETOBASICO")
         self.assertHidden("Authorization: Token TOKENOCULTO1", "TOKENOCULTO1")
+        self.assertHidden("el servidor rechazó Bearer eyJhbGciOi.SECRETO", "eyJhbGciOi", "SECRETO")
+
+    def test_both_kinds_of_google_keys_are_hidden(self):
+        for prefix in ("AIza", "AQ."):
+            secret = "ClaveFicticia" * 3
+            self.assertHidden(f"clave {prefix}{secret} rechazada", secret)
 
     def test_session_cookies_are_hidden_entirely(self):
         self.assertHidden(

@@ -23,6 +23,10 @@ from zoom2txt.gui.workers import MaterialDownloadWorker, MaterialScanWorker
 INTRO = "Baja a tu PC los PDF, Word y presentaciones de todos tus cursos."
 
 
+def _files(count: int) -> str:
+    return "1 archivo" if count == 1 else f"{count} archivos"
+
+
 class MaterialView(QWidget):
     log = Signal(str)
     folder_requested = Signal()
@@ -171,7 +175,10 @@ class MaterialView(QWidget):
             text, tone = ("Incompleta", "warning") if row["error"] else ("Revisado", "success")
             self.table.setItem(index, 4, widgets.status_item(text, tone, row["note"]))
         problems = sum(row["error"] for row in rows)
-        text = f"Faltan {len(missing)} archivos." if missing else "Tienes todo el material publicado."
+        verb = "Falta" if len(missing) == 1 else "Faltan"
+        text = (
+            f"{verb} {_files(len(missing))}." if missing else "Tienes todo el material publicado."
+        )
         if problems:
             courses = "1 curso" if problems == 1 else f"{problems} cursos"
             text += f" En {courses} no se pudo revisar todo: deja el cursor sobre «Incompleta»."
@@ -194,7 +201,7 @@ class MaterialView(QWidget):
         self._set_busy(f"Descargando material… 0 de {total}")
 
     def _on_downloaded(self, ok: int, failed: int) -> None:
-        text = f"{ok} archivos descargados"
+        text = f"{_files(ok)} en tu PC"
         if failed:
             text += f" y {failed} con problemas"
         self.log.emit(f"[+] Material: {text}.")

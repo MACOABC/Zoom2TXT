@@ -1,43 +1,97 @@
-"""The portfolio demo remains isolated from every live integration."""
+"""La demostración usa la app de verdad y no toca ningún servicio ni dato real."""
 
 import unittest
 from unittest.mock import patch
 
 import test_hardening as base
+from ui_fixtures import wait_until, without_tray
 
-from zoom2txt.demo import DemoMainWindow, demo_recordings
-from zoom2txt.gui.health_view import HealthView
+from zoom2txt import demo
+from zoom2txt.gui.main_window import (
+    PAGE_ASSISTANT,
+    PAGE_CLASSES,
+    PAGE_HEALTH,
+    PAGE_HOME,
+    PAGE_LIBRARY,
+    PAGE_MANUAL,
+    PAGE_MATERIAL,
+    MainWindow,
+)
+from zoom2txt.storage import file_ok
 
 
 class DemoTests(unittest.TestCase):
-    setUp = base.HardeningTests.setUp
     tearDown = base.HardeningTests.tearDown
 
-    def test_inventory_uses_only_synthetic_identifiers(self):
-        rows = demo_recordings()
-        self.assertEqual(len(rows), 3)
-        self.assertTrue(all("demo" in row["course_id"] for row in rows))
-        self.assertTrue(all(row["play_url"].startswith("demo://") for row in rows))
+    def setUp(self):
+        base.HardeningTests.setUp(self)
+        self.s.blackboard_url = demo.demo_settings().blackboard_url
+        fast = tuple((0.01, detail) for _, detail in demo.STEPS)
+        for change in (
+            patch.multiple(demo, SCAN_SECONDS=0.01, STEPS=fast, TICKS=2),
+            patch.object(MainWindow, "_setup_tray", without_tray),
+        ):
+            change.start()
+            self.addCleanup(change.stop)
 
-    def test_demo_loads_without_credentials_or_http(self):
-        with patch.object(HealthView, "refresh"):
-            window = DemoMainWindow(self.s)
-            window._show_demo_inventory()
-            self.assertEqual(window.table.rowCount(), 3)
-            self.assertIn("datos sintéticos", window.scan_status.text())
-            self.assertFalse(window.settings_btn.isEnabled())
-            # Verificar que la pestaña Asistente IA (índice 6) está habilitada en modo demo offline
-            self.assertTrue(window._nav_buttons[6].isEnabled())
-            window._navigate(6)
-            window.assistant._trigger_quick_prompt("Resume los temas principales")
-            messages = window.assistant.store.get_chat_messages(
-                window.assistant._current_session_id
-            )
-            self.assertEqual(len(messages), 2)
-            self.assertIn("DEMO-101", messages[1]["content"])
-            window.close()
-            window.deleteLater()
-            base.APP.processEvents()
+    def window(self):
+        window = demo.DemoMainWindow(self.s)
+        self.addCleanup(window.deleteLater)
+        return window
+
+    def test_every_course_and_class_is_made_up(self):
+        rows = demo.demo_recordings()
+        self.assertEqual(len(rows), 15)
+        self.assertTrue(all(row["course_id"].startswith("demo-course-") for row in rows))
+        self.assertTrue(all("DEMO-" in row["course_name"] for row in rows))
+        self.assertFalse(any("play_url" in row for row in rows))
+        self.assertTrue(demo.demo_settings().blackboard_url.endswith(".example.invalid"))
+
+    def test_it_opens_full_and_without_the_pages_that_need_accounts(self):
+        window = self.window()
+        self.assertEqual(window.classes.table.rowCount(), 4)
+        self.assertIn("inventados", window.home.setup_banner.label.text())
+        self.assertFalse(window.settings_btn.isEnabled())
+        for page in (PAGE_MANUAL, PAGE_MATERIAL, PAGE_HEALTH):
+            self.assertFalse(window.nav[page].isEnabled())
+        for page in (PAGE_HOME, PAGE_LIBRARY, PAGE_ASSISTANT):
+            self.assertTrue(window.nav[page].isEnabled())
+            window.navigate(page)
+        self.assertTrue(wait_until(lambda: window.library.table.rowCount() == 11))
+
+    def test_the_real_queue_finishes_the_pending_classes(self):
+        window = self.window()
+        window.classes.start_btn.click()
+        self.assertTrue(wait_until(lambda: window.queue.entries and not window.queue.running(), 20))
+        self.assertEqual([entry.state for entry in window.queue.entries], ["done"] * 4)
+        self.assertTrue(all(file_ok(entry.txt) for entry in window.queue.entries))
+        window.navigate(PAGE_CLASSES)
+        self.assertEqual(window.classes.table.rowCount(), 0)
+
+    def test_searching_again_finds_nothing_new_without_a_connection(self):
+        window = self.window()
+        window.scan_classes()
+        self.assertTrue(wait_until(lambda: not window.classes.busy()))
+        self.assertTrue(window.classes.banner.isHidden())
+        self.assertEqual(window.classes.table.rowCount(), 4)
+
+    def test_the_assistant_answers_with_real_citations(self):
+        window = self.window()
+        window.navigate(PAGE_ASSISTANT)
+        assistant = window.assistant
+
+        def ask(question):
+            assistant._trigger_quick_prompt(question)
+            return assistant.store.get_chat_messages(assistant._session_id)[-1]
+
+        assistant.course_combo.setCurrentIndex(assistant.course_combo.findData("demo-course-1"))
+        reply = ask("¿Qué dice la regla de dependencia?")
+        self.assertTrue(reply["content"].startswith("Así se ve una respuesta con sus citas"))
+        self.assertIn("solo puede apuntar hacia adentro", reply["content"])
+        cited = reply["citations"][0]
+        self.assertIn("Semana02", cited["source_title"])
+        self.assertIn(f"[{cited['n']}]", reply["content"])
+        self.assertIn("Ninguna frase", ask("zzzz xxxx")["content"])
 
 
 if __name__ == "__main__":

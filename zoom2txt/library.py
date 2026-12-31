@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -19,10 +20,29 @@ _CLASS_NAME = re.compile(
     r"(?:_(?P<date>\d{4}-\d{2}-\d{2}))?(?:_[0-9a-f]{8})?$"
 )
 _HASH_SUFFIX = re.compile(r"_[0-9a-f]{8}$")
+_WEEK = re.compile(r"(?:\bs|semana)\s*0*(\d+)")
 _word_counts: dict[tuple[str, int, int], int] = {}
 
 
 # ── Nombres ───────────────────────────────────────────────────────
+def fold(text: str) -> str:
+    """El texto sin mayúsculas ni tildes, para comparar."""
+    value = unicodedata.normalize("NFKD", str(text).casefold())
+    return "".join(c for c in value if not unicodedata.combining(c))
+
+
+def matches(query: str, text: str) -> bool:
+    """¿Están en el texto todas las palabras buscadas? Los números se comparan enteros:
+    «semana 2» no encuentra la semana 12 ni una clase de 2026."""
+    query, text = (_WEEK.sub(r"semana\1", fold(value)) for value in (query, text))
+    for word in query.split():
+        start = r"(?<!\d)0*" if word[0].isdigit() else ""
+        end = r"(?!\d)" if word[-1].isdigit() else ""
+        if not re.search(start + re.escape(word) + end, text):
+            return False
+    return True
+
+
 def friendly_title(name: str, with_course: bool = False, is_class: bool = True) -> str:
     """Nombre legible de una fuente para listas estrechas.
 

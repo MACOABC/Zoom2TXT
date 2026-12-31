@@ -25,7 +25,7 @@ from zoom2txt import library
 from zoom2txt.config import Settings
 from zoom2txt.gui import files, widgets
 from zoom2txt.gui.charts import BarChart
-from zoom2txt.gui.command_palette import fold, highlight_snippet
+from zoom2txt.gui.command_palette import highlight_snippet
 from zoom2txt.rag_engine import RAGEngine
 from zoom2txt.security import redact
 
@@ -232,7 +232,7 @@ class LibraryView(QWidget):
         self.course_filter.blockSignals(True)
         self.course_filter.clear()
         self.course_filter.addItem("Todos los cursos", "")
-        for name, count in sorted(stats.by_course.items(), key=lambda row: fold(row[0])):
+        for name, count in sorted(stats.by_course.items(), key=lambda row: library.fold(row[0])):
             self.course_filter.addItem(f"{name} ({count})", name)
         self.course_filter.setCurrentIndex(max(0, self.course_filter.findData(previous)))
         self.course_filter.blockSignals(False)
@@ -246,7 +246,7 @@ class LibraryView(QWidget):
             name = widgets.SortItem(title, item.order)
             name.setToolTip(item.name)
             name.setData(PATH_ROLE, str(item.path))
-            name.setData(SEARCH_ROLE, fold(f"{title} {item.name} {item.course}"))
+            name.setData(SEARCH_ROLE, f"{title} {item.name} {item.course}")
             course = QTableWidgetItem(item.course)
             course.setToolTip(item.course)
             words = widgets.SortItem(f"{item.words:,}".replace(",", " "), item.words)
@@ -261,13 +261,12 @@ class LibraryView(QWidget):
     # ── Filtro y búsqueda de contenido ────────────────────────────
     def _apply_filter(self) -> None:
         query = self.search.text().strip()
-        words = fold(query).split()
         course = self.course_filter.currentData()
         total = self.table.rowCount()
         visible = 0
         for row in range(total):
             text = self.table.item(row, 0).data(SEARCH_ROLE)
-            match = all(word in text for word in words) and (
+            match = library.matches(query, text) and (
                 not course or self.table.item(row, 1).text() == course
             )
             self.table.setRowHidden(row, not match)

@@ -81,7 +81,8 @@ def read_private_json(path: Path, migrate=True):
 def redact(message) -> str:
     text = str(message)
     text = re.sub(r"bot\d+:[A-Za-z0-9_-]+", "bot[OCULTO]", text)
-    text = re.sub(r"\bAIza[A-Za-z0-9_-]{20,}\b", "AIza[OCULTO]", text)
+    text = re.sub(r"\b(AIza|AQ\.)[A-Za-z0-9_-]{20,}", r"\1[OCULTO]", text)  # claves de Google
+    text = re.sub(r"(?i)\b(bearer)[ \t]+[A-Za-z0-9._~+/=-]{8,}", r"\1 [OCULTO]", text)
     text = re.sub(r"\b[A-Za-z0-9_.+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", "[correo]", text)
     text = re.sub(r"(?im)^([ \t]*(?:set-)?cookie:)[ \t]*\S[^\r\n]*", r"\1 [OCULTO]", text)
     text = re.sub(

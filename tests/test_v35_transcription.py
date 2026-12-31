@@ -14,6 +14,7 @@ from types import SimpleNamespace as NS
 from unittest.mock import patch
 
 import test_hardening as base
+from cache_fixtures import ScriptedTranscriber, make_job, read_manifest
 from test_gemini_engine import (
     APIError,
     FakeClient,
@@ -23,7 +24,6 @@ from test_gemini_engine import (
     transcriber,
     varied,
 )
-from cache_fixtures import ScriptedTranscriber, make_job, read_manifest
 
 from zoom2txt import background
 from zoom2txt.google_errors import classify_error

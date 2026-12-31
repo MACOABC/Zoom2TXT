@@ -1,10 +1,11 @@
-"""3.5: un ajuste dañado no borra los demás y restaurar un respaldo no pisa avances."""
+"""Ajustes dañados, exportar el historial sin secretos y restaurarlo sin pisar avances."""
 
 from __future__ import annotations
 
 import json
 import os
 import unittest
+import zipfile
 from unittest.mock import patch
 
 import test_hardening as base
@@ -114,6 +115,36 @@ class RestoreTests(unittest.TestCase):
         self.assertEqual((merged["status"], merged["error"]), ("done", ""))
         self.assertEqual(merged["video_url"], "https://example.com/x")  # lo privado sigue aquí
         self.assertEqual(store.get("job", "otra")["txt"], "otra.txt")
+
+    def test_history_backup_excludes_secrets_and_restores_profile(self):
+        state = StateStore(self.s)
+        state.put("job", "class-one", status="done", name="Original")
+        state.put("quota", "today", used=9000)
+        state.put("daily_admissions", "2026-09-04", jobs=["local-class"])
+        destination = self.root / "history.zip"
+        backup.export_history(self.s, destination)
+        with zipfile.ZipFile(destination) as archive:
+            self.assertEqual(set(archive.namelist()), {"manifest.json", "state.sqlite3"})
+            raw = archive.read("state.sqlite3")
+            for secret_name in (b"token.json", b"client_secrets", b"cookies"):
+                self.assertNotIn(secret_name, raw)
+
+        state.put("job", "class-one", status="failed", name="Changed")
+        state.put("quota", "today", used=1)
+        state.put("daily_admissions", "2026-09-04", jobs=["current-class"])
+        count, safety_copy = backup.restore_history(self.s, destination)
+        self.assertGreaterEqual(count, 1)
+        self.assertTrue(safety_copy.is_file())
+        self.assertEqual(state.get("job", "class-one")["status"], "done")
+        self.assertEqual(state.get("quota", "today")["used"], 1)
+        self.assertEqual(state.get("daily_admissions", "2026-09-04")["jobs"], ["current-class"])
+
+    def test_invalid_backup_is_rejected_before_merge(self):
+        source = self.root / "foreign.zip"
+        with zipfile.ZipFile(source, "w") as archive:
+            archive.writestr("../token.json", "secret")
+        with self.assertRaisesRegex(ValueError, "respaldo"):
+            backup.restore_history(self.s, source)
 
 
 if __name__ == "__main__":

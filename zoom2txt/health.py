@@ -44,20 +44,6 @@ Finding = tuple[str, str, str]  # (estado, resumen, detalle)
 
 
 # ── En esta PC ────────────────────────────────────────────────────
-def _accounts(settings: Settings) -> Finding:
-    missing = credentials_status(settings)
-    if "gemini" in missing:
-        return "error", "Falta tu clave de Gemini", "Agrégala en Ajustes → Cuentas para transcribir."
-    if missing:
-        return (
-            "warning",
-            "Sin cuenta de Blackboard",
-            "Puedes transcribir tus archivos. Para buscar clases, agrega tu campus en Ajustes → "
-            "Cuentas.",
-        )
-    return "ok", "Datos de acceso completos", ""
-
-
 def _folder(path: Path) -> Finding:
     try:
         path.mkdir(parents=True, exist_ok=True)
@@ -152,7 +138,12 @@ def _blackboard(settings: Settings) -> Finding:
     from zoom2txt.blackboard.client import BlackboardClient
 
     if "blackboard" in credentials_status(settings):
-        return "warning", "Sin configurar", "Agrega tu campus en Ajustes → Cuentas."
+        return (
+            "warning",
+            "Sin configurar",
+            "Puedes transcribir tus archivos. Para buscar clases, agrega tu campus en Ajustes → "
+            "Cuentas.",
+        )
     if BB_COOKIES_FILE.is_file():
         client = BlackboardClient(settings.blackboard_url, lambda _: None)
         try:
@@ -171,7 +162,7 @@ def _gemini(settings: Settings) -> Finding:
 
     key = config.load_gemini_api_key()
     if not key:
-        return "error", "Falta tu clave de Gemini", "Agrégala en Ajustes → Asistente IA."
+        return "error", "Falta tu clave de Gemini", "Agrégala en Ajustes → Cuentas para transcribir."
     from google import genai
 
     client = genai.Client(api_key=key, http_options={"api_version": "v1beta", "timeout": 30_000})
@@ -190,7 +181,6 @@ def _gemini(settings: Settings) -> Finding:
 # ── Todas, en el orden en que se muestran ─────────────────────────
 Check = Callable[[Settings], Finding]
 CHECKS: tuple[tuple[str, str, Check], ...] = (
-    ("accounts", "Datos de acceso", _accounts),
     ("blackboard", "Blackboard", _blackboard),
     ("gemini", "Clave de Gemini", _gemini),
     ("gemini_quota", "Cuota de Gemini", _quota),

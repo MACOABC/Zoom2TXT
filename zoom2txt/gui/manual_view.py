@@ -194,7 +194,7 @@ class ManualView(QWidget):
         known = {file.path for file in self._files}
         self._files += [
             _File(path, file_title(path.stem), path.stat().st_size)
-            for path in paths
+            for path in dict.fromkeys(paths)  # sin repetidos
             if path not in known
         ]
         self._show_files()

@@ -4,7 +4,6 @@ texto dentro de todas las clases y materiales indexados, sin tocar el ratón."""
 from __future__ import annotations
 
 import html
-import unicodedata
 from collections.abc import Callable
 
 from PySide6.QtCore import QEvent, QSize, Qt, QTimer
@@ -21,11 +20,7 @@ from PySide6.QtWidgets import (
 )
 
 from zoom2txt.gui import style, widgets
-
-
-def fold(text: str) -> str:
-    value = unicodedata.normalize("NFKD", str(text).casefold())
-    return "".join(c for c in value if not unicodedata.combining(c))
+from zoom2txt.library import fold
 
 
 def match_score(query: str, title: str, hint: str = "") -> int:

@@ -8,8 +8,8 @@ import unittest
 from unittest.mock import patch
 
 import test_hardening as base
-from test_gemini_engine import varied
 from cache_fixtures import ScriptedTranscriber, make_job, read_manifest, save_manifest
+from test_gemini_engine import varied
 
 from zoom2txt.transcription import gemini_engine as ge
 from zoom2txt.transcription import quota

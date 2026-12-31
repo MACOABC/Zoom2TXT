@@ -318,6 +318,14 @@ class ClassesView(QWidget):
         self._show_status()
         self._refresh_actions()
 
+    def refresh(self) -> None:
+        """Quita lo que ya se transcribió. Conserva las marcas y los nombres editados."""
+        for key in [key for key in self._rows if self._finished(key)]:
+            self.table.removeRow(self._rows.pop(key).row())
+            del self._items[key]
+        self._show_status()
+        self._refresh_actions()
+
     def _fill_row(self, row: int, item: dict, checked: bool, store: StateStore) -> None:
         key = item["job_key"]
         box = QTableWidgetItem()
@@ -341,6 +349,10 @@ class ClassesView(QWidget):
         cells[WEEK].setTextAlignment(Qt.AlignmentFlag.AlignCenter)
         self._set_status(key, store)
 
+    def _finished(self, key: str) -> bool:
+        entry = self._queue.find(key)
+        return entry is not None and entry.state == "done"
+
     def _is_free(self, key: str) -> bool:
         """¿Se puede marcar? No, si ya está en la cola o acaba de terminar."""
         entry = self._queue.find(key)
@@ -354,6 +366,7 @@ class ClassesView(QWidget):
         if not self._is_free(key):
             self._rows[key].setCheckState(Qt.CheckState.Unchecked)
         self.table.blockSignals(False)
+        self._show_status()
 
     def _set_status(self, key: str, store: StateStore) -> None:
         """Estado de una fila: el de la cola o, si no está en ella, el último guardado."""
@@ -524,13 +537,14 @@ class ClassesView(QWidget):
             self.start_requested.emit(self.selected())
 
     def _show_status(self) -> None:
-        count = len(self._items)
-        self.table.setVisible(count > 0)
-        self.empty.setVisible(count == 0)
-        self.select_all_btn.setVisible(count > 0)
-        noun = "1 clase por transcribir" if count == 1 else f"{count} clases por transcribir"
-        self.status.setText(" · ".join(filter(None, [noun if count else "", self._last_scan()])))
-        if count:
+        rows = bool(self._items)
+        self.table.setVisible(rows)
+        self.empty.setVisible(not rows)
+        self.select_all_btn.setVisible(rows)
+        left = sum(not self._finished(key) for key in self._items)
+        noun = "1 clase por transcribir" if left == 1 else f"{left} clases por transcribir"
+        self.status.setText(" · ".join(filter(None, [noun if rows else "", self._last_scan()])))
+        if rows:
             return
         if not WorkLedger(self._settings).courses():
             self.empty.set_content(

@@ -345,7 +345,7 @@ class MainWindow(QMainWindow):
         self.stack.setCurrentIndex(page)
         self.stack.updateGeometry()
         self.dock.set_pinned(page in WORK_PAGES)
-        if page not in WORK_PAGES:
+        if page not in (PAGE_MANUAL, PAGE_MATERIAL):  # estas dos cambian solo con sus botones
             self.stack.currentWidget().refresh()
 
     def _refresh_page(self) -> None:

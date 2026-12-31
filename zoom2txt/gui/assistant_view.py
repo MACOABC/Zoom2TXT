@@ -46,7 +46,6 @@ from zoom2txt.gui.chat import (
     MessageWidget,
     SourcePeekDialog,
 )
-from zoom2txt.gui.command_palette import fold
 from zoom2txt.gui.gemini_key import KeyGuideDialog
 from zoom2txt.gui.study_dialogs import FlashcardsDialog, QuizDialog, StudySetupDialog
 from zoom2txt.gui.workers import (
@@ -56,7 +55,7 @@ from zoom2txt.gui.workers import (
     RagSyncWorker,
     StudyWorker,
 )
-from zoom2txt.library import NO_COURSE, friendly_title
+from zoom2txt.library import NO_COURSE, friendly_title, matches
 from zoom2txt.rag_engine import (
     FULL_CONTEXT_WORDS,
     RAGEngine,
@@ -702,10 +701,10 @@ class AssistantView(QWidget):
         self._apply_checks(decide)
 
     def _filter_sources_tree(self) -> None:
-        query = fold(self.sources_search.text()).strip()
+        query = self.sources_search.text()
         for item in self._iter_source_items():
-            haystack = fold(f"{item.text(0)} {item.data(0, Qt.ItemDataRole.UserRole + 2) or ''}")
-            item.setHidden(bool(query) and query not in haystack)
+            name = f"{item.text(0)} {item.data(0, Qt.ItemDataRole.UserRole + 2) or ''}"
+            item.setHidden(not matches(query, name))
 
     def _source_context_menu(self, position) -> None:
         item = self.sources_tree.itemAt(position)
