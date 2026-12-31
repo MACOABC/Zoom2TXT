@@ -1,19 +1,18 @@
-"""T12 · Plazos del SDK y presupuesto total de la prueba de conexión."""
+"""Los pedidos a Gemini: plazos, cambio de modelo y errores que se entienden."""
 
 import threading
 import time
 import unittest
 from contextlib import contextmanager
-from types import SimpleNamespace
+from types import SimpleNamespace as NS
 from unittest.mock import MagicMock, patch
 
 import test_hardening as base
+from assistant_fixtures import KEY, AssistantTestCase
 
 from zoom2txt import ai_gateway as gateway
 from zoom2txt.ai_models import ModelRouter
 from zoom2txt.storage import StateStore
-
-KEY = "clave-ficticia-123"
 
 
 class ProbeService:
@@ -48,11 +47,11 @@ class ProbeService:
 
         def list_models(config=None, **kwargs):
             request("listar", config)
-            return [SimpleNamespace(name="models/gemini-2.5-flash-lite")]
+            return [NS(name="models/gemini-2.5-flash-lite")]
 
         def generate(config=None, **kwargs):
             request("generar", config)
-            return SimpleNamespace(text="OK")
+            return NS(text="OK")
 
         client = MagicMock()
         client.models.list.side_effect = list_models
@@ -134,14 +133,103 @@ class GatewayTimeoutTests(unittest.TestCase):
                 return exc, client
 
     def test_without_internet_only_one_model_is_tried(self):
-        result, client = self.answer(ConnectionError("connection refused"), SimpleNamespace(text="no"))
+        result, client = self.answer(ConnectionError("connection refused"), NS(text="no"))
         self.assertIsInstance(result, gateway.AIUnavailableError)
         self.assertIn("Internet", str(result))
         self.assertEqual(client.models.generate_content.call_count, 1)
 
     def test_an_overloaded_or_missing_model_gives_way_to_the_next(self):
         result, client = self.answer(
-            RuntimeError("503 UNAVAILABLE"), RuntimeError("404 NOT_FOUND"), SimpleNamespace(text="listo")
+            RuntimeError("503 UNAVAILABLE"), RuntimeError("404 NOT_FOUND"), NS(text="listo")
         )
         self.assertEqual(result.text, "listo")
         self.assertEqual(client.models.generate_content.call_count, 3)
+
+
+class RequestTests(AssistantTestCase):
+    def ready(self, key=KEY):
+        return gateway.GeminiGateway(lambda: key, ModelRouter(StateStore(self.s)))
+
+    def test_json_payload_extraction(self):
+        self.assertEqual(gateway.parse_json_payload('{"a": 1}'), {"a": 1})
+        self.assertEqual(gateway.parse_json_payload('```json\n{"a": [1, 2]}\n```'), {"a": [1, 2]})
+        self.assertEqual(gateway.parse_json_payload('Claro:\n[{"x": 1}]\nListo.'), [{"x": 1}])
+        with self.assertRaises(ValueError):
+            gateway.parse_json_payload("sin datos")
+
+    def test_stream_restarts_cleanly_when_model_fails_midway(self):
+        calls, pieces, resets = [], [], []
+
+        def stream(*, model, contents, config):
+            calls.append(model)
+            if len(calls) == 1:
+                yield NS(text="parcial ")
+                raise RuntimeError("503 UNAVAILABLE overloaded")
+            yield NS(text="respuesta ")
+            yield NS(
+                text="completa",
+                usage_metadata=NS(prompt_token_count=40, candidates_token_count=6),
+            )
+
+        self.client.models.generate_content_stream.side_effect = stream
+        client = self.ready()
+        result = client.generate(
+            system="s",
+            contents="c",
+            preferred="gemini-3.8-flash",
+            on_chunk=pieces.append,
+            on_reset=lambda: resets.append(1),
+        )
+        self.assertEqual(result.text, "respuesta completa")
+        self.assertEqual(calls[0], "gemini-3.8-flash")
+        self.assertEqual(result.fallback_from, "gemini-3.8-flash")
+        self.assertEqual((result.input_tokens, result.output_tokens), (40, 6))
+        self.assertEqual(resets, [1])
+        self.assertEqual(pieces, ["parcial ", "respuesta ", "completa"])
+        self.assertEqual(client.router.usage_today()[result.model]["requests"], 1)
+
+    def test_schema_rejection_retries_without_schema_on_same_model(self):
+        configs = []
+
+        def generate(*, model, contents, config):
+            configs.append((model, config.response_json_schema))
+            if config.response_json_schema is not None:
+                raise RuntimeError("400 INVALID_ARGUMENT: response_json_schema is not supported")
+            return NS(text='{"cards": []}')
+
+        self.client.models.generate_content.side_effect = generate
+        payload, result = self.ready().generate_json(
+            system="s", contents="c", json_schema={"type": "object"}
+        )
+        self.assertEqual(payload, {"cards": []})
+        self.assertEqual(len(configs), 2)
+        self.assertEqual(configs[0][0], configs[1][0])
+        self.assertIsNone(configs[1][1])
+
+    def test_invalid_key_stops_immediately_with_clear_message(self):
+        self.client.models.generate_content.side_effect = RuntimeError(
+            "400 INVALID_ARGUMENT API key not valid. Please pass a valid API key."
+        )
+        with self.assertRaises(gateway.AIAuthError) as ctx:
+            self.ready().generate(system="s", contents="c")
+        self.assertEqual(self.client.models.generate_content.call_count, 1)
+        self.assertIn("aistudio.google.com/apikey", str(ctx.exception))
+        self.assertNotIn(KEY, str(ctx.exception))
+
+    def test_daily_quota_everywhere_is_reported_as_daily(self):
+        self.client.models.generate_content.side_effect = RuntimeError(
+            "429 RESOURCE_EXHAUSTED quota GenerateRequestsPerDayPerProjectPerModel-FreeTier"
+        )
+        client = self.ready()
+        with self.assertRaises(gateway.RateLimitExceededError) as ctx:
+            client.generate(system="s", contents="c")
+        self.assertTrue(ctx.exception.daily)
+        self.assertGreaterEqual(len(client.router.exhausted_today()), 3)
+
+    def test_missing_key_is_an_auth_error(self):
+        with self.assertRaises(gateway.AIAuthError):
+            self.ready(key="").generate(system="s", contents="c")
+
+
+if __name__ == "__main__":
+    unittest.main()

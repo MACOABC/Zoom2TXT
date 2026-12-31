@@ -5,9 +5,10 @@ from __future__ import annotations
 import html
 
 from PySide6.QtCore import Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QKeyEvent
+from PySide6.QtGui import QDesktopServices, QKeyEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
+    QComboBox,
     QDialog,
     QFrame,
     QHBoxLayout,
@@ -21,37 +22,64 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from zoom2txt.ai_models import model_label
+from zoom2txt.ai_models import AUTO_MODEL, ModelInfo, model_label
+from zoom2txt.citations import without_marks
+from zoom2txt.documents import SOURCE_KINDS
 from zoom2txt.gui import style, widgets
+from zoom2txt.gui.highlight import ScreenText, mark
 from zoom2txt.gui.markdown import render_markdown_to_html
 from zoom2txt.library import friendly_title
 
-SOURCE_BADGES = {
-    "transcript": ("captions", "Clase"),
-    "pdf": ("file-text", "PDF"),
-    "pptx": ("layers", "PPTX"),
-    "docx": ("file-text", "DOCX"),
-    "txt": ("file-text", "TXT"),
+_SOURCE_ICONS = {
+    "transcript": "captions",
+    "pptx": "layers",
+    "notebook": "notebook-pen",
+    "code": "terminal",
+    "web": "globe",
 }
-MODE_LABELS = {
-    "full": ("Fuentes completas", "success"),
-    "retrieval": ("Fragmentos relevantes", "info"),
-    "sample": ("Muestra de todas las fuentes", "info"),
-    "general": ("Conocimiento general", "warning"),
-    "none": ("Sin fuentes", "warning"),
+# Qué leyó el asistente para responder: (etiqueta, color, explicación).
+MODES = {
+    "full": ("Fuentes completas", "success", "Leyó de comienzo a fin las fuentes de esta respuesta."),
+    "retrieval": (
+        "Fragmentos relevantes",
+        "info",
+        "Tus fuentes no caben enteras: leyó los fragmentos que mejor calzan con la pregunta.",
+    ),
+    "sample": (
+        "Muestra de tus fuentes",
+        "info",
+        "Tus fuentes no caben enteras: leyó partes repartidas de todas ellas.",
+    ),
+    "general": (
+        "Conocimiento general",
+        "warning",
+        "Sin fuentes marcadas, la respuesta no sale de tus clases.",
+    ),
 }
+MAX_CHIPS = 14
 
 
+def source_badge(kind: str) -> tuple[str, str]:
+    """(ícono, nombre) de un tipo de fuente."""
+    return _SOURCE_ICONS.get(kind, "file-text"), SOURCE_KINDS.get(kind, "Archivo")
+
+
+def source_label(title: str, kind: str) -> str:
+    """Nombre corto de una fuente: «Semana 5 · 22/09/2026»."""
+    return friendly_title(title, is_class=kind == "transcript")
+
+
+# ── Cuadro para escribir ──────────────────────────────────────────
 class ChatInputEdit(QPlainTextEdit):
-    """Entrada que envía con Enter, salta de línea con Mayús+Enter y crece
-    con el texto hasta seis líneas."""
+    """Envía con Enter, salta de línea con Mayús+Enter y crece hasta seis líneas."""
 
-    def __init__(self, on_submit, parent=None):
+    submitted = Signal()
+    focused = Signal(bool)
+
+    def __init__(self, parent=None):
         super().__init__(parent)
-        self._on_submit = on_submit
         self.setObjectName("composer")
         self.setPlaceholderText("Pregunta sobre tus clases o materiales…")
-        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.textChanged.connect(self._fit)
         self._fit()
 
@@ -64,76 +92,224 @@ class ChatInputEdit(QPlainTextEdit):
         super().resizeEvent(event)
         self._fit()
 
+    def focusInEvent(self, event) -> None:
+        super().focusInEvent(event)
+        self.focused.emit(True)
+
+    def focusOutEvent(self, event) -> None:
+        super().focusOutEvent(event)
+        self.focused.emit(False)
+
     def keyPressEvent(self, event: QKeyEvent) -> None:
-        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-            if not (event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
-                event.accept()
-                self._on_submit()
-                return
-        super().keyPressEvent(event)
+        enter = event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
+        if enter and not event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+            self.submitted.emit()
+        else:
+            super().keyPressEvent(event)
 
 
-class SourcePeekDialog(QDialog):
-    """Muestra el pasaje exacto detrás de una cita y permite abrir la fuente."""
+class Composer(QFrame):
+    """Donde se escribe la pregunta y se elige con qué modelo y de qué forma se responde."""
 
-    open_reader = Signal(dict)
+    submitted = Signal()
+    stopped = Signal()
+    model_changed = Signal(str)
+    grounding_changed = Signal(str)  # strict | tutor
 
-    def __init__(self, citation: dict, parent=None):
+    def __init__(self, parent=None):
         super().__init__(parent)
-        self.citation = citation
+        self.setObjectName("composerBox")
+        self._compact = False
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 8, 8, 8)
+        lay.setSpacing(4)
+        self.input = ChatInputEdit()
+        self.input.submitted.connect(self.submitted)
+        self.input.focused.connect(self._show_focus)
+        lay.addWidget(self.input)
+        controls = QHBoxLayout()
+        controls.setSpacing(6)
+        self.model_combo = QComboBox()
+        self.model_combo.setAccessibleName("Modelo de Gemini")
+        self.model_combo.setToolTip(
+            "Automático elige el modelo según la tarea y la cuota disponible; también puedes fijar uno."
+        )
+        self.model_combo.activated.connect(
+            lambda: self.model_changed.emit(self.model_combo.currentData())
+        )
+        self.grounding_btn = QPushButton()
+        self.grounding_btn.setCheckable(True)
+        self.grounding_btn.setProperty("variant", "chip")
+        self.grounding_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.grounding_btn.setToolTip(
+            "Activado: responde únicamente con lo que dicen tus fuentes.\n"
+            "Desactivado: además puede complementar con conocimiento general, en un apartado aparte."
+        )
+        self.grounding_btn.toggled.connect(self._label_grounding)
+        self.grounding_btn.clicked.connect(
+            lambda strict: self.grounding_changed.emit("strict" if strict else "tutor")
+        )
+        self.summary = widgets.ElidedLabel("")
+        self.summary.setObjectName("faint")
+        self.stop_btn = widgets.button("Detener", "square", "secondary")
+        self.stop_btn.clicked.connect(self._stop)
+        self.stop_btn.hide()
+        self.send_btn = widgets.button("Preguntar", "arrow-up", "primary", "Enviar (Enter)")
+        self.send_btn.clicked.connect(self.submitted)
+        controls.addWidget(self.model_combo)
+        controls.addWidget(self.grounding_btn)
+        controls.addWidget(self.summary, 1)
+        controls.addWidget(self.stop_btn)
+        controls.addWidget(self.send_btn)
+        lay.addLayout(controls)
+        self.set_compact(False)
+
+    def text(self) -> str:
+        return self.input.toPlainText().strip()
+
+    def set_text(self, text: str) -> None:
+        self.input.setPlainText(text)
+
+    def show_models(self, models: list[ModelInfo], chosen: str) -> None:
+        self.model_combo.clear()
+        self.model_combo.addItem("Automático", AUTO_MODEL)
+        for info in models:
+            self.model_combo.addItem(info.short, info.id)
+            self.model_combo.setItemData(
+                self.model_combo.count() - 1, f"{info.id}\n{info.blurb}", Qt.ItemDataRole.ToolTipRole
+            )
+        self.model_combo.setCurrentIndex(max(0, self.model_combo.findData(chosen)))
+
+    def show_grounding(self, grounding: str) -> None:
+        self.grounding_btn.setChecked(grounding != "tutor")
+        self._label_grounding()
+
+    def set_compact(self, compact: bool) -> None:
+        """En una ventana angosta las etiquetas se acortan."""
+        self._compact = compact
+        self.model_combo.setMinimumWidth(128 if compact else 150)
+        self._label_grounding()
+
+    def set_busy(self, busy: bool) -> None:
+        self.send_btn.setVisible(not busy)
+        self.stop_btn.setVisible(busy)
+        self.stop_btn.setEnabled(True)
+        self.input.setReadOnly(busy)
+        self.model_combo.setEnabled(not busy)
+
+    def _stop(self) -> None:
+        self.stop_btn.setEnabled(False)
+        self.stopped.emit()
+
+    def _label_grounding(self) -> None:
+        strict = self.grounding_btn.isChecked()
+        texts = ("Solo mis fuentes", "Solo fuentes") if strict else ("Fuentes + general", "+ general")
+        self.grounding_btn.setText(texts[self._compact])
+        widgets.set_icon(self.grounding_btn, "shield-check", "ON_ACCENT" if strict else "MUTED", 14)
+
+    def _show_focus(self, focused: bool) -> None:
+        self.setProperty("focused", "true" if focused else "false")
+        widgets.repolish(self)
+
+
+# ── Citas ─────────────────────────────────────────────────────────
+class SourcePeekDialog(QDialog):
+    """La frase de la fuente que respalda cada cita de una respuesta, con lo que la rodea."""
+
+    open_reader = Signal(object)  # la cita
+
+    def __init__(self, citations: list[dict], number: int, parent=None):
+        super().__init__(parent)
+        self._citations = citations
+        self._index = next(i for i, citation in enumerate(citations) if citation["n"] == number)
         self.setWindowTitle("Fuente citada")
-        self.resize(640, 460)
+        self.resize(660, 460)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(22, 20, 22, 18)
         lay.setSpacing(10)
         head = QHBoxLayout()
         head.setSpacing(12)
-        icon_name, kind = SOURCE_BADGES.get(citation.get("source_type", ""), ("file-text", "Fuente"))
-        head.addWidget(widgets.icon_badge(icon_name, "LINK", 38), 0, Qt.AlignmentFlag.AlignTop)
+        self._badge = widgets.icon_badge("file-text", "LINK", 38)
+        head.addWidget(self._badge, 0, Qt.AlignmentFlag.AlignTop)
         titles = QVBoxLayout()
         titles.setSpacing(2)
-        title = QLabel(f"[{citation.get('n', '·')}] {citation.get('source_title', 'Fuente')}")
-        title.setObjectName("h2")
-        title.setWordWrap(True)
-        title.setTextFormat(Qt.TextFormat.PlainText)
-        meta = " · ".join(
-            x for x in (kind, citation.get("course_name", ""), citation.get("locator", "")) if x
-        )
-        sub = QLabel(meta)
-        sub.setObjectName("muted")
-        sub.setWordWrap(True)
-        titles.addWidget(title)
-        titles.addWidget(sub)
+        self.title = QLabel()
+        self.title.setObjectName("h2")
+        self.title.setWordWrap(True)
+        self.title.setTextFormat(Qt.TextFormat.PlainText)
+        self.place = QLabel()
+        self.place.setObjectName("muted")
+        self.place.setWordWrap(True)
+        self.place.setTextFormat(Qt.TextFormat.PlainText)
+        titles.addWidget(self.title)
+        titles.addWidget(self.place)
         head.addLayout(titles, 1)
+        self.previous = widgets.icon_button("chevron-left", "Cita anterior (←)")
+        self.previous.clicked.connect(lambda: self._move(-1))
+        self.counter = QLabel()
+        self.counter.setObjectName("muted")
+        self.following = widgets.icon_button("chevron-right", "Cita siguiente (→)")
+        self.following.clicked.connect(lambda: self._move(1))
+        steps = QHBoxLayout()
+        steps.setSpacing(6)
+        for widget in (self.previous, self.counter, self.following):
+            steps.addWidget(widget)
+        self.previous.setVisible(len(citations) > 1)
+        self.following.setVisible(len(citations) > 1)
+        head.addLayout(steps)
         lay.addLayout(head)
-        body = QTextBrowser()
-        body.setObjectName("reader")
-        snippet = str(citation.get("snippet", "")).strip()
-        body.setPlainText(
-            (snippet + (" …" if len(snippet) >= 690 else ""))
-            or "El pasaje no se guardó con este mensaje. Abre la fuente para leerla completa."
-        )
-        lay.addWidget(body, 1)
+        self.body = QTextBrowser()
+        self.body.setObjectName("reader")
+        lay.addWidget(self.body, 1)
         row = QHBoxLayout()
-        note = QLabel(
-            "Inicio del pasaje entregado al modelo." if not citation.get("whole") else "Inicio de la fuente."
-        )
-        note.setObjectName("faint")
-        row.addWidget(note, 1)
-        open_btn = widgets.button("Abrir en el lector", "book-open", "primary")
-        open_btn.clicked.connect(self._open)
-        open_btn.setEnabled(bool(citation.get("path") or citation.get("source_id")))
-        close_btn = widgets.button("Cerrar", None, "secondary")
-        close_btn.clicked.connect(self.reject)
-        row.addWidget(close_btn)
-        row.addWidget(open_btn)
+        self.note = QLabel()
+        self.note.setObjectName("faint")
+        self.note.setWordWrap(True)
+        row.addWidget(self.note, 1)
+        close = widgets.button("Cerrar", None, "secondary")
+        close.clicked.connect(self.reject)
+        read = widgets.button("Abrir en el lector", "book-open", "primary")
+        read.clicked.connect(self._open)
+        row.addWidget(close)
+        row.addWidget(read)
         lay.addLayout(row)
+        QShortcut(QKeySequence("Left"), self, activated=lambda: self._move(-1))
+        QShortcut(QKeySequence("Right"), self, activated=lambda: self._move(1))
+        self._show()
+
+    def _show(self) -> None:
+        citation = self._citations[self._index]
+        icon, kind = source_badge(citation["source_type"])
+        self._badge.set_icon(icon)
+        self.title.setText(source_label(citation["source_title"], citation["source_type"]))
+        self.place.setText(
+            " · ".join(filter(None, (kind, citation["course_name"], citation["locator"])))
+        )
+        self.counter.setText(f"Cita {citation['n']} de {len(self._citations)}")
+        self.previous.setEnabled(self._index > 0)
+        self.following.setEnabled(self._index < len(self._citations) - 1)
+        self.body.setPlainText(citation["snippet"])
+        quote = ScreenText(self.body.toPlainText()).phrase(citation.get("quote", ""))
+        self.body.setExtraSelections(
+            [mark(self.body, span, style.MARKER, style.TEXT) for span in quote[:1]]
+        )
+        self.note.setText(
+            "Resaltado: lo que respalda la respuesta."
+            if quote
+            else "Comienzo del pasaje que leyó el asistente."
+        )
+
+    def _move(self, step: int) -> None:
+        if 0 <= self._index + step < len(self._citations):
+            self._index += step
+            self._show()
 
     def _open(self) -> None:
-        self.open_reader.emit(self.citation)
+        self.open_reader.emit(self._citations[self._index])
         self.accept()
 
 
+# ── Mensajes ──────────────────────────────────────────────────────
 class _AutoBrowser(QTextBrowser):
     """QTextBrowser sin barras que ajusta su altura al contenido."""
 
@@ -145,6 +321,7 @@ class _AutoBrowser(QTextBrowser):
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.document().setDocumentMargin(0)
+        self.document().setIndentWidth(26)  # lo que se mete cada nivel de una lista
         self.document().documentLayout().documentSizeChanged.connect(self._fit)
         self.setMinimumWidth(80)
 
@@ -168,27 +345,32 @@ class MessageWidget(QFrame):
         super().__init__(parent)
         self.role = role
         self.setObjectName("plain")
-        self._markdown = ""
-        self._citations: list[dict] = []
-        self._html = ""
+        self.markdown = ""
+        self.citations: list[dict] = []
+        self._streaming = False
         outer = QHBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(12)
         if role == "user":
-            outer.addStretch(1)
-            self.bubble = QFrame()
-            self.bubble.setObjectName("userBubble")
-            bubble_lay = QVBoxLayout(self.bubble)
-            bubble_lay.setContentsMargins(14, 10, 14, 10)
-            self.text = QLabel("")
-            self.text.setWordWrap(True)
-            self.text.setTextFormat(Qt.TextFormat.PlainText)
-            self.text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            bubble_lay.addWidget(self.text)
-            outer.addWidget(self.bubble, 5)
-            self._restyle()
-            style.on_theme_change(self._restyle)
-            return
+            self._build_question(outer)
+        else:
+            self._build_answer(outer)
+        style.on_theme_change(self._paint)
+
+    def _build_question(self, outer: QHBoxLayout) -> None:
+        self.bubble = QFrame()
+        self.bubble.setObjectName("userBubble")
+        bubble_lay = QVBoxLayout(self.bubble)
+        bubble_lay.setContentsMargins(14, 10, 14, 10)
+        self.text = QLabel("")
+        self.text.setWordWrap(True)
+        self.text.setTextFormat(Qt.TextFormat.PlainText)
+        self.text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        bubble_lay.addWidget(self.text)
+        outer.addStretch(1)
+        outer.addWidget(self.bubble, 5)
+
+    def _build_answer(self, outer: QHBoxLayout) -> None:
         outer.addWidget(widgets.icon_badge("sparkles", "LINK", 30), 0, Qt.AlignmentFlag.AlignTop)
         column = QVBoxLayout()
         column.setSpacing(6)
@@ -197,16 +379,17 @@ class MessageWidget(QFrame):
         name = QLabel("Asistente")
         name.setObjectName("h3")
         header.addWidget(name)
-        self.model_chip = widgets.chip("")
-        self.model_chip.hide()
-        self.mode_chip = widgets.chip("")
-        self.mode_chip.hide()
+        self.model_chip = widgets.chip()
+        self.mode_chip = widgets.chip()
         self.note_chip = widgets.chip("", "warning")
-        self.note_chip.hide()
-        header.addWidget(self.model_chip)
-        header.addWidget(self.mode_chip)
-        header.addWidget(self.note_chip)
+        for chip in (self.model_chip, self.mode_chip, self.note_chip):
+            chip.hide()
+            header.addWidget(chip)
         header.addStretch()
+        self.copy_btn = widgets.icon_button("copy", "Copiar respuesta", "FAINT", 15)
+        self.copy_btn.clicked.connect(lambda: self.copy_requested.emit(self.markdown))
+        self.copy_btn.hide()
+        header.addWidget(self.copy_btn)
         column.addLayout(header)
         self.body = _AutoBrowser()
         self.body.anchorClicked.connect(self._on_anchor)
@@ -215,110 +398,96 @@ class MessageWidget(QFrame):
         self.sources_flow = widgets.FlowLayout(self.sources_host, 6)
         self.sources_host.hide()
         column.addWidget(self.sources_host)
-        self.actions = QHBoxLayout()
-        self.actions.setSpacing(2)
-        self.copy_btn = widgets.icon_button("copy", "Copiar respuesta", "FAINT", 15)
-        self.copy_btn.clicked.connect(lambda: self.copy_requested.emit(self._markdown))
-        self.usage = QLabel("")
-        self.usage.setObjectName("faint")
-        self.actions.addWidget(self.copy_btn)
-        self.actions.addWidget(self.usage)
-        self.actions.addStretch()
-        self.actions_host = QWidget()
-        self.actions_host.setLayout(self.actions)
-        self.actions_host.hide()
-        column.addWidget(self.actions_host)
         outer.addLayout(column, 1)
-        style.on_theme_change(self._rerender)
-
-    def _restyle(self) -> None:
-        self.bubble.setStyleSheet(
-            f"QFrame#userBubble {{ background-color: {style.USER_BUBBLE}; border: 1px solid "
-            f"{style.BORDER}; border-radius: 14px; }}"
-        )
 
     def _on_anchor(self, url: QUrl) -> None:
         if url.scheme() == "cite":
-            try:
-                self.cite_clicked.emit(int(url.path() or url.toString().split(":", 1)[1]))
-            except (ValueError, IndexError):
-                pass
+            self.cite_clicked.emit(int(url.path()))
         elif url.scheme() in ("http", "https"):
             QDesktopServices.openUrl(url)
 
-    def set_user_text(self, text: str) -> None:
-        self._markdown = text
+    # ── Contenido ─────────────────────────────────────────────────
+    def set_question(self, text: str) -> None:
+        self.markdown = text
         self.text.setText(text)
-        self._html = "<p>" + html.escape(text) + "</p>"
+        self._paint()
 
-    def set_markdown(self, markdown: str, citations: list[dict] | None = None, streaming: bool = False) -> None:
-        self._markdown = markdown
-        if citations is not None:
-            self._citations = citations
-        self._rerender(streaming)
+    def stream(self, text: str) -> None:
+        """Lo que lleva escrito. Los números de las citas se ponen al terminar, cuando ya se sabe
+        qué frase respalda cada una."""
+        self.markdown = without_marks(text)
+        self._streaming = True
+        self._paint()
 
-    def _rerender(self, streaming: bool = False) -> None:
-        if self.role == "user":
-            return
-        valid = {int(c["n"]) for c in self._citations if c.get("n")} if self._citations else None
-        if streaming:
-            valid = None
-        body = render_markdown_to_html(self._markdown, valid)
-        if streaming:
-            body += f'<span style="color:{style.LINK};">▍</span>'
-        self._html = body
-        self.body.setHtml(
-            f'<div style="color:{style.TEXT}; font-size:14px;">{body or "&nbsp;"}</div>'
-        )
-
-    def set_meta(
-        self, model: str = "", mode: str = "", note: str = "", usage: str = "", finished: bool = True
-    ) -> None:
-        if self.role == "user":
-            return
+    def set_answer(self, text: str, citations: list[dict], model: str, meta: dict) -> None:
+        self.markdown = text
+        self.citations = citations
+        self._streaming = False
+        self._paint()
+        self._show_sources()
         self.model_chip.setText(model_label(model) if model.startswith("gemini") else model)
         self.model_chip.setVisible(bool(model))
-        label, tone = MODE_LABELS.get(mode, ("", ""))
-        self.mode_chip.setText(label)
+        read, written = meta.get("input_tokens", 0), meta.get("output_tokens", 0)
+        if read:
+            self.model_chip.setToolTip(
+                f"{model}\nLeyó {widgets.number(read)} tokens y escribió {widgets.number(written)}."
+            )
+        label, tone, explanation = MODES.get(meta.get("mode"), ("", "", ""))
+        self.mode_chip.setText(" · ".join(filter(None, (label, meta.get("scope")))))
+        self.mode_chip.setToolTip(explanation)
         widgets.set_tone(self.mode_chip, tone)
         self.mode_chip.setVisible(bool(label))
+        note = ""
+        if meta.get("stopped"):
+            note = "Detenida"
+        elif meta.get("fallback_from"):
+            note = f"{model_label(meta['fallback_from'])} no estaba disponible"
         self.note_chip.setText(note)
         self.note_chip.setVisible(bool(note))
-        self.usage.setText(usage)
-        self.actions_host.setVisible(finished)
+        self.copy_btn.show()
 
-    def set_sources(self, citations: list[dict]) -> None:
+    def _paint(self) -> None:
         if self.role == "user":
+            self.bubble.setStyleSheet(
+                f"QFrame#userBubble {{ background-color: {style.USER_BUBBLE}; border: 1px solid "
+                f"{style.BORDER}; border-radius: 14px; }}"
+            )
             return
-        self._citations = citations
+        self.body.setHtml(
+            f'<div style="color:{style.TEXT}; font-size:14px;">{self._answer_html() or "&nbsp;"}</div>'
+        )
+
+    def _answer_html(self) -> str:
+        cursor = f'<span style="color:{style.LINK};">▍</span>' if self._streaming else ""
+        numbers = {citation["n"] for citation in self.citations}
+        return render_markdown_to_html(self.markdown, numbers) + cursor
+
+    def _show_sources(self) -> None:
+        """Un botón por fuente citada, con los números de sus citas."""
         while self.sources_flow.count():
-            item = self.sources_flow.takeAt(0)
-            if item.widget() is not None:
-                item.widget().hide()
-                item.widget().deleteLater()
-        numbered = [c for c in citations if c.get("n")]
-        for citation in numbered[:14]:
-            title = str(citation.get("source_title", "Fuente"))
-            short = friendly_title(title, is_class=citation.get("source_type") == "transcript")
-            short = short if len(short) <= 34 else short[:32] + "…"
-            where = citation.get("locator", "")
-            chip = QPushButton(f"{citation['n']} · {short}" + (f" · {where}" if where and len(where) < 18 else ""))
+            widget = self.sources_flow.takeAt(0).widget()
+            widget.hide()
+            widget.deleteLater()
+        by_source: dict[int, list[dict]] = {}
+        for citation in self.citations:
+            by_source.setdefault(citation["source_id"], []).append(citation)
+        for group in list(by_source.values())[:MAX_CHIPS]:
+            first = group[0]
+            label = source_label(first["source_title"], first["source_type"])
+            if len(group) == 1 and first["locator"] and len(first["locator"]) < 18:
+                label += f" · {first['locator']}"
+            numbers = "".join(f"[{citation['n']}]" for citation in group[:4])
+            chip = QPushButton(f"{numbers}{'…' if len(group) > 4 else ''} {label}")
             chip.setProperty("variant", "chip")
             chip.setCursor(Qt.CursorShape.PointingHandCursor)
-            chip.setToolTip(f"{title}\n{citation.get('course_name', '')}\n{where}".strip())
-            chip.clicked.connect(lambda _=False, n=int(citation["n"]): self.cite_clicked.emit(n))
+            chip.setToolTip(f"{first['source_title']}\n{first['course_name']}")
+            chip.clicked.connect(lambda _=False, number=first["n"]: self.cite_clicked.emit(number))
             self.sources_flow.addWidget(chip)
             chip.show()
-        self.sources_host.setVisible(bool(numbered))
-
-    def citation(self, number: int) -> dict | None:
-        return next((c for c in self._citations if c.get("n") == number), None)
+        self.sources_host.setVisible(bool(by_source))
 
     def html(self) -> str:
-        return self._html
-
-    def markdown(self) -> str:
-        return self._markdown
+        return f"<p>{html.escape(self.markdown)}</p>" if self.role == "user" else self._answer_html()
 
 
 class ChatTranscript(QScrollArea):
@@ -359,7 +528,8 @@ class ChatTranscript(QScrollArea):
 
     def scroll_to_end(self) -> None:
         self._pinned = True
-        QTimer.singleShot(0, lambda: self.verticalScrollBar().setValue(self.verticalScrollBar().maximum()))
+        bar = self.verticalScrollBar()
+        QTimer.singleShot(0, bar, lambda: bar.setValue(bar.maximum()))
 
     def clear(self) -> None:
         for widget in [*self._messages, self._welcome]:
@@ -376,7 +546,7 @@ class ChatTranscript(QScrollArea):
         box = QWidget()
         box.setObjectName("plain")
         row = QHBoxLayout(box)
-        row.setContentsMargins(12, 26, 12, 10)
+        row.setContentsMargins(12, 12, 12, 10)
         column = QWidget()
         column.setObjectName("plain")
         column.setMaximumWidth(640)
@@ -421,7 +591,8 @@ class ChatTranscript(QScrollArea):
         self._layout.insertWidget(0, box)
         box.show()
         self._pinned = False
-        QTimer.singleShot(0, lambda: self.verticalScrollBar().setValue(0))
+        bar = self.verticalScrollBar()
+        QTimer.singleShot(0, bar, lambda: bar.setValue(0))
 
     def _drop_welcome(self) -> None:
         if self._welcome is not None:
@@ -459,4 +630,4 @@ class ChatTranscript(QScrollArea):
         )
 
     def toPlainText(self) -> str:
-        return "\n\n".join(m.markdown() for m in self._messages)
+        return "\n\n".join(m.markdown for m in self._messages)

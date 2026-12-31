@@ -3,16 +3,18 @@
     python tests/run_parallel.py                     # todo
     python tests/run_parallel.py test_evolution      # solo esos módulos
     python tests/run_parallel.py -j 4                # con menos procesos
+    python tests/run_parallel.py --timeout 40        # corta antes lo que se quede esperando
 
 Cada módulo (o cada clase, en los módulos grandes) corre en su propio proceso y con
 su propia carpeta de datos: ninguno depende de otro ni toca los datos reales de la
-aplicación. Falla si un grupo no termina, no tiene casos, deja alguno fuera o intenta usar
-la red."""
+aplicación. Falla si un grupo no termina (muestra en qué línea se quedó), no tiene casos,
+deja alguno fuera o intenta usar la red."""
 
 from __future__ import annotations
 
 import argparse
 import ast
+import faulthandler
 import os
 import re
 import subprocess
@@ -43,7 +45,7 @@ def test_classes(module: str) -> dict[str, int]:
     return found
 
 
-def run(target: str) -> tuple[str, int, int, int, float, str]:
+def run(target: str, limit: int) -> tuple[str, int, int, int, float, str]:
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="zoom2txt-tests-", ignore_cleanup_errors=True) as data:
         env = dict(
@@ -55,13 +57,16 @@ def run(target: str) -> tuple[str, int, int, int, float, str]:
         )
         try:
             done = subprocess.run(  # noqa: S603 — el propio intérprete
-                [sys.executable, str(Path(__file__).resolve()), "--one", target],
+                [
+                    sys.executable, str(Path(__file__).resolve()),
+                    "--one", target, "--timeout", str(limit),
+                ],
                 cwd=ROOT, env=env, capture_output=True, encoding="utf-8", errors="replace",
-                timeout=TIMEOUT_SECONDS,
+                timeout=limit + 20,
             )  # fmt: skip
             code, output = done.returncode, done.stdout + done.stderr
         except subprocess.TimeoutExpired:
-            code, output = 124, f"No terminó en {TIMEOUT_SECONDS} s."
+            code, output = 124, f"No terminó en {limit + 20} s."
     ran = re.search(r"Ran (\d+) test", output)
     skipped = re.search(r"skipped=(\d+)", output)
     return (
@@ -70,8 +75,9 @@ def run(target: str) -> tuple[str, int, int, int, float, str]:
     )  # fmt: skip
 
 
-def run_one(target: str) -> int:
+def run_one(target: str, limit: int) -> int:
     """Corre un grupo en este proceso; falla también si alguna prueba intentó usar la red."""
+    faulthandler.dump_traceback_later(limit, exit=True)
     result = unittest.main(module=None, argv=["unittest", "-q", target], exit=False).result
     attempts = getattr(sys.modules.get("test_hardening"), "NETWORK_ATTEMPTS", ())
     if attempts:
@@ -85,10 +91,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     parser.add_argument("modules", nargs="*", help="módulos concretos (por defecto, todos)")
     parser.add_argument("-j", "--jobs", type=int, default=max(1, min(7, (os.cpu_count() or 2) - 1)))
+    parser.add_argument("--timeout", type=int, default=TIMEOUT_SECONDS, help="segundos por grupo")
     parser.add_argument("--one", help=argparse.SUPPRESS)
     options = parser.parse_args()
     if options.one:
-        return run_one(options.one)
+        return run_one(options.one, options.timeout)
 
     modules = options.modules or sorted(p.stem for p in TESTS.glob("test_*.py"))
     absent = [name for name in modules if not (TESTS / f"{name}.py").is_file()]
@@ -108,7 +115,7 @@ def main() -> int:
     slowest: list[tuple[float, str]] = []
     with ThreadPoolExecutor(options.jobs) as pool:
         targets = sorted(expected, key=lambda t: -expected[t])
-        for future in as_completed([pool.submit(run, target) for target in targets]):
+        for future in as_completed([pool.submit(run, t, options.timeout) for t in targets]):
             target, code, ran, omitted, seconds, output = future.result()
             total += ran
             skipped += omitted

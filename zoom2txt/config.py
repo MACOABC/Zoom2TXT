@@ -39,7 +39,6 @@ DEFAULT_BLACKBOARD_URL = ""
 AI_STUDIO_APIKEY_URL = "https://aistudio.google.com/apikey"
 # «auto» deja que la app elija el modelo según la tarea y la cuota disponible.
 DEFAULT_GEMINI_MODEL = AUTO_MODEL
-EMBEDDING_MODEL = "gemini-embedding-001"
 AI_GROUNDING_MODES = ("strict", "tutor")
 MAX_BATCH = 40
 # Identificadores que Google ya no sirve; una preferencia guardada con ellos se ignora.
@@ -252,7 +251,7 @@ class Settings:
     batch_size: int = 6  # cuántas clases quedan marcadas de entrada
     longest_per_day: bool = True
     gemini_model: str = DEFAULT_GEMINI_MODEL
-    use_semantic_embeddings: bool = True
+    smart_search: bool = True  # Gemini sugiere con qué otras palabras pudo decirse algo
     # 'strict' = solo mis fuentes · 'tutor' = fuentes + conocimiento general señalado
     ai_grounding: str = "strict"
     # Preferencias de interfaz
@@ -333,7 +332,7 @@ class Settings:
             batch_size=batch_size,
             longest_per_day=flag("longest_per_day", True),
             gemini_model=model,
-            use_semantic_embeddings=flag("use_semantic_embeddings", True),
+            smart_search=flag("smart_search", flag("use_semantic_embeddings", True)),
             ai_grounding=grounding if grounding in AI_GROUNDING_MODES else "strict",
             dock_expanded=flag("dock_expanded"),
             window_geometry=text("window_geometry"),

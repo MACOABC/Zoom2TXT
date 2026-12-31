@@ -112,7 +112,7 @@ class CourseNameIntegrationTests(unittest.TestCase):
         with (
             patch.object(pipeline, "descargar_zoom") as download,
             patch.object(pipeline, "transcribir_con_gemini") as transcribe,
-            patch("zoom2txt.rag_engine.auto_ingest_transcript"),
+            patch("zoom2txt.core.pipeline.ingest_file"),
             patch.object(nlm, "run_process", side_effect=runner),
         ):
             QueueWorker([item], self.s).run()
@@ -180,7 +180,7 @@ class CourseNameIntegrationTests(unittest.TestCase):
         with (
             patch.object(pipeline, "descargar_zoom"),
             patch.object(pipeline, "transcribir_con_gemini"),
-            patch("zoom2txt.rag_engine.auto_ingest_transcript"),
+            patch("zoom2txt.core.pipeline.ingest_file"),
             patch.object(nlm, "run_process", side_effect=runner),
         ):
             QueueWorker([item], self.s).run()
@@ -217,7 +217,7 @@ class CourseNameIntegrationTests(unittest.TestCase):
         with (
             patch.object(pipeline, "descargar_zoom"),
             patch.object(pipeline, "transcribir_con_gemini"),
-            patch("zoom2txt.rag_engine.auto_ingest_transcript"),
+            patch("zoom2txt.core.pipeline.ingest_file"),
             patch.object(nlm, "run_process", side_effect=runner),
         ):
             QueueWorker([item_from_job(job)], self.s).run()

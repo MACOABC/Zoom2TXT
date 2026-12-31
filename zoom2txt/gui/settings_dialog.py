@@ -318,12 +318,12 @@ class SettingsDialog(widgets.WaitForWorkers, QDialog):
             )
         )
         search = page.card("Búsqueda en tus fuentes")
-        self.semantic_chk = _option(
+        self.smart_search_chk = _option(
             search,
             "Encontrar ideas parecidas, no solo las mismas palabras",
-            settings.use_semantic_embeddings,
-            "Mejora las respuestas cuando preguntas con otras palabras que las del profesor. Usa una "
-            "parte pequeña de tu cuota gratuita.",
+            settings.smart_search,
+            "Cuando tus fuentes no caben enteras, Gemini sugiere con qué otras palabras pudo decirlo "
+            "el profesor. Es un pedido corto más por pregunta, a un modelo con mucha cuota.",
         )
 
     def _build_notebooklm(self, page: _Page) -> None:
@@ -530,7 +530,7 @@ class SettingsDialog(widgets.WaitForWorkers, QDialog):
             auto_resume_quota=self.auto_resume_chk.isChecked(),
             gemini_model=self.model_combo.currentData(),
             ai_grounding=self.grounding_combo.currentData(),
-            use_semantic_embeddings=self.semantic_chk.isChecked(),
+            smart_search=self.smart_search_chk.isChecked(),
             notebooklm_compendium=self.compendium_chk.isChecked(),
             notebooklm_upload=self.upload_chk.isChecked(),
             notebooklm_cli=self.nlm_cli.text(),

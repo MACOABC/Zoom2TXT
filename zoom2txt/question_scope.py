@@ -1,15 +1,16 @@
-"""Entiende a qué clases se refiere una pregunta: «semanas 10, 11 y 12», «la última
-clase» o «la clase del 24 de noviembre».
+"""Entiende a qué clases se refiere una pregunta («semanas 10, 11 y 12», «la última clase» o «la
+clase del 24 de noviembre») y si pide un panorama o algo concreto.
 
-Con muchas fuentes marcadas, buscar palabras sueltas no responde esas preguntas:
-hay que leer justo esas clases. Todo se decide con el texto y los nombres de las
-fuentes, sin llamar a ningún modelo."""
+Con muchas fuentes marcadas, buscar palabras sueltas no responde esas preguntas: hay que leer justo
+esas clases. Todo se decide con el texto y los nombres de las fuentes, sin llamar a ningún modelo."""
 
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
 from datetime import date
+
+from zoom2txt.search import key_words
 
 MAX_WEEK = 20
 
@@ -55,6 +56,23 @@ _DAY_MONTH = re.compile(rf"\b(\d{{1,2}})\s+de\s+({'|'.join(_MONTHS)})\b", re.I)
 _SLASH_DATE = re.compile(r"\b(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?\b")
 _ISO_DATE = re.compile(r"(?<!\d)(\d{4})-(\d{2})-(\d{2})(?!\d)")
 _SOURCE_WEEK = re.compile(r"(?:semana|sem)[\s_-]*0*(\d{1,2})(?!\d)", re.I)
+
+
+_FOLLOW_UP = re.compile(
+    r"^(y|pero|entonces|adem[aá]s|tambi[eé]n|o sea)\b|"
+    r"\b(eso|esto|esa|ese|aquello|lo anterior|lo mismo|ah[ií]|al respecto|"
+    r"dame m[aá]s|expl[ií]ca(lo|me)? (m[aá]s|mejor)|(un|otro) ejemplo|"
+    r"m[aá]s detalle|profundiza|contin[uú]a|sigue)\b",
+    re.I,
+)
+_BROAD = {
+    *_MONTHS,
+    *"""clase clases claves clave completa completo contenido cuenta cuentame curso cursos dame
+    detalle detalles estudiar general haz hazme idea ideas importante importantes lista listame
+    material materiales primera principal principales punto puntos repasar repaso resume resumen
+    resumeme resumir sem semana semanas sesion sesiones tema temas toda todas todo todos ultima
+    ultimas vieron vimos vio visto""".split(),
+}
 
 
 def infer_source_week(value: str) -> int | None:
@@ -160,3 +178,16 @@ def parse_question(question: str) -> QuestionScope:
         days=sorted((m, d) for m, d in days if 1 <= m <= 12 and 1 <= d <= 31),
         latest=min(latest, 10),
     )
+
+
+def with_previous(question: str, history: list[dict]) -> str:
+    """La pregunta sola o, si es un seguimiento («¿y eso?», «dame un ejemplo»), con la anterior."""
+    asked = [message["content"] for message in history if message["role"] == "user"]
+    if asked and (len(question.split()) < 7 or _FOLLOW_UP.search(question)):
+        return f"{question} {asked[-1]}"[:600]
+    return question
+
+
+def is_broad(question: str) -> bool:
+    """¿Pide un panorama, como «resume las semanas 10 a 12», y no un dato que se pueda buscar?"""
+    return all(word in _BROAD or word.isdigit() for word in key_words(question))

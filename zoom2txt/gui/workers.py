@@ -5,7 +5,9 @@ La cola de clases vive aparte, en ``queue_worker.py``."""
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -325,7 +327,8 @@ class MaterialDownloadWorker(QThread):
         self.finished_all.emit(ok, failed)
 
     def _download(self, client, store, item: dict) -> None:
-        from zoom2txt.rag_engine import SUPPORTED_EXTENSIONS, ingest_file
+        from zoom2txt.documents import SUPPORTED_EXTENSIONS
+        from zoom2txt.knowledge import ingest_file
         from zoom2txt.security import redact
         from zoom2txt.storage import digest
 
@@ -354,246 +357,148 @@ class MaterialDownloadWorker(QThread):
             self.log.emit(f"[i] {file.filename} no se pudo leer para el asistente: {redact(exc)}")
 
 
-class RagSyncWorker(QThread):
-    """Sincroniza e indexa transcripciones y materiales locales en un hilo secundario."""
+class _AssistantWorker(QThread):
+    """Un hilo del asistente que se puede cancelar."""
+
+    failed = Signal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        self.cancel_event.set()
+
+
+class SyncWorker(_AssistantWorker):
+    """Pone al día las fuentes del asistente con lo que hay en las carpetas."""
 
     progress = Signal(int, int, str)
-    done = Signal(dict)
-    failed = Signal(str)
+    done = Signal(int, int)  # (clases, materiales) listos para consultar
 
     def __init__(self, settings: Settings, parent=None):
         super().__init__(parent)
         self._settings = settings
-        self.cancel_event = threading.Event()
-
-    def cancel(self) -> None:
-        self.cancel_event.set()
-
-    def _cancelled(self) -> bool:
-        return self.cancel_event.is_set()
 
     def run(self) -> None:
-        from zoom2txt.rag_engine import sync_existing_materials, sync_existing_transcripts
+        from zoom2txt.knowledge import sync_materials, sync_transcripts
         from zoom2txt.security import redact
 
         try:
-            t_stats = sync_existing_transcripts(
-                self._settings,
-                progress_callback=lambda i, t, name: self.progress.emit(i, max(1, t), name),
-                cancelled=self._cancelled,
+            classes, materials = (
+                sync(self._settings, self.progress.emit, self.cancel_event.is_set)
+                for sync in (sync_transcripts, sync_materials)
             )
-            if self._cancelled():
-                return
-            m_stats = sync_existing_materials(
-                self._settings,
-                progress_callback=lambda i, t, name: self.progress.emit(i, max(1, t), name),
-                cancelled=self._cancelled,
-            )
-            if self._cancelled():
-                return
-            self.done.emit(
-                {
-                    "transcripts_indexed": t_stats["indexed"],
-                    "materials_indexed": m_stats["indexed"],
-                    "total_scanned": t_stats["total"] + m_stats["total"],
-                }
-            )
-        except Exception as exc:  # noqa: BLE001
+            if not self.cancel_event.is_set():
+                self.done.emit(classes, materials)
+        except Exception as exc:  # noqa: BLE001 — la ventana muestra el motivo
             self.failed.emit(redact(exc))
 
 
-class RagIngestFilesWorker(QThread):
-    """Importa e indexa archivos adicionales (.pdf, .pptx, .docx, .txt, .md) para un curso."""
+class AddFilesWorker(_AssistantWorker):
+    """Lee los archivos que eligió la persona y los suma a un curso."""
 
     progress = Signal(int, int, str)
-    done = Signal(int, int)  # (ok_count, failed_count)
-    failed = Signal(str)
+    done = Signal(int, list)  # (cuántos se añadieron, nombres de los que no se pudieron leer)
 
-    def __init__(
-        self,
-        settings: Settings,
-        files: list[Path],
-        course_id: str,
-        course_name: str,
-        parent=None,
-    ):
+    def __init__(self, settings: Settings, files: list[Path], course: tuple[str, str], parent=None):
         super().__init__(parent)
         self._settings = settings
         self._files = files
-        self._course_id = course_id
-        self._course_name = course_name
-        self.cancel_event = threading.Event()
-
-    def cancel(self) -> None:
-        self.cancel_event.set()
+        self._course = course
 
     def run(self) -> None:
-        from zoom2txt.rag_engine import ingest_file
+        from zoom2txt.knowledge import Reader
         from zoom2txt.security import redact
-        from zoom2txt.storage import StateStore
 
-        ok = failed = 0
         try:
-            store = StateStore(self._settings)
-            total = len(self._files)
-            for idx, fpath in enumerate(self._files, start=1):
-                if self.cancel_event.is_set() or self.isInterruptionRequested():
-                    break
-                self.progress.emit(idx, total, fpath.name)
-                try:
-                    sid = ingest_file(
-                        self._settings,
-                        fpath,
-                        course_id=self._course_id,
-                        course_name=self._course_name,
-                        store=store,
-                    )
-                    if sid is not None:
-                        ok += 1
-                    else:
-                        failed += 1
-                except Exception:  # noqa: BLE001
-                    failed += 1
-            self.done.emit(ok, failed)
+            reader = Reader(self._settings)
+        except Exception as exc:  # noqa: BLE001
+            self.failed.emit(redact(exc))
+            return
+        added = 0
+        unread = []
+        for number, file in enumerate(self._files, start=1):
+            if self.cancel_event.is_set():
+                break
+            self.progress.emit(number, len(self._files), file.name)
+            try:
+                source = reader.read(file, *self._course, cancelled=self.cancel_event.is_set)
+            except InterruptedError:
+                break
+            except Exception:  # noqa: BLE001 — cada formato falla a su manera
+                source = None
+            if source is None:
+                unread.append(file.name)
+            else:
+                added += 1
+        self.done.emit(added, unread)
+
+
+class _GeminiWorker(_AssistantWorker):
+    """Un pedido a Gemini: termina en ``done``, ``rate_limited``, ``failed`` o ``cancelled``."""
+
+    done = Signal(object)
+    rate_limited = Signal(int, str)  # (segundos de espera, motivo)
+    cancelled = Signal()
+
+    def __init__(self, action: Callable[..., object], parent=None):
+        super().__init__(parent)
+        self._action = action
+
+    def _request(self) -> object:
+        return self._action(cancel=self.cancel_event)
+
+    def run(self) -> None:
+        from zoom2txt.ai_gateway import RateLimitExceededError
+        from zoom2txt.security import redact
+
+        try:
+            self.done.emit(self._request())
+        except InterruptedError:
+            self.cancelled.emit()
+        except RateLimitExceededError as exc:
+            self.rate_limited.emit(exc.retry_after, redact(exc))
         except Exception as exc:  # noqa: BLE001
             self.failed.emit(redact(exc))
 
 
-class RagQueryWorker(QThread):
-    """Consulta al asistente en segundo plano, con respuesta en streaming."""
+class AskWorker(_GeminiWorker):
+    """Una pregunta al asistente; la respuesta llega por partes mientras se escribe."""
 
     chunk_received = Signal(str)
-    reset = Signal()  # el modelo cambió a mitad de respuesta: descartar lo parcial
-    done = Signal(object)  # RAGResponse
-    rate_limited = Signal(int, str)  # (retry_after_seconds, message)
-    failed = Signal(str)
-    cancelled = Signal()
+    reset = Signal()  # sigue otro modelo: lo escrito hasta ahora ya no vale
 
-    def __init__(
-        self,
-        engine,
-        question: str,
-        course_id: str | None = None,
-        all_courses: bool = False,
-        active_source_ids: list[int] | None = None,
-        preferred_model: str | None = None,
-        stream: bool = False,
-        parent=None,
-        *,
-        history: list[dict] | None = None,
-        grounding: str = "strict",
-        context_mode: str = "auto",
-        task: str = "chat",
-        instruction: str = "",
-    ):
-        super().__init__(parent)
-        self._engine = engine
-        self._question = question
-        self._course_id = course_id
-        self._all_courses = all_courses
-        self._active_source_ids = active_source_ids
-        self._preferred_model = preferred_model
-        self._stream = stream
-        self._history = history
-        self._grounding = grounding
-        self._context_mode = context_mode
-        self._task = task
-        self._instruction = instruction
-        self.cancel_event = threading.Event()
-
-    def cancel(self) -> None:
-        self.cancel_event.set()
-
-    def run(self) -> None:
-        from zoom2txt.rag_engine import RateLimitExceededError
-        from zoom2txt.security import redact
-
-        try:
-            resp = self._engine.ask(
-                question=self._question,
-                course_id=self._course_id,
-                all_courses=self._all_courses,
-                active_source_ids=self._active_source_ids,
-                preferred_model=self._preferred_model,
-                on_chunk=self.chunk_received.emit if self._stream else None,
-                on_reset=self.reset.emit if self._stream else None,
-                history=self._history,
-                grounding=self._grounding,
-                context_mode=self._context_mode,
-                cancel=self.cancel_event,
-                task=self._task,
-                instruction=self._instruction,
-            )
-            if self.cancel_event.is_set() or self.isInterruptionRequested():
-                self.cancelled.emit()
-            else:
-                self.done.emit(resp)
-        except InterruptedError:
-            self.cancelled.emit()
-        except RateLimitExceededError as exc:
-            self.rate_limited.emit(exc.retry_after, redact(str(exc)))
-        except Exception as exc:  # noqa: BLE001
-            self.failed.emit(redact(str(exc)))
+    def _request(self) -> object:
+        return self._action(
+            cancel=self.cancel_event,
+            on_chunk=self.chunk_received.emit,
+            on_reset=self.reset.emit,
+        )
 
 
-class StudyWorker(QThread):
-    """Genera tarjetas o un simulacro con las fuentes marcadas."""
-
-    done = Signal(object)  # study.StudyResult
-    rate_limited = Signal(int, str)
-    failed = Signal(str)
-    cancelled = Signal()
-
-    def __init__(self, engine, tool_key: str, parent=None, **scope):
-        super().__init__(parent)
-        self._engine = engine
-        self._tool_key = tool_key
-        self._scope = scope
-        self.cancel_event = threading.Event()
-
-    def cancel(self) -> None:
-        self.cancel_event.set()
-
-    def run(self) -> None:
-        from zoom2txt.rag_engine import RateLimitExceededError
-        from zoom2txt.security import redact
-
-        try:
-            result = self._engine.generate_study(
-                self._tool_key, cancel=self.cancel_event, **self._scope
-            )
-            if self.cancel_event.is_set() or self.isInterruptionRequested():
-                self.cancelled.emit()
-            else:
-                self.done.emit(result)
-        except InterruptedError:
-            self.cancelled.emit()
-        except RateLimitExceededError as exc:
-            self.rate_limited.emit(exc.retry_after, redact(str(exc)))
-        except Exception as exc:  # noqa: BLE001
-            self.failed.emit(redact(str(exc)))
+class DeckWorker(_GeminiWorker):
+    """Prepara un mazo de tarjetas o un simulacro."""
 
 
 class ModelRefreshWorker(QThread):
-    """Pregunta a Google qué modelos admite la clave del usuario."""
+    """Pregunta a Google qué modelos admite la clave. Si falla, se sigue con los conocidos."""
 
-    done = Signal(object)  # list[str]
-    failed = Signal(str)
+    done = Signal()
 
-    def __init__(self, engine, parent=None):
+    def __init__(self, gateway, parent=None):
         super().__init__(parent)
-        self._engine = engine
+        self._gateway = gateway
 
     def cancel(self) -> None:
         """Nada que cortar: la consulta tiene su propio plazo y es breve."""
 
     def run(self) -> None:
-        from zoom2txt.security import redact
+        from zoom2txt.ai_gateway import AIError
 
-        try:
-            self.done.emit(self._engine.gateway.refresh_models())
-        except Exception as exc:  # noqa: BLE001
-            self.failed.emit(redact(str(exc)))
+        with suppress(AIError):
+            self._gateway.refresh_models()
+            self.done.emit()
 
 
 class GeminiConnectionTestWorker(QThread):

@@ -1,6 +1,5 @@
-"""Lector integrado: abre una transcripción o un material indexado, busca dentro
-del texto con resaltado, copia, ajusta el tamaño de letra y lleva la fuente al
-asistente. No modifica el archivo."""
+"""Lector: muestra una clase o un material, resalta lo que citó el asistente y busca en el texto.
+No modifica el archivo."""
 
 from __future__ import annotations
 
@@ -8,102 +7,83 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
-    QColor,
     QDesktopServices,
     QFont,
     QKeySequence,
     QShortcut,
     QTextBlockFormat,
-    QTextCharFormat,
     QTextCursor,
-    QTextDocument,
 )
-from PySide6.QtWidgets import (
-    QApplication,
-    QDialog,
-    QHBoxLayout,
-    QLabel,
-    QTextBrowser,
-    QTextEdit,
-    QVBoxLayout,
-)
+from PySide6.QtWidgets import QApplication, QDialog, QHBoxLayout, QLabel, QTextBrowser, QVBoxLayout
 
-from zoom2txt.config import Settings
-from zoom2txt.gui import style, widgets
-from zoom2txt.library import TXT_SUFFIX
+from zoom2txt.documents import extract_sections_from_file
+from zoom2txt.gui import files, style, widgets
+from zoom2txt.gui.highlight import ScreenText, Span, mark, reveal
+from zoom2txt.knowledge import belongs_to_another, source_text, source_title
+from zoom2txt.security import redact
+from zoom2txt.storage import StateStore
+from zoom2txt.transcription.timing import spoken_words
 
 READING_WPM = 200
+FONT_SIZES = (12, 24)
 
 
-def _source_owned_by_profile(engine, source_id: int) -> bool:
-    """True si ``source_id`` pertenece al perfil activo (o sin namespace)."""
-    store = getattr(engine, "store", None)
-    if store is not None:
-        with store.connect() as db:
-            row = db.execute(
-                "SELECT 1 FROM knowledge_sources WHERE id = ? AND (namespace = ? OR namespace = '')",
-                (int(source_id), store.namespace),
-            ).fetchone()
-        return row is not None
-    return bool(engine.source_text(int(source_id)))
-
-
-def load_source_text(path: Path, engine=None, source_id: int | None = None) -> str:
-    """Texto legible de una fuente: del archivo si es de texto, del índice si es
-    un PDF/PPTX/DOCX ya indexado, o extrayéndolo en el momento."""
-    if (
-        engine is not None
-        and source_id is not None
-        and not _source_owned_by_profile(engine, int(source_id))
-    ):
-        return ""
-    path = Path(path)
-    suffix = path.suffix.lower()
-    if suffix in (".txt", ".md") and path.is_file():
-        raw = path.read_text(encoding="utf-8", errors="replace")
-        if raw.lstrip().startswith("WEBVTT"):
-            from zoom2txt.cleaning.subtitle_cleaner import vtt_a_texto
-
-            raw = vtt_a_texto(raw)
-        return raw.strip()
-    if engine is not None and source_id is not None:
-        text = engine.source_text(int(source_id))
-        if text:
-            return text
-    if path.is_file():
-        from zoom2txt.rag_engine import extract_sections_from_file
-
-        return "\n\n".join(s.text for s in extract_sections_from_file(path)).strip()
-    return ""
+def load_text(path: Path, store: StateStore | None = None, source_id: int | None = None) -> str:
+    """El texto de un archivo. Un PDF o unas diapositivas que el asistente ya leyó no se vuelven
+    a abrir: se usa lo que guardó."""
+    saved = ""
+    if source_id is not None and path.suffix.lower() not in (".txt", ".md"):
+        saved = source_text(store, source_id)
+    if saved or not path.is_file():
+        return saved
+    return "\n\n".join(section.text for section in extract_sections_from_file(path))
 
 
 class ReaderDialog(QDialog):
-    ask_requested = Signal(str)
+    ask_requested = Signal(str)  # ruta de lo que se está leyendo
 
     def __init__(
         self,
-        settings: Settings,
         path: Path,
         title: str = "",
-        parent=None,
-        query: str = "",
-        engine=None,
+        *,
+        find: str = "",
+        quote: str = "",
+        store: StateStore | None = None,
         source_id: int | None = None,
+        parent=None,
     ):
+        """``quote`` es la frase que se resalta y a la que se desplaza el texto; ``find``, lo que
+        queda escrito en el buscador."""
         super().__init__(parent)
-        self.settings = settings
-        self.path = Path(path)
-        self._matches: list[QTextCursor] = []
-        self._current = -1
+        self.path = path
         self._font_px = 15
-        name = title or (
-            self.path.name[: -len(TXT_SUFFIX)] if self.path.name.endswith(TXT_SUFFIX) else self.path.stem
-        )
-        self.setWindowTitle(name + " · Lector")
-        self.resize(940, 720)
-        if parent is not None:
-            self.resize(min(1000, parent.width() - 80), max(520, parent.height() - 60))
+        self._matches: list[Span] = []
+        self._current = 0
+        self._build(title or source_title(path))
+        foreign = source_id is not None and belongs_to_another(store, source_id)
+        self.open_file.setVisible(path.suffix.lower() != ".py")  # abrirlo lo ejecutaría
+        self.open_file.setEnabled(not foreign and path.is_file())
+        self.open_folder.setEnabled(not foreign and path.parent.is_dir())
+        text = problem = ""
+        try:
+            text = "" if foreign else load_text(path, store, source_id).strip()
+        except Exception as exc:  # noqa: BLE001 — cada formato falla a su manera
+            problem = f"No se pudo leer este archivo: {redact(exc)}"
+        self._show(text, problem)
+        self._screen = ScreenText(self.view.toPlainText() if text else "")
+        self._quote = next(iter(self._screen.phrase(quote)), None)
+        self._from = self._quote[0] if self._quote else 0  # desde dónde se busca
+        self.search.setText(find)
+        self._search_timer.stop()
+        self._run_search()
 
+    def _build(self, title: str) -> None:
+        self.setWindowTitle(f"{title} · Lector")
+        self.resize(940, 720)
+        if self.parent() is not None:
+            size = self.parentWidget().size()
+            self.resize(min(1000, size.width() - 80), max(520, size.height() - 60))
         lay = QVBoxLayout(self)
         lay.setContentsMargins(22, 18, 22, 18)
         lay.setSpacing(12)
@@ -112,17 +92,20 @@ class ReaderDialog(QDialog):
         head.setSpacing(12)
         titles = QVBoxLayout()
         titles.setSpacing(2)
-        self.title_label = widgets.ElidedLabel(name)
+        self.title_label = widgets.ElidedLabel(title)
         self.title_label.setObjectName("h1")
         self.meta_label = QLabel("")
         self.meta_label.setObjectName("muted")
+        self.meta_label.setWordWrap(True)
         titles.addWidget(self.title_label)
         titles.addWidget(self.meta_label)
         head.addLayout(titles, 1)
         self.ask_button = widgets.button(
-            "Preguntar al asistente", "sparkles", "primary",
-            "Abre el Asistente IA con esta fuente como único contexto.",
-        )  # fmt: skip
+            "Preguntar al asistente",
+            "sparkles",
+            "primary",
+            "Abre el Asistente IA solo con esta fuente marcada.",
+        )
         self.ask_button.clicked.connect(self._ask)
         head.addWidget(self.ask_button, 0, Qt.AlignmentFlag.AlignTop)
         lay.addLayout(head)
@@ -130,198 +113,141 @@ class ReaderDialog(QDialog):
         bar = QHBoxLayout()
         bar.setSpacing(6)
         self.search = widgets.SearchField("Buscar en el texto…")
-        self.search.textChanged.connect(self._schedule_search)
-        self.search.returnPressed.connect(self.find_next)
-        bar.addWidget(self.search, 1)
         self.count_label = QLabel("")
         self.count_label.setObjectName("faint")
         self.count_label.setMinimumWidth(64)
         self.count_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        bar.addWidget(self.count_label)
-        prev_btn = widgets.icon_button("chevron-up", "Coincidencia anterior (Mayús+Enter)")
-        prev_btn.clicked.connect(self.find_previous)
-        next_btn = widgets.icon_button("chevron-down", "Coincidencia siguiente (Enter)")
-        next_btn.clicked.connect(self.find_next)
-        bar.addWidget(prev_btn)
-        bar.addWidget(next_btn)
-        bar.addSpacing(8)
-        smaller = widgets.icon_button("minus", "Letra más pequeña")
-        smaller.clicked.connect(lambda: self._zoom(-1))
-        larger = widgets.icon_button("plus", "Letra más grande")
-        larger.clicked.connect(lambda: self._zoom(1))
-        bar.addWidget(smaller)
-        bar.addWidget(larger)
-        bar.addSpacing(8)
         self.copy_button = widgets.button("Copiar todo", "copy", "secondary")
         self.copy_button.clicked.connect(self._copy_all)
-        bar.addWidget(self.copy_button)
-        open_file = widgets.icon_button("external-link", "Abrir el archivo con su programa habitual")
-        open_file.clicked.connect(self._open_file)
-        open_folder = widgets.icon_button("folder-open", "Mostrar en su carpeta")
-        open_folder.clicked.connect(self._open_folder)
-        bar.addWidget(open_file)
-        bar.addWidget(open_folder)
+
+        def tool(icon: str, tooltip: str, action) -> widgets.QPushButton:
+            button = widgets.icon_button(icon, tooltip)
+            button.clicked.connect(action)
+            return button
+
+        self.open_file = tool("external-link", "Abrir con su programa habitual", self._open_file)
+        self.open_folder = tool(
+            "folder-open", "Mostrar en su carpeta", lambda: files.reveal(self.path)
+        )
+        bar.addWidget(self.search, 1)
+        for widget in (
+            self.count_label,
+            tool("chevron-up", "Anterior (Mayús+Enter)", lambda: self._step(-1)),
+            tool("chevron-down", "Siguiente (Enter)", lambda: self._step(1)),
+            tool("minus", "Letra más pequeña", lambda: self._zoom(-1)),
+            tool("plus", "Letra más grande", lambda: self._zoom(1)),
+            self.copy_button,
+            self.open_file,
+            self.open_folder,
+        ):
+            bar.addWidget(widget)
         lay.addLayout(bar)
 
         self.view = QTextBrowser()
         self.view.setObjectName("reader")
         self.view.setOpenLinks(False)
-        self.view.setReadOnly(True)
         lay.addWidget(self.view, 1)
 
-        self._search_timer = QTimer(self)
-        self._search_timer.setSingleShot(True)
-        self._search_timer.setInterval(160)
+        self._search_timer = QTimer(self, singleShot=True, interval=160)
         self._search_timer.timeout.connect(self._run_search)
-        self._copy_timer = QTimer(self)
-        self._copy_timer.setSingleShot(True)
-        self._copy_timer.setInterval(1600)
-        self._copy_timer.timeout.connect(lambda: self.copy_button.setText("Copiar todo"))
+        self.search.textChanged.connect(lambda: self._search_timer.start())
+        self.search.returnPressed.connect(lambda: self._step(1))
         QShortcut(QKeySequence.StandardKey.Find, self, activated=self._focus_search)
-        QShortcut(QKeySequence("Shift+Return"), self, activated=self.find_previous)
-        QShortcut(QKeySequence("F3"), self, activated=self.find_next)
-        QShortcut(QKeySequence("Shift+F3"), self, activated=self.find_previous)
-
-        self._allowed = True
-        try:
-            if engine is not None and source_id is not None:
-                self._allowed = _source_owned_by_profile(engine, int(source_id))
-            self._text = load_source_text(self.path, engine, source_id) if self._allowed else ""
-        except Exception as exc:  # noqa: BLE001 — un archivo ilegible se explica, no rompe
-            from zoom2txt.security import redact
-
-            self._text = ""
-            self.meta_label.setText("No se pudo leer esta fuente: " + redact(exc))
-        self._render()
-        if query:
-            self.search.setText(self._best_term(query))
-            self._run_search()
+        QShortcut(QKeySequence("Shift+Return"), self, activated=lambda: self._step(-1))
+        QShortcut(QKeySequence("F3"), self, activated=lambda: self._step(1))
+        QShortcut(QKeySequence("Shift+F3"), self, activated=lambda: self._step(-1))
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
         self.view.setFocus(Qt.FocusReason.OtherFocusReason)
+        QTimer.singleShot(0, self._reveal)  # ya con el tamaño definitivo
 
-    # ── Presentación ──────────────────────────────────────────────
-    def _render(self) -> None:
-        if not self._text:
+    # ── Texto ─────────────────────────────────────────────────────
+    def _show(self, text: str, problem: str) -> None:
+        self.ask_button.setEnabled(bool(text))
+        self.copy_button.setEnabled(bool(text))
+        if not text:
+            self.meta_label.setText(problem)
             self.view.setPlainText(
-                "No hay texto disponible. Puede que el archivo se haya movido o esté vacío."
+                "No hay texto que mostrar. Puede que el archivo se haya movido, esté vacío o solo "
+                "tenga imágenes."
             )
-            self.ask_button.setEnabled(False)
-            self.copy_button.setEnabled(False)
             return
-        words = len(self._text.split())
-        minutes = max(1, round(words / READING_WPM))
+        count = spoken_words(text)
+        minutes = max(1, round(count / READING_WPM))
+        kind = self.path.suffix.lstrip(".").upper()
         self.meta_label.setText(
-            f"{words:,}".replace(",", " ")
-            + f" palabras · {minutes} min de lectura · {self.path.suffix.lstrip('.').upper() or 'TXT'}"
+            f"{widgets.number(count)} palabras · {minutes} min de lectura · {kind}"
         )
-        self.view.setPlainText(self._text)
+        self.view.setPlainText(text)
         self._apply_typography()
 
     def _apply_typography(self) -> None:
-        document = self.view.document()
         font = QFont(self.font())
         font.setPixelSize(self._font_px)
-        document.setDefaultFont(font)
-        cursor = QTextCursor(document)
+        self.view.document().setDefaultFont(font)
+        cursor = QTextCursor(self.view.document())
         cursor.select(QTextCursor.SelectionType.Document)
         block = QTextBlockFormat()
-        block.setLineHeight(155, 1)  # 1 = altura proporcional (QTextBlockFormat.ProportionalHeight)
+        block.setLineHeight(155, QTextBlockFormat.LineHeightTypes.ProportionalHeight.value)
         block.setBottomMargin(4)
         cursor.mergeBlockFormat(block)
 
     def _zoom(self, step: int) -> None:
-        self._font_px = max(12, min(24, self._font_px + step))
+        smallest, largest = FONT_SIZES
+        self._font_px = max(smallest, min(largest, self._font_px + step))
         self._apply_typography()
-        self._highlight()
+        self._reveal()
 
     # ── Búsqueda ──────────────────────────────────────────────────
-    @staticmethod
-    def _best_term(query: str) -> str:
-        import re
-
-        words = re.findall(r"[^\W_]{4,}", query)
-        return max(words, key=len) if words else query.strip()
-
     def _focus_search(self) -> None:
         self.search.setFocus()
         self.search.selectAll()
 
-    def _schedule_search(self) -> None:
-        self._search_timer.start()
-
     def _run_search(self) -> None:
+        """Busca desde donde se está leyendo, no desde el comienzo."""
         term = self.search.text().strip()
-        self._matches = []
-        self._current = -1
-        if len(term) >= 2:
-            document = self.view.document()
-            cursor = QTextCursor(document)
-            while len(self._matches) < 2000:
-                cursor = document.find(term, cursor, QTextDocument.FindFlag(0))
-                if cursor.isNull():
-                    break
-                self._matches.append(QTextCursor(cursor))
-        if self._matches:
-            self._current = 0
-        self._highlight()
+        self._matches = self._screen.find(term) if len(term) > 1 else []
+        following = (i for i, (_, end) in enumerate(self._matches) if end > self._from)
+        self._current = next(following, 0)
+        self._paint()
         self._reveal()
 
-    def _highlight(self) -> None:
-        selections = []
-        soft = QTextCharFormat()
-        soft.setBackground(QColor(style.WARNING_BG))
-        soft.setForeground(QColor(style.WARNING))
-        strong = QTextCharFormat()
-        strong.setBackground(QColor(style.ACCENT))
-        strong.setForeground(QColor(style.ON_ACCENT))
-        for index, cursor in enumerate(self._matches):
-            selection = QTextEdit.ExtraSelection()
-            selection.cursor = cursor
-            selection.format = strong if index == self._current else soft
-            selections.append(selection)
-        self.view.setExtraSelections(selections)
+    def _step(self, step: int) -> None:
+        if self._search_timer.isActive():  # se pulsó Enter antes de que terminara de buscar
+            self._search_timer.stop()
+            self._run_search()
+        elif self._matches:
+            self._current = (self._current + step) % len(self._matches)
+            self._paint()
+            self._reveal()
+
+    def _paint(self) -> None:
+        quoted = [mark(self.view, self._quote, style.MARKER, style.TEXT)] if self._quote else []
+        found = [mark(self.view, span, style.WARNING_BG, style.WARNING) for span in self._matches]
+        if found:
+            current = self._matches[self._current]
+            found.append(mark(self.view, current, style.ACCENT, style.ON_ACCENT))
+        self.view.setExtraSelections(quoted + found)
         if self._matches:
             self.count_label.setText(f"{self._current + 1}/{len(self._matches)}")
         else:
-            self.count_label.setText("0" if len(self.search.text().strip()) >= 2 else "")
+            self.count_label.setText("0" if self.search.text().strip() else "")
 
     def _reveal(self) -> None:
-        if 0 <= self._current < len(self._matches):
-            cursor = QTextCursor(self._matches[self._current])
-            cursor.clearSelection()
-            self.view.setTextCursor(cursor)
-            self.view.ensureCursorVisible()
-
-    def find_next(self) -> None:
-        if self._matches:
-            self._current = (self._current + 1) % len(self._matches)
-            self._highlight()
-            self._reveal()
-
-    def find_previous(self) -> None:
-        if self._matches:
-            self._current = (self._current - 1) % len(self._matches)
-            self._highlight()
-            self._reveal()
-
-    def match_count(self) -> int:
-        return len(self._matches)
+        place = self._matches[self._current] if self._matches else self._quote
+        if place:
+            self._from = place[0]
+            reveal(self.view, place[0])
 
     # ── Acciones ──────────────────────────────────────────────────
     def _copy_all(self) -> None:
-        QApplication.clipboard().setText(self._text)
+        QApplication.clipboard().setText(self.view.toPlainText())
         self.copy_button.setText("Copiado")
-        self._copy_timer.start()
+        QTimer.singleShot(1600, self.copy_button, lambda: self.copy_button.setText("Copiar todo"))
 
     def _open_file(self) -> None:
-        if self._allowed and self.path.exists():
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.path)))
-
-    def _open_folder(self) -> None:
-        if self._allowed and self.path.parent.exists():
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.path.parent)))
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.path)))
 
     def _ask(self) -> None:
         self.ask_requested.emit(str(self.path))

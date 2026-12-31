@@ -174,10 +174,9 @@ class HomeView(QWidget):
         self.kpi_done.set_value(
             str(self._overview["transcribed"]), f"de {published} publicadas en el ciclo"
         )
-        words = f"{stats['words']:,}".replace(",", " ")
+        words = f"{widgets.number(stats['words'])} palabras para consultar"
         self.kpi_sources.set_value(
-            str(stats["sources"]),
-            f"{words} palabras para consultar" if stats["words"] else "se añaden solas",
+            str(stats["sources"]), words if stats["words"] else "se añaden solas"
         )
         has_term = weeks.parse_start(self._settings.term_start) is not None
         self.week_strip.set_data(self._overview["by_week"], self._overview["current_week"])

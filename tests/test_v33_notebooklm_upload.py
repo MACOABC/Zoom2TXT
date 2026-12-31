@@ -562,7 +562,7 @@ class NotebookLMUploadTests(unittest.TestCase):
         with (
             patch.object(pipeline, "descargar_zoom") as download,
             patch.object(pipeline, "transcribir_con_gemini") as transcribe,
-            patch("zoom2txt.rag_engine.auto_ingest_transcript"),
+            patch("zoom2txt.core.pipeline.ingest_file"),
             patch.object(nlm, "run_process", side_effect=failing_runner),
         ):
             result = pipeline.run_pipeline(
@@ -597,7 +597,7 @@ class NotebookLMUploadTests(unittest.TestCase):
         with (
             patch.object(pipeline, "descargar_zoom"),
             patch.object(pipeline, "transcribir_con_gemini"),
-            patch("zoom2txt.rag_engine.auto_ingest_transcript"),
+            patch("zoom2txt.core.pipeline.ingest_file"),
             patch.object(nlm, "run_process") as proc_run,
         ):
             pipeline.run_pipeline(

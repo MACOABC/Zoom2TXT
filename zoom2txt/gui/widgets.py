@@ -130,6 +130,16 @@ def set_tone(widget, tone: str) -> None:
         repolish(widget)
 
 
+def number(value: int) -> str:
+    """«12 345»."""
+    return f"{value:,}".replace(",", " ")
+
+
+def plural(count: int, one: str, many: str) -> str:
+    """«1 archivo», «3 archivos»."""
+    return f"{number(count)} {one if count == 1 else many}"
+
+
 def divider() -> QFrame:
     line = QFrame()
     line.setObjectName("divider")

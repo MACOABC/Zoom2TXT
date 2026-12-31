@@ -20,8 +20,10 @@ def call(
     """Resultado de ``action`` ejecutada en otro hilo.
 
     Lanza ``TimeoutError`` si vence ``timeout`` e ``InterruptedError`` en cuanto se
-    activa ``cancel``. Un pedido de red no se puede detener a mitad: al dejar de esperar,
-    termina solo por detrás y su resultado se descarta."""
+    activa ``cancel``; si ya lo estaba, ni siquiera empieza. Un pedido de red no se puede
+    detener a mitad: al dejar de esperar, termina solo por detrás y su resultado se descarta."""
+    if cancel is not None and cancel.is_set():
+        raise InterruptedError(cancelled)
     outcome: dict[str, Any] = {}
 
     def run() -> None:

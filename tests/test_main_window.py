@@ -86,11 +86,10 @@ class LocalCompletionTests(unittest.TestCase):
         self.assert_completed(local, folder)
 
 
-class MainWindowTests(unittest.TestCase):
+class NavigationTests(unittest.TestCase):
     setUp = base.HardeningTests.setUp
     tearDown = base.HardeningTests.tearDown
 
-    # ── Navegación ────────────────────────────────────────────────
     def test_every_page_opens_with_its_title(self):
         with window_for(self.s) as window:
             self.assertEqual(len(NAV_ORDER), len(PAGES))
@@ -158,7 +157,13 @@ class MainWindowTests(unittest.TestCase):
             finally:
                 style.apply_theme(base.APP, before)
 
-    # ── Antes de empezar ──────────────────────────────────────────
+
+class QueueStartTests(unittest.TestCase):
+    """Lo que la ventana revisa antes de empezar."""
+
+    setUp = base.HardeningTests.setUp
+    tearDown = base.HardeningTests.tearDown
+
     def test_a_class_ready_to_close_asks_for_nothing(self):
         item, _ = saved_class(self.s, class_item())
         with (
@@ -206,11 +211,20 @@ class MainWindowTests(unittest.TestCase):
                 self.assertTrue(window.start_items([class_item(2)]))
             self.assertEqual(len(window.queue.entries), 2)
 
-    # ── Mientras trabaja ──────────────────────────────────────────
+
+class WorkingTests(unittest.TestCase):
+    """Avisos, reconexión y copias mientras la cola avanza."""
+
+    setUp = base.HardeningTests.setUp
+    tearDown = base.HardeningTests.tearDown
+
     def test_an_expired_session_reconnects_once_and_continues(self):
         items = [class_item()]
         with window_for(self.s) as window:
-            with patch.object(main_window, "connect_blackboard", return_value=True) as connect:
+            with (
+                patch.object(main_window, "connect_blackboard", return_value=True) as connect,
+                patch.object(main_window.time, "monotonic", return_value=5.0),  # recién encendido
+            ):
                 window._reconnect(items)
                 self.assertTrue(window.queue.running())
                 window._reconnect(items)  # sigue sin servir: no insiste
@@ -266,7 +280,26 @@ class MainWindowTests(unittest.TestCase):
             library.assert_called_once_with()
             queue.assert_called_once_with()
 
-    # ── Cierre ────────────────────────────────────────────────────
+    def test_a_real_queue_can_be_paused_from_the_window(self):
+        with window_for(self.s) as window:
+            window.queue._make_worker = QueueWorker
+
+            def wait_for_pause(*args, **kwargs):
+                cancel = args[6]
+                self.assertTrue(cancel.wait(10))
+
+            with patch("zoom2txt.gui.queue_worker.run_pipeline", side_effect=wait_for_pause):
+                window.queue.add([class_item()])
+                self.assertTrue(wait_until(lambda: window.queue.current is not None))
+                window.queue.pause()
+                self.assertTrue(wait_until(lambda: not window.queue.running()))
+            self.assertEqual([entry.state for entry in window.queue.entries], ["paused"])
+
+
+class ClosingTests(unittest.TestCase):
+    setUp = base.HardeningTests.setUp
+    tearDown = base.HardeningTests.tearDown
+
     def close(self, window):
         event = QCloseEvent()
         window.closeEvent(event)
@@ -350,7 +383,13 @@ class MainWindowTests(unittest.TestCase):
                 worker.all_done.emit(0, 0)
                 self.assertTrue(self.close(window))
 
-    # ── Lectura y asistente ───────────────────────────────────────
+
+class ReadingTests(unittest.TestCase):
+    """De una clase o una búsqueda al lector y al asistente."""
+
+    setUp = base.HardeningTests.setUp
+    tearDown = base.HardeningTests.tearDown
+
     def test_asking_about_a_class_opens_the_assistant_on_it(self):
         with window_for(self.s) as window, patch.object(window.assistant, "focus_on_path") as focus:
             window.library.ask_requested.emit("D:/TXT/clase.txt")
@@ -359,13 +398,14 @@ class MainWindowTests(unittest.TestCase):
 
     def test_the_reader_opens_where_the_search_found_the_words(self):
         with window_for(self.s) as window, patch.object(main_window, "ReaderDialog") as reader:
-            window.library.read_requested.emit("D:/TXT/clase.txt", "Clase 1", "fotosíntesis", None)
-            self.assertEqual(reader.call_args.args[1], Path("D:/TXT/clase.txt"))
-            self.assertEqual(reader.call_args.kwargs["query"], "fotosíntesis")
+            options = {"find": "fotosíntesis", "quote": "La fotosíntesis convierte luz"}
+            window.library.read_requested.emit("D:/TXT/clase.txt", "Clase 1", options)
+            self.assertEqual(reader.call_args.args, (Path("D:/TXT/clase.txt"), "Clase 1"))
+            self.assertLessEqual(options.items(), reader.call_args.kwargs.items())
             reader.return_value.exec.assert_called_once()
 
     def test_searching_text_in_the_palette_leads_to_the_reader(self):
-        from zoom2txt.rag_engine import ingest_file
+        from zoom2txt.knowledge import ingest_file
 
         txt = self.s.transcripts_dir / "Biología_Para_NotebookLM.txt"
         txt.write_text("La fotosíntesis convierte luz en energía química.", encoding="utf-8")
@@ -374,21 +414,9 @@ class MainWindowTests(unittest.TestCase):
             (hit, *_) = window._palette_search("fotosintesis")
             hit["run"]()
             self.assertEqual(Path(reader.call_args.args[0]), txt)
-
-    def test_a_real_queue_can_be_paused_from_the_window(self):
-        with window_for(self.s) as window:
-            window.queue._make_worker = QueueWorker
-
-            def wait_for_pause(*args, **kwargs):
-                cancel = args[6]
-                self.assertTrue(cancel.wait(10))
-
-            with patch("zoom2txt.gui.queue_worker.run_pipeline", side_effect=wait_for_pause):
-                window.queue.add([class_item()])
-                self.assertTrue(wait_until(lambda: window.queue.current is not None))
-                window.queue.pause()
-                self.assertTrue(wait_until(lambda: not window.queue.running()))
-            self.assertEqual([entry.state for entry in window.queue.entries], ["paused"])
+            options = reader.call_args.args[2]
+            self.assertEqual(options["find"], "fotosintesis")
+            self.assertIn("La fotosíntesis convierte luz", options["quote"])
 
 
 if __name__ == "__main__":

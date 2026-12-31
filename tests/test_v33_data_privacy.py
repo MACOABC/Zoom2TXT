@@ -4,15 +4,13 @@ import json
 import sqlite3
 import unittest
 import zipfile
-from contextlib import closing, contextmanager, suppress
+from contextlib import closing, suppress
 from dataclasses import replace
-from pathlib import Path
 from unittest.mock import patch
 
 import test_hardening as base
 
-from zoom2txt import APP_NAME, backup, config, edition_import, rag_engine, security
-from zoom2txt.gui.reader_dialog import ReaderDialog
+from zoom2txt import APP_NAME, backup, config, edition_import, security
 from zoom2txt.storage import StateStore
 
 PRIVATE_LINK = "https://campus.zoom.us/rec/play/"
@@ -25,20 +23,6 @@ KEY = "clave-ficticia-123"
 
 def write_json(path, payload):
     path.write_text(json.dumps(payload), encoding="utf-8")
-
-
-@contextmanager
-def observe_folder_opens(folder):
-    paths = []
-    native_open = Path.open
-
-    def tracked(file, *args, **kwargs):
-        if file.is_relative_to(folder):
-            paths.append(file)
-        return native_open(file, *args, **kwargs)
-
-    with patch.object(Path, "open", tracked):
-        yield paths
 
 
 def seed_history(store):
@@ -206,69 +190,6 @@ class PortableHistoryTests(unittest.TestCase):
 class ProfileIsolationTests(unittest.TestCase):
     setUp = base.HardeningTests.setUp
     tearDown = base.HardeningTests.tearDown
-
-    def source_b(self):
-        settings = replace(self.s, zoom_user="perfil-B")
-        engine = rag_engine.RAGEngine(settings)
-        folder = settings.transcripts_dir / engine.store.namespace
-        folder.mkdir()
-        path = folder / "clase.txt"
-        path.write_text("Texto de la clase del segundo perfil.", encoding="utf-8")
-        source_id = rag_engine.ingest_file(settings, path, course_id="c1", course_name="Curso")
-        self.assertIsNotNone(source_id)
-        return engine, path, source_id
-
-    def test_source_text_and_mutations_verify_the_owning_profile(self):
-        owner, path, sid = self.source_b()
-        other = rag_engine.RAGEngine(self.s)
-        self.assertEqual(other.source_text(sid), "")
-        for deactivate in (
-            lambda: other.store.set_source_active(sid, False),
-            lambda: other.store.set_sources_active({sid: False}),
-        ):
-            deactivate()
-            self.assertTrue(owner.store.list_knowledge_sources()[0]["is_active"])
-        self.assertIs(other.store.delete_knowledge_source(sid), False)
-        self.assertIn(path.read_text(encoding="utf-8"), owner.source_text(sid))
-        owner.store.set_source_active(sid, False)
-        self.assertFalse(owner.store.list_knowledge_sources()[0]["is_active"])
-        self.assertIs(owner.store.delete_knowledge_source(sid), True)
-        self.assertEqual(owner.source_text(sid), "")
-
-    def test_reader_checks_ownership_before_opening_the_physical_txt(self):
-        owner, path, sid = self.source_b()
-        other = rag_engine.RAGEngine(self.s)
-        with observe_folder_opens(path.parent) as calls:
-            viewer = ReaderDialog(self.s, path, engine=other, source_id=sid)
-        self.addCleanup(viewer.close)
-        self.assertEqual(calls, [])
-        self.assertNotIn("segundo perfil", viewer.view.toPlainText())
-        allowed = ReaderDialog(owner.settings, path, engine=owner, source_id=sid)
-        self.addCleanup(allowed.close)
-        self.assertIn("segundo perfil", allowed.view.toPlainText())
-
-    def test_synchronization_leaves_foreign_folder_and_index_alone(self):
-        owner, path, sid = self.source_b()
-        original = owner.source_text(sid)
-        path.write_text("Versión ampliada que solo puede indexar el dueño.", encoding="utf-8")
-        (path.parent / "nueva.txt").write_text("Una clase nueva del perfil B.", encoding="utf-8")
-        current = StateStore(self.s)
-        mine = self.s.transcripts_dir / current.namespace / "propia.txt"
-        mine.parent.mkdir()
-        mine.write_text("Una clase nueva del perfil A.", encoding="utf-8")
-        with observe_folder_opens(path.parent) as opened:
-            rag_engine.sync_existing_transcripts(self.s)
-        self.assertEqual(opened, [])
-        self.assertEqual(
-            {s["file_path"] for s in current.list_knowledge_sources()}, {str(mine.resolve())}
-        )
-        self.assertEqual([s["id"] for s in owner.store.list_knowledge_sources()], [sid])
-        self.assertEqual(owner.source_text(sid), original)
-        with observe_folder_opens(path.parent) as opened:
-            rag_engine.ingest_file(self.s, path, course_id="otro", course_name="Otro")
-        self.assertEqual(opened, [])
-        self.assertEqual([s["id"] for s in owner.store.list_knowledge_sources()], [sid])
-        self.assertEqual(owner.source_text(sid), original)
 
     def test_foreign_chat_ids_never_read_modify_or_delete_messages(self):
         owner = StateStore(replace(self.s, zoom_user="perfil-B"))

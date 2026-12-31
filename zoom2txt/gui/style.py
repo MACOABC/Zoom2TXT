@@ -11,9 +11,13 @@ sobre superficie y éxito sobre consola cumplen WCAG AA (≥ 4.5:1).
 
 from __future__ import annotations
 
+import sys
 import weakref
 from collections.abc import Callable
+from functools import cache
+from pathlib import Path
 
+ASSETS = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[2])) / "assets"
 PALETTES = {
     "dark": dict(
         BG="#0a0e0d",
@@ -47,6 +51,7 @@ PALETTES = {
         CONSOLE_FG="#c3d2cb",
         OVERLAY="#000000",
         USER_BUBBLE="#1a2421",
+        MARKER="#51430f",
     ),
     "light": dict(
         BG="#f3f6f4",
@@ -80,6 +85,7 @@ PALETTES = {
         CONSOLE_FG="#22362c",
         OVERLAY="#0b1410",
         USER_BUBBLE="#e9f1ed",
+        MARKER="#ffe68a",
     ),
 }
 
@@ -90,9 +96,13 @@ RADIUS = 12
 
 # Paleta activa (defaults; apply_theme la reemplaza)
 current_mode = "dark"
-CHECK_ICON = ""
-DOWN_ICON = ""
-UP_ICON = ""
+ICON_FILES = {
+    "CHECK_ICON": "check",
+    "DOWN_ICON": "chevron-down",
+    "UP_ICON": "chevron-up",
+    "RIGHT_ICON": "chevron-right",
+}
+CHECK_ICON = DOWN_ICON = UP_ICON = RIGHT_ICON = ""
 ROW_HEIGHT = 38
 HEADER_HEIGHT = 36
 globals().update(PALETTES["dark"])
@@ -304,8 +314,10 @@ QLineEdit[variant="search"] {{
 QLineEdit[variant="search"]:focus {{ padding-left: 33px; }}
 QLineEdit[variant="ghost"] {{ border: none; background: transparent; padding: 6px 4px; font-size: 15px; }}
 QLineEdit[variant="ghost"]:focus {{ border: none; padding: 6px 4px; background: transparent; }}
-QComboBox, QDateEdit, QSpinBox {{ padding-right: 34px; }}
-QComboBox:focus, QDateEdit:focus, QSpinBox:focus {{ padding-right: 33px; }}
+QDateEdit, QSpinBox {{ padding-right: 34px; }}
+QDateEdit:focus, QSpinBox:focus {{ padding-right: 33px; }}
+QComboBox {{ padding-right: 4px; }}  /* a esto Qt le suma el ancho de la flecha */
+QComboBox:focus {{ padding-right: 3px; }}
 QComboBox::drop-down, QDateEdit::drop-down {{
     subcontrol-origin: padding; subcontrol-position: top right;
     border: none; width: 30px;
@@ -514,6 +526,8 @@ QTreeWidget::item:selected, QTreeView::item:selected, QListWidget::item:selected
     background-color: {g["ACCENT_SUBTLE"]}; color: {g["TEXT"]};
 }}
 QTreeView::branch {{ background: transparent; }}
+QTreeView::branch:closed:has-children {{ image: url("{g["RIGHT_ICON"]}"); }}
+QTreeView::branch:open:has-children {{ image: url("{g["DOWN_ICON"]}"); }}
 QListWidget#queue::item {{ padding: 0px; }}
 QListWidget#palette {{ background-color: transparent; }}
 QListWidget#palette::item {{ padding: 0px; border-radius: 9px; margin: 1px 0; }}
@@ -606,27 +620,12 @@ QStatusBar {{ background: {g["BG"]}; }}
 """
 
 
-def apply_theme(app, mode: str = "dark") -> None:
-    global current_mode
-    current_mode = mode if mode in PALETTES else "dark"
-    globals().update(PALETTES[current_mode])
-    import sys
-    from pathlib import Path
+@cache  # basta una vez: repetirlo en cada cambio de tema lo hacía más lento
+def _prepare(app) -> None:
+    """Letra y estilo base, iguales en los dos temas."""
+    from PySide6.QtGui import QFont, QFontDatabase
 
-    from PySide6.QtGui import QColor, QFont, QFontDatabase, QPalette
-
-    asset_root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[2]))
-    globals()["CHECK_ICON"] = (
-        asset_root / "assets" / "ui" / f"check-{current_mode}.svg"
-    ).as_posix()
-    if not Path(globals()["CHECK_ICON"]).is_file():
-        globals()["CHECK_ICON"] = (asset_root / "assets" / "check.svg").as_posix()
-    for direction in ("down", "up"):
-        globals()[direction.upper() + "_ICON"] = (
-            asset_root / "assets" / "ui" / f"chevron-{direction}-{current_mode}.svg"
-        ).as_posix()
-    if "Inter" not in QFontDatabase.families():
-        QFontDatabase.addApplicationFont(str(asset_root / "assets" / "fonts" / "Inter.ttf"))
+    QFontDatabase.addApplicationFont(str(ASSETS / "fonts" / "Inter.ttf"))
     available = set(QFontDatabase.families())
     family = next(
         (f for f in ("Inter", "Segoe UI", "Noto Sans", "DejaVu Sans") if f in available),
@@ -636,6 +635,17 @@ def apply_theme(app, mode: str = "dark") -> None:
     font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
     app.setFont(font)
     app.setStyle("Fusion")
+
+
+def apply_theme(app, mode: str = "dark") -> None:
+    from PySide6.QtGui import QColor, QPalette
+
+    global current_mode
+    current_mode = mode if mode in PALETTES else "dark"
+    globals().update(PALETTES[current_mode])
+    for name, file in ICON_FILES.items():
+        globals()[name] = (ASSETS / "ui" / f"{file}-{current_mode}.svg").as_posix()
+    _prepare(app)
     palette = QPalette()
     for role, key in (
         (QPalette.ColorRole.Window, "BG"),

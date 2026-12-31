@@ -442,16 +442,8 @@ class StateStore:
             for r in rows
         ]
 
-    def set_source_active(self, source_id: int, is_active: bool) -> None:
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            db.execute(
-                "UPDATE knowledge_sources SET is_active = ? WHERE id = ? AND (namespace = ? OR namespace = '')",
-                (1 if is_active else 0, int(source_id), self.namespace),
-            )
-
     def set_sources_active(self, states: dict[int, bool]) -> None:
-        """Actualiza muchas fuentes en una sola transacción."""
+        """Marca o desmarca fuentes en una sola transacción."""
         if not states:
             return
         with self.connect() as db:
@@ -480,30 +472,14 @@ class StateStore:
             return cur.rowcount > 0
 
     def knowledge_stats(self) -> dict:
+        """Cuántas fuentes puede consultar el asistente y cuántas palabras suman."""
         with self.connect() as db:
-            row = db.execute(
-                """
-                SELECT COUNT(*), COALESCE(SUM(word_count), 0),
-                       COALESCE(SUM(source_type = 'transcript'), 0)
-                FROM knowledge_sources WHERE namespace = ? OR namespace = ''
-                """,
+            sources, words = db.execute(
+                "SELECT COUNT(*), COALESCE(SUM(word_count), 0) FROM knowledge_sources "
+                "WHERE namespace IN (?, '')",
                 (self.namespace,),
             ).fetchone()
-            chunks = db.execute(
-                """
-                SELECT COUNT(*), COALESCE(SUM(kc.embedding_blob IS NOT NULL), 0)
-                FROM knowledge_chunks kc JOIN knowledge_sources ks ON ks.id = kc.source_id
-                WHERE ks.namespace = ? OR ks.namespace = ''
-                """,
-                (self.namespace,),
-            ).fetchone()
-        return {
-            "sources": int(row[0]),
-            "words": int(row[1]),
-            "transcripts": int(row[2]),
-            "chunks": int(chunks[0]),
-            "embedded": int(chunks[1]),
-        }
+        return {"sources": sources, "words": words}
 
     def delete(self, kind, key) -> None:
         with self.connect() as db:
@@ -521,46 +497,10 @@ class StateStore:
             ).fetchall()
         return {str(row[0]): json.loads(row[1]) for row in rows}
 
-    def get_or_create_chat_session(
-        self, course_id: str | None = None, all_courses: bool = False, title: str = ""
-    ) -> int:
-        from datetime import UTC, datetime
-
-        scope_course = "__ALL__" if all_courses else str(course_id or "")
-        flag = 1 if all_courses else 0
-        now = datetime.now(UTC).isoformat()
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            row = db.execute(
-                """
-                SELECT id FROM chat_sessions
-                WHERE namespace = ? AND course_id = ? AND all_courses = ?
-                ORDER BY id DESC LIMIT 1
-                """,
-                (self.namespace, scope_course, flag),
-            ).fetchone()
-            if row:
-                return int(row[0])
-            cur = db.execute(
-                """
-                INSERT INTO chat_sessions (namespace, course_id, all_courses, title, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    self.namespace,
-                    scope_course,
-                    flag,
-                    title or ("Todos los cursos" if all_courses else scope_course),
-                    now,
-                    now,
-                ),
-            )
-            return int(cur.lastrowid)
-
     def create_chat_session(
         self, course_id: str | None = None, all_courses: bool = False, title: str = ""
     ) -> int:
-        """Abre una conversación nueva en el ámbito indicado (pasa a ser la activa)."""
+        """Abre una conversación nueva sobre un curso o sobre todos."""
         from datetime import UTC, datetime
 
         scope_course = "__ALL__" if all_courses else str(course_id or "")

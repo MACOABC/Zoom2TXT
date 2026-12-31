@@ -585,7 +585,7 @@ class LibraryTests(ViewTestCase):
         self.assertTrue(view.table.isHidden())
 
     def test_it_searches_by_name_and_by_what_was_said(self):
-        from zoom2txt.rag_engine import ingest_file
+        from zoom2txt.knowledge import ingest_file
 
         _, txt = self.finished_class(1, "La fotosíntesis convierte la luz en energía química.")
         self.finished_class(2, "Hoy no se habla de plantas.")
@@ -599,7 +599,9 @@ class LibraryTests(ViewTestCase):
         self.assertEqual(self.visible(view), [])
         read = observe(view.read_requested)
         view._open_hit(view.hits_list.item(0))
-        self.assertEqual((Path(read[0][0]), read[0][2]), (txt, "fotosintesis"))
+        path, _, options = read[0]
+        self.assertEqual((Path(path), options["find"]), (txt, "fotosintesis"))
+        self.assertIn("La fotosíntesis convierte", options["quote"])
 
     def test_the_chosen_class_can_be_read_asked_and_copied(self):
         _, txt = self.finished_class(1, "uno dos tres")
@@ -609,7 +611,7 @@ class LibraryTests(ViewTestCase):
         view.table.selectRow(0)
         for button in view.action_buttons:
             button.click()
-        self.assertEqual(read, [(str(txt), "Curso · Semana 1 · 01/04/2026", "", None)])
+        self.assertEqual(read, [(str(txt), "Curso · Semana 1 · 01/04/2026", {"find": ""})])
         self.assertEqual(asked, [(str(txt),)])
         view._copy()
         self.assertEqual(base.APP.clipboard().text(), "uno dos tres")

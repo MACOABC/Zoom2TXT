@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import csv
 import io
+import re
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -28,6 +29,7 @@ class StudyTool:
     hint: str
     prompt: str
     default_count: int = 0
+    search: tuple[str, ...] = ()  # qué buscar si las fuentes no caben enteras
 
 
 _CITE_RULE = (
@@ -107,48 +109,42 @@ TOOLS: dict[str, StudyTool] = {
             "es, cuándo, y detalles. Si una fecha se menciona de forma relativa («la próxima "
             "semana»), consérvala tal cual e indica en qué clase se dijo. Si no hay ninguna, "
             "dilo claramente. " + _CITE_RULE,
+            search=(
+                "examen", "parcial", "examen final", "práctica calificada", "control de lectura",
+                "entrega", "entregar", "tarea", "plazo", "fecha límite", "exposición", "sustentación",
+                "proyecto", "avance", "rúbrica", "porcentaje", "nota", "puntos", "evaluación",
+                "asistencia", "próxima clase", "próxima semana",
+            ),
         ),
     )
 }
 
-FLASHCARDS_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "cards": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "front": {"type": "string"},
-                    "back": {"type": "string"},
-                    "source": {"type": "integer"},
-                },
-                "required": ["front", "back"],
-            },
-        }
-    },
-    "required": ["cards"],
-}
+def _list_of(key: str, fields: dict[str, dict], required: list[str]) -> dict:
+    """Esquema JSON de un objeto con una sola lista."""
+    entry = {"type": "object", "properties": fields, "required": required}
+    return {
+        "type": "object",
+        "properties": {key: {"type": "array", "items": entry}},
+        "required": [key],
+    }
 
-QUIZ_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "questions": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "question": {"type": "string"},
-                    "options": {"type": "array", "items": {"type": "string"}},
-                    "answer": {"type": "integer"},
-                    "explanation": {"type": "string"},
-                    "source": {"type": "integer"},
-                },
-                "required": ["question", "options", "answer"],
-            },
-        }
-    },
-    "required": ["questions"],
+
+_STRING, _INTEGER = {"type": "string"}, {"type": "integer"}
+SCHEMAS = {
+    "flashcards": _list_of(
+        "cards", {"front": _STRING, "back": _STRING, "source": _INTEGER}, ["front", "back"]
+    ),
+    "quiz": _list_of(
+        "questions",
+        {
+            "question": _STRING,
+            "options": {"type": "array", "items": _STRING},
+            "answer": _INTEGER,
+            "explanation": _STRING,
+            "source": _INTEGER,
+        },
+        ["question", "options", "answer"],
+    ),
 }
 
 JSON_FORMAT = {
@@ -176,75 +172,83 @@ class StudyResult:
     deck_id: str = ""
 
 
-def _text(value, limit: int = 600) -> str:
+def _text(value, limit: int) -> str:
     return " ".join(str(value or "").split())[:limit]
 
 
+def _source(item: dict) -> int:
+    try:
+        return int(item.get("source") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _entries(payload, key: str) -> list[dict]:
+    listed = payload.get(key) if isinstance(payload, dict) else payload
+    return [item for item in listed if isinstance(item, dict)] if isinstance(listed, list) else []
+
+
+def parse_items(kind: str, payload) -> list[dict]:
+    """Las tarjetas o preguntas utilizables de lo que devolvió el modelo."""
+    return parse_flashcards(payload) if kind == "flashcards" else parse_quiz(payload)
+
+
 def parse_flashcards(payload) -> list[dict]:
-    raw = payload.get("cards") if isinstance(payload, dict) else payload
-    cards: list[dict] = []
-    seen: set[str] = set()
-    for item in raw if isinstance(raw, list) else []:
-        if not isinstance(item, dict):
-            continue
+    cards: dict[str, dict] = {}
+    for item in _entries(payload, "cards"):
         front = _text(item.get("front") or item.get("question") or item.get("term"), 300)
         back = _text(item.get("back") or item.get("answer") or item.get("definition"), 900)
-        if not front or not back or front.casefold() in seen:
-            continue
-        seen.add(front.casefold())
-        try:
-            source = int(item.get("source") or 0)
-        except (TypeError, ValueError):
-            source = 0
-        cards.append({"front": front, "back": back, "source": source})
+        if front and back:
+            cards.setdefault(front.casefold(), {"front": front, "back": back, "source": _source(item)})
     if not cards:
         raise ValueError("El modelo no devolvió tarjetas válidas.")
-    return cards
+    return list(cards.values())
+
+
+def _right_option(answer, options: list[str]) -> int | None:
+    """Posición de la opción correcta, que puede venir como número, letra o texto."""
+    if isinstance(answer, str):
+        given = answer.strip()
+        same = [option.casefold() == given.casefold() for option in options]
+        letter = re.fullmatch(r"([A-F])(?:[).:]\s*(.*))?", given, re.I | re.S)
+        if any(same):
+            return same.index(True)
+        if letter:
+            answer = "ABCDEF".index(letter[1].upper())
+        elif given.isdigit():
+            answer = int(given)
+    valid = isinstance(answer, int) and not isinstance(answer, bool) and 0 <= answer < len(options)
+    return answer if valid else None
 
 
 def parse_quiz(payload) -> list[dict]:
-    raw = payload.get("questions") if isinstance(payload, dict) else payload
-    questions: list[dict] = []
-    for item in raw if isinstance(raw, list) else []:
-        if not isinstance(item, dict):
-            continue
+    questions = []
+    for item in _entries(payload, "questions"):
         question = _text(item.get("question"), 500)
-        options = [_text(o, 300) for o in (item.get("options") or []) if _text(o, 300)]
-        if not question or len(options) < 2:
-            continue
-        options = options[:6]
-        answer = item.get("answer", item.get("answer_index", 0))
-        if isinstance(answer, str):
-            letter = answer.strip()[:1].upper()
-            if letter in "ABCDEF" and letter:
-                answer = "ABCDEF".index(letter)
-            else:
-                answer = next(
-                    (i for i, option in enumerate(options) if option.casefold() == answer.strip().casefold()),
-                    0,
-                )
-        try:
-            answer = int(answer)
-        except (TypeError, ValueError):
-            answer = 0
-        if not 0 <= answer < len(options):
-            continue
-        try:
-            source = int(item.get("source") or 0)
-        except (TypeError, ValueError):
-            source = 0
-        questions.append(
-            {
-                "question": question,
-                "options": options,
-                "answer": answer,
-                "explanation": _text(item.get("explanation"), 700),
-                "source": source,
-            }
-        )
+        listed = item.get("options")
+        options = [_text(option, 300) for option in listed] if isinstance(listed, list) else []
+        options = [option for option in options if option][:6]
+        answer = _right_option(item.get("answer"), options)
+        if question and len(options) >= 2 and answer is not None:
+            questions.append(
+                {
+                    "question": question,
+                    "options": options,
+                    "answer": answer,
+                    "explanation": _text(item.get("explanation"), 700),
+                    "source": _source(item),
+                }
+            )
     if not questions:
         raise ValueError("El modelo no devolvió preguntas válidas.")
     return questions
+
+
+def claim(item: dict) -> str:
+    """Lo que afirma una tarjeta o la respuesta de una pregunta, para ubicarlo en la fuente."""
+    if "front" in item:
+        return f"{item['front']} {item['back']}"
+    return f"{item['question']} {item['options'][item['answer']]} {item['explanation']}"
 
 
 # ── Persistencia de mazos y simulacros ────────────────────────────

@@ -39,7 +39,7 @@ from zoom2txt.storage import atomic_write
 class StudySetupDialog(QDialog):
     """Cantidad y enfoque opcional antes de generar tarjetas o un simulacro."""
 
-    def __init__(self, tool: study.StudyTool, sources: int, parent=None):
+    def __init__(self, tool: study.StudyTool, sources: int, focus: str = "", parent=None):
         super().__init__(parent)
         self.setWindowTitle(tool.label)
         self.setMinimumWidth(440)
@@ -65,7 +65,7 @@ class StudySetupDialog(QDialog):
         self.count.setRange(5, 30)
         self.count.setValue(tool.default_count)
         form.addRow("Cantidad" if tool.kind == "flashcards" else "Preguntas", self.count)
-        self.focus = QLineEdit()
+        self.focus = QLineEdit(focus)
         self.focus.setPlaceholderText("Opcional · p. ej. «regresión logística» o «unidad 2»")
         form.addRow("Enfocar en", self.focus)
         lay.addLayout(form)

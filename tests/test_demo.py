@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import patch
 
 import test_hardening as base
+from PySide6.QtCore import QThread
 from ui_fixtures import wait_until, without_tray
 
 from zoom2txt import demo
@@ -21,14 +22,16 @@ from zoom2txt.storage import file_ok
 
 
 class DemoTests(unittest.TestCase):
-    tearDown = base.HardeningTests.tearDown
+    def tearDown(self):
+        self.doCleanups()  # la ventana y sus hilos terminan antes de borrar la carpeta
+        base.HardeningTests.tearDown(self)
 
     def setUp(self):
         base.HardeningTests.setUp(self)
         self.s.blackboard_url = demo.demo_settings().blackboard_url
         fast = tuple((0.01, detail) for _, detail in demo.STEPS)
         for change in (
-            patch.multiple(demo, SCAN_SECONDS=0.01, STEPS=fast, TICKS=2),
+            patch.multiple(demo, SCAN_SECONDS=0.01, STEPS=fast, TICKS=2, TYPING_SECONDS=0),
             patch.object(MainWindow, "_setup_tray", without_tray),
         ):
             change.start()
@@ -36,8 +39,17 @@ class DemoTests(unittest.TestCase):
 
     def window(self):
         window = demo.DemoMainWindow(self.s)
-        self.addCleanup(window.deleteLater)
+        self.addCleanup(self.close, window)
         return window
+
+    @staticmethod
+    def close(window):
+        window.hide()
+        window._stop_all()
+        for thread in window.findChildren(QThread):
+            thread.wait(10_000)  # Qt termina el proceso si se borra un hilo en marcha
+        window.deleteLater()
+        base.APP.processEvents()
 
     def test_every_course_and_class_is_made_up(self):
         rows = demo.demo_recordings()
@@ -81,8 +93,10 @@ class DemoTests(unittest.TestCase):
         assistant = window.assistant
 
         def ask(question):
-            assistant._trigger_quick_prompt(question)
-            return assistant.store.get_chat_messages(assistant._session_id)[-1]
+            assistant.composer.set_text(question)
+            assistant.composer.send_btn.click()
+            self.assertTrue(wait_until(lambda: assistant._question is None))
+            return assistant.messages()[-1]
 
         assistant.course_combo.setCurrentIndex(assistant.course_combo.findData("demo-course-1"))
         reply = ask("¿Qué dice la regla de dependencia?")

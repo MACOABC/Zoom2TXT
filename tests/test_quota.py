@@ -1,7 +1,11 @@
-"""Cuota diaria, turno entre clases y vocabulario aislado por perfil."""
+"""Cuota diaria de cada clave, turno entre clases y vocabulario aislado por perfil."""
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
+import time
 import unittest
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -59,15 +63,17 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual(other.get("gemini_quota", quota.MODEL)["until"], 2000)
         self.assertEqual(store.get("job", "testigo")["status"], "pending")
 
-    def test_two_real_clock_transcribers_share_the_request_gap(self):
+    def test_two_classes_at_once_share_the_request_gap(self):
         first_waits, second_waits = [], []
-        gap = gemini_client.MIN_GAP_SECONDS[quota.MODEL]
-        with patch.object(gemini_client, "_SHARED_TURNS", gemini_client.Turns()):
+        with (
+            patch.object(gemini_client, "_SHARED_TURNS", gemini_client.Turns()),
+            patch.dict(gemini_client.MIN_GAP_SECONDS, {quota.MODEL: 300.0}),
+        ):
             for waits in (first_waits, second_waits):
                 tr = gemini_client.GeminiTranscriber("x", client=FakeClient(), sleep=waits.append)
                 tr.transcribe(Path(__file__), lambda _: None)
         self.assertEqual(first_waits, [])
-        self.assertTrue(any(gap - 2.0 <= wait <= gap + 0.5 for wait in second_waits), second_waits)
+        self.assertGreater(max(second_waits), 200)
 
     def test_vocabulary_excludes_other_profiles_but_keeps_unowned_material(self):
         store = StateStore(self.s)
@@ -87,3 +93,58 @@ class QuotaTests(unittest.TestCase):
                 )
         self.assertEqual(set(vocabulary.course_vocabulary(store, "c1")), {"IQR", "lasso"})
         self.assertEqual(set(vocabulary.course_vocabulary(other, "c1")), {"RMSE", "lasso"})
+
+
+class QuotaCredentialFingerprintTests(unittest.TestCase):
+    setUp = base.HardeningTests.setUp
+    tearDown = base.HardeningTests.tearDown
+
+    def test_quota_rows_store_truncated_sha256_and_ignore_other_credentials(self):
+        key_a = "clave-ficticia-alpha-001"
+        key_b = "clave-ficticia-beta-002"
+        expected_fp_a = hashlib.sha256(key_a.encode("utf-8")).hexdigest()[:16]
+        store = StateStore(self.s)
+        now = time.time()
+
+        expected_ladder = set(quota.active_ladder())
+        with patch.dict(os.environ, {"GEMINI_API_KEY": key_a}):
+            for model in quota.active_ladder():
+                quota.remember_exhausted(store, model, 3600, now=now)
+
+            row = store.get("gemini_quota", quota.MODEL)
+            self.assertEqual(row["key_fp"], expected_fp_a)
+            self.assertEqual(quota.exhausted_models(store, now=now), expected_ladder)
+            self.assertFalse(quota.quota_available(store, use_fallback=True))
+            self.assertEqual(quota.quota_resume_time(store, use_fallback=True, now=now), now + 3600)
+
+        with store.connect() as db:
+            raw_records = json.dumps([tuple(r) for r in db.execute("SELECT * FROM records").fetchall()])
+        self.assertNotIn(key_a, raw_records)
+        self.assertNotIn(key_b, raw_records)
+
+        # Con otra clave efectiva (p. ej. cambio de GEMINI_API_KEY sin pasar por UI), se ignora.
+        with patch.dict(os.environ, {"GEMINI_API_KEY": key_b}):
+            self.assertEqual(quota.exhausted_models(store, now=now), set())
+            self.assertTrue(quota.quota_available(store, use_fallback=True))
+            self.assertEqual(quota.quota_resume_time(store, use_fallback=True, now=now), 0.0)
+
+        # Sin clave configurada, una fila etiquetada de otra clave tampoco bloquea.
+        self.assertEqual(quota.exhausted_models(store, now=now), set())
+        self.assertEqual(quota.quota_resume_time(store, use_fallback=True, now=now), 0.0)
+
+        # Volver a la clave original recupera la cuota vigente de esa credencial.
+        with patch.dict(os.environ, {"GEMINI_API_KEY": key_a}):
+            self.assertEqual(quota.exhausted_models(store, now=now), expected_ladder)
+            self.assertEqual(quota.quota_resume_time(store, use_fallback=True, now=now), now + 3600)
+
+    def test_legacy_untagged_quota_row_remains_compatible(self):
+        store = StateStore(self.s)
+        now = time.time()
+        store.put("gemini_quota", quota.MODEL, until=now + 3600)
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "clave-ficticia-gamma-003"}):
+            self.assertEqual(quota.exhausted_models(store, now=now), {quota.MODEL})
+            self.assertEqual(quota.quota_resume_time(store, use_fallback=False, now=now), now + 3600)
+
+
+if __name__ == "__main__":
+    unittest.main()

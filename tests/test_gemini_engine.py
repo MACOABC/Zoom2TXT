@@ -583,7 +583,7 @@ class PipelineTests(unittest.TestCase):
             patch.object(pipeline, "load_gemini_api_key", return_value="AIzaFAKE"),
             patch.object(pipeline, "descargar_zoom", side_effect=self.fake_download) as download,
             patch.object(pipeline, "transcribir_con_gemini", side_effect=self.fake_transcribe),
-            patch("zoom2txt.rag_engine.auto_ingest_transcript"),
+            patch("zoom2txt.core.pipeline.ingest_file"),
         ):
             txt, stages, _ = self.run_pipe()
         self.assertEqual(stages, [0, 1, 3])
@@ -618,7 +618,7 @@ class PipelineTests(unittest.TestCase):
             patch.object(pipeline, "load_gemini_api_key", return_value="AIzaFAKE"),
             patch.object(pipeline, "descargar_zoom", side_effect=self.fake_download),
             patch.object(pipeline, "transcribir_con_gemini", side_effect=self.fake_transcribe) as tr,
-            patch("zoom2txt.rag_engine.auto_ingest_transcript"),
+            patch("zoom2txt.core.pipeline.ingest_file"),
         ):
             self.run_pipe()
             self.run_pipe()

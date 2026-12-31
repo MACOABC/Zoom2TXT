@@ -99,7 +99,7 @@ def without_network():
         patch.object(
             pipeline, "transcribir_con_gemini", side_effect=AssertionError("Pedido inesperado")
         ) as transcribe,
-        patch("zoom2txt.rag_engine.auto_ingest_transcript"),
+        patch("zoom2txt.core.pipeline.ingest_file"),
     ):
         yield
         download.assert_not_called()

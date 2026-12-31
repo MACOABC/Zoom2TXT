@@ -173,6 +173,11 @@ class BackgroundTests(unittest.TestCase):
             background.call(lambda: release.wait(20), timeout=0.15)
         self.assertLess(time.monotonic() - started, 3)
         self.assertEqual(background.call(lambda: 7, timeout=5), 7)
+        started = []
+        cancel.set()
+        with self.assertRaises(InterruptedError):  # cancelado antes de empezar: no gasta el pedido
+            background.call(lambda: started.append(1), cancel=cancel)
+        self.assertEqual(started, [])
         with self.assertRaisesRegex(ValueError, "falla"):
             background.call(lambda: (_ for _ in ()).throw(ValueError("falla")))
 

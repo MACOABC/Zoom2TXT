@@ -289,7 +289,7 @@ class NotebookLMHardeningTests(unittest.TestCase):
                 write_cache(self.s, key, ["Primera frase de clase.", "Segunda frase final."], source=source)
                 with (
                     patch.object(pipeline, "load_gemini_api_key", return_value=""),
-                    patch("zoom2txt.rag_engine.auto_ingest_transcript"),
+                    patch("zoom2txt.core.pipeline.ingest_file"),
                 ):
                     pipeline.run_pipeline(
                         "",
@@ -344,7 +344,7 @@ class NotebookLMHardeningTests(unittest.TestCase):
                     patch.object(pipeline, "load_gemini_api_key", return_value="clave-ficticia-123"),
                     patch.object(pipeline, "descargar_zoom", side_effect=fake_download),
                     patch.object(pipeline, "transcribir_con_gemini", side_effect=fake_transcribe),
-                    patch("zoom2txt.rag_engine.auto_ingest_transcript"),
+                    patch("zoom2txt.core.pipeline.ingest_file"),
                 ):
                     pipeline.run_pipeline(
                         "https://campus.zoom.us/rec/play/sintetico",

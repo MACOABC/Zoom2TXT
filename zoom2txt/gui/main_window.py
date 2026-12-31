@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from contextlib import suppress
 from pathlib import Path
@@ -47,6 +48,7 @@ from zoom2txt.gui.settings_dialog import SettingsDialog
 from zoom2txt.gui.workers import MaintenanceWorker
 from zoom2txt.health import pipeline_blockers
 from zoom2txt.library import friendly_title, relink_transcripts
+from zoom2txt.search import find_text
 from zoom2txt.storage import StateStore
 from zoom2txt.work_items import missing_setup, setup_notice
 from zoom2txt.workflow import WorkLedger
@@ -95,7 +97,7 @@ class MainWindow(QMainWindow):
         self.settings = settings
         self._closing = False
         self._close_deadline = 0.0
-        self._reconnected_at = 0.0
+        self._reconnected_at = -math.inf  # el reloj cuenta desde que se encendió el equipo
         self._compact: bool | None = None
         self._notes: dict[str, str] = {}
         self._palette: CommandPalette | None = None
@@ -128,6 +130,9 @@ class MainWindow(QMainWindow):
 
     def _make_classes(self) -> ClassesView:
         return ClassesView(self.settings, self.queue)
+
+    def _make_assistant(self) -> AssistantView:
+        return AssistantView(self.settings)
 
     def _initial_page(self) -> int:
         return PAGE_HOME
@@ -275,7 +280,7 @@ class MainWindow(QMainWindow):
         self.weeks.changed.connect(self.refresh_inventory)
         self.health = HealthView(self.settings)
         self.health.settings_requested.connect(self.open_settings)
-        self.assistant = AssistantView(self.settings)
+        self.assistant = self._make_assistant()
         self.assistant.settings_requested.connect(self.open_settings)
         self.assistant.read_requested.connect(self.open_reader)
         self.home = HomeView(self.settings, self.queue)
@@ -364,13 +369,12 @@ class MainWindow(QMainWindow):
         self.navigate(PAGE_ASSISTANT)
         self.assistant.focus_on_path(path)
 
-    def open_reader(
-        self, path: str, title: str = "", query: str = "", source_id: int | None = None
-    ) -> None:
+    def open_reader(self, path: str, title: str = "", options: dict | None = None) -> None:
+        """``options``: qué resaltar (``quote``), qué buscar (``find``) y de qué fuente es
+        (``source_id``)."""
         dialog = ReaderDialog(
-            self.settings, Path(path), title=title, parent=self, query=query,
-            engine=self.assistant.engine, source_id=source_id,
-        )  # fmt: skip
+            Path(path), title, store=self.assistant.store, parent=self, **(options or {})
+        )
         dialog.ask_requested.connect(self.ask_about)
         dialog.exec()
 
@@ -617,10 +621,12 @@ class MainWindow(QMainWindow):
                 "hint": " · ".join(filter(None, (hit["course_name"], hit["locator"]))),
                 "snippet": hit["snippet"],
                 "run": lambda hit=hit: self.open_reader(
-                    hit["path"], hit["title"], query, hit["source_id"]
+                    hit["path"],
+                    hit["title"],
+                    {"find": query, "quote": hit["quote"], "source_id": hit["source_id"]},
                 ),
             }
-            for hit in self.assistant.engine.search_text(query, limit=12)
+            for hit in find_text(self.assistant.store, query, limit=12)
         ]
 
     # ── Cierre ────────────────────────────────────────────────────

@@ -6,19 +6,25 @@ saldría a Internet: la búsqueda en Blackboard, la transcripción y las respues
 from __future__ import annotations
 
 import re
+import threading
+from collections.abc import Callable
 from datetime import date, timedelta
 from pathlib import Path
 
 from zoom2txt import study
+from zoom2txt.assistant import Answer, Assistant
 from zoom2txt.blackboard.registry import Registry, recording_key, short_name_for
+from zoom2txt.citations import cite
 from zoom2txt.config import DATA_DIR, Settings
+from zoom2txt.context import Passage
+from zoom2txt.gui.assistant_view import AssistantView
 from zoom2txt.gui.classes_view import ClassesView
 from zoom2txt.gui.main_window import PAGE_HEALTH, PAGE_MANUAL, PAGE_MATERIAL, MainWindow
 from zoom2txt.gui.queue_controller import QueueController
 from zoom2txt.gui.queue_worker import QueueWorker
 from zoom2txt.gui.workers import ScanWorker
-from zoom2txt.library import fold
-from zoom2txt.rag_engine import Passage, RAGEngine, RAGResponse, ingest_file
+from zoom2txt.knowledge import ingest_file
+from zoom2txt.search import root, words
 from zoom2txt.storage import StateStore, atomic_write, digest
 from zoom2txt.transcription.gemini_engine import write_transcript
 from zoom2txt.transcription.timing import MARK, mark
@@ -29,6 +35,7 @@ SCAN_SECONDS = 1.2
 # Segundos de cada paso simulado y lo que dice la barra mientras tanto.
 STEPS = ((3.0, "Video ficticio"), (1.0, ""), (4.0, "Texto ficticio"), (0.6, ""))
 TICKS = 12
+TYPING_SECONDS = 0.015  # por palabra de una respuesta
 
 # Curso → lo que se dijo en cada semana. Todo es inventado.
 COURSES = {
@@ -94,6 +101,7 @@ def demo_settings() -> Settings:
         materials_dir=DATA_DIR / "material-ficticio",
         wizard_done=True,
         scan_on_start=False,
+        smart_search=False,
     )
 
 
@@ -207,19 +215,14 @@ class DemoQueueWorker(QueueWorker):
         return save_demo_transcript(self._settings, self._store, record)
 
 
-def _best_sentences(question: str, passages: list[Passage], limit: int = 4) -> list[str]:
-    """Las frases de las fuentes que más palabras comparten con la pregunta, con su cita."""
-    asked = {word[:5] for word in re.findall(r"\w{4,}", fold(question))}
-    scored = []
-    for passage in passages:
-        for sentence in re.split(r"(?<=[.])\s+", " ".join(MARK.sub("", passage.text).split())):
-            shared = asked & {word[:5] for word in re.findall(r"\w{4,}", fold(sentence))}
-            if shared:
-                scored.append((len(shared), f"{sentence} [{passage.number}]"))
-    scored.sort(key=lambda pair: -pair[0])  # con el mismo puntaje se conserva el orden de las clases
-    return [sentence for _, sentence in scored[:limit]]
-
-
+ANSWER_INTRO = (
+    "Así se ve una respuesta con sus citas. Sin conexión, la demostración copia las frases que mejor "
+    "calzan con tu pregunta:"
+)
+NOTHING_FOUND = (
+    "Ninguna frase de las fuentes marcadas calza con tu pregunta. Prueba con: «¿Qué entra en el "
+    "examen parcial?»."
+)
 _FLASHCARDS = (
     ("¿Qué establece la regla de dependencia?",
      "Que el código solo puede apuntar hacia adentro: el dominio no conoce la infraestructura."),
@@ -243,23 +246,81 @@ _QUIZ = (
 )  # fmt: skip
 
 
-def _demo_study(tool_key: str, count: int) -> study.StudyResult:
-    tool = study.TOOLS[tool_key]
-    if tool.kind == "flashcards":
-        items = [{"front": front, "back": back, "source": 0} for front, back in _FLASHCARDS]
-    else:
-        items = [
-            {"question": question, "options": list(options), "answer": answer,
-             "explanation": why, "source": 0}
-            for question, options, answer, why in _QUIZ
-        ]  # fmt: skip
-    return study.StudyResult(
-        kind=tool.kind,
-        tool=tool.key,
-        title="Arquitectura de Software (demo)",
-        items=items[: max(1, count)],
-        model_used="demostración",
-    )
+class DemoAssistant(Assistant):
+    """Contesta sin conexión: copia frases de las clases ficticias y las cita como lo hace Gemini."""
+
+    notice = "Demostración: las respuestas salen de tus clases ficticias, sin conexión ni clave."
+
+    def ready(self) -> bool:
+        return True
+
+    def needs_models(self) -> bool:
+        return False
+
+    def ask(
+        self,
+        question: str,
+        sources: list[dict],
+        history: list[dict] | None = None,
+        *,
+        tool: study.StudyTool | None = None,
+        on_chunk: Callable[[str], None],
+        cancel: threading.Event,
+        **_options,
+    ) -> Answer:
+        context = self.read(question, sources, history, tool=tool)
+        wanted = question or " ".join(tool.search)
+        lines = "\n".join(f"- {sentence}" for sentence in _best_sentences(wanted, context.passages))
+        text = NOTHING_FOUND if not lines else f"{ANSWER_INTRO}\n\n{lines}"
+        written = ""
+        for piece in re.findall(r"\S+\s*", text):
+            if cancel.wait(TYPING_SECONDS):
+                break
+            on_chunk(piece)
+            written += piece
+        answer, citations = cite(written, context.passages)
+        return Answer(
+            answer,
+            citations,
+            model="demostración",
+            mode=context.mode,
+            scope=context.scope,
+            stopped=written != text,
+        )
+
+    def make_deck(
+        self, tool: study.StudyTool, sources: list[dict], *, count: int, title: str, **_options
+    ) -> study.StudyResult:
+        if tool.kind == "flashcards":
+            items = [{"front": front, "back": back, "source": 0} for front, back in _FLASHCARDS]
+        else:
+            items = [
+                {"question": question, "options": list(options), "answer": answer,
+                 "explanation": why, "source": 0}
+                for question, options, answer, why in _QUIZ
+            ]  # fmt: skip
+        return study.StudyResult(
+            kind=tool.kind,
+            tool=tool.key,
+            title=title,
+            items=items[:count],
+            model_used="demostración",
+        )
+
+
+def _best_sentences(wanted: str, passages: list[Passage], limit: int = 4) -> list[str]:
+    """Las frases que más palabras comparten con lo que se pide, con su cita. Si no se pide nada
+    en especial, la primera de cada clase."""
+    asked = set(map(root, words(wanted)))
+    scored = []
+    for passage in passages:
+        sentences = re.split(r"(?<=[.])\s+", " ".join(MARK.sub("", passage.text).split()))
+        for sentence in sentences if asked else sentences[:1]:
+            shared = len(asked & set(map(root, words(sentence))))
+            if shared or not asked:
+                scored.append((shared, f"{sentence} [{passage.number}]"))
+    scored.sort(key=lambda pair: -pair[0])  # con el mismo puntaje se conserva el orden de las clases
+    return [sentence for _, sentence in scored[:limit]]
 
 
 # ── Ventana ───────────────────────────────────────────────────────
@@ -279,14 +340,15 @@ class DemoMainWindow(MainWindow):
             "las pendientes o a preguntarle algo al asistente."
         )
         self.home.refresh()
-        self.assistant.demo_responder = self._answer
-        self.assistant.demo_study = _demo_study
 
     def _make_queue(self) -> QueueController:
         return QueueController(self.settings, self, DemoQueueWorker)
 
     def _make_classes(self) -> ClassesView:
         return ClassesView(self.settings, self.queue, DemoScan)
+
+    def _make_assistant(self) -> AssistantView:
+        return AssistantView(self.settings, make_assistant=DemoAssistant)
 
     def _on_open(self) -> None:
         """Nada que recuperar ni que buscar: los datos ya están."""
@@ -296,33 +358,3 @@ class DemoMainWindow(MainWindow):
 
     def _may_close(self) -> bool:
         return True
-
-    def _answer(self, question: str, active_ids: list[int]) -> RAGResponse:
-        """Contesta copiando frases de las clases ficticias, citadas como lo hace Gemini."""
-        assistant = self.assistant
-        plan = assistant.engine.build_context(
-            question,
-            assistant.current_course_id(),
-            assistant.is_all_courses_mode(),
-            active_ids,
-        )
-        sentences = _best_sentences(question, plan.passages)
-        if not sentences:
-            return RAGResponse(
-                "Ninguna frase de las fuentes marcadas calza con tu pregunta. Prueba con: «¿Qué entra "
-                "en el examen parcial?».",
-                [], [], "demostración",
-            )  # fmt: skip
-        lines = "\n".join(f"- {text}" for text in sentences)
-        answer = (
-            "Así se ve una respuesta con sus citas. Sin conexión, la demostración copia las frases "
-            f"que mejor calzan con tu pregunta:\n\n{lines}"
-        )
-        return RAGResponse(
-            answer=answer,
-            citations=RAGEngine.citations_for(answer, plan.passages),
-            chunks=plan.chunks,
-            model_used="demostración",
-            mode=plan.mode,
-            passages=plan.passages,
-        )

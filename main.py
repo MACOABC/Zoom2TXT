@@ -227,7 +227,7 @@ def self_test(target: Path) -> int:
     checks = {
         "font": "Inter" in QFontDatabase.families(),
         "icons": len(lucide.names()) > 100 and not lucide.pixmap("search").isNull(),
-        "theme_assets": Path(style.CHECK_ICON).is_file() and Path(style.DOWN_ICON).is_file(),
+        "theme_assets": all(Path(getattr(style, name)).is_file() for name in style.ICON_FILES),
         "ai_stack": _ai_stack_ready(settings),
         "login_browser": _login_browser_ready(),
         "encrypted_storage": read_private_json(secret) == {"test": "dummy"},
@@ -260,25 +260,28 @@ def _ai_stack_ready(settings) -> bool:
     """El SDK de Gemini y los lectores de documentos deben venir dentro; no usa la red."""
     try:
         from docx import Document  # noqa: F401
+        from google import genai
         from google.genai import types
         from pptx import Presentation  # noqa: F401
         from pypdf import PdfReader  # noqa: F401
 
-        from zoom2txt.rag_engine import RAGEngine, ingest_file
+        from zoom2txt.assistant import Assistant
+        from zoom2txt.knowledge import ingest_file
+        from zoom2txt.search import find_text
         from zoom2txt.storage import atomic_write
 
+        genai.Client(api_key="prueba").close()
         types.GenerateContentConfig(
             system_instruction="x",
             response_mime_type="application/json",
             response_json_schema={"type": "object"},
         )
-        types.EmbedContentConfig(output_dimensionality=768, task_type="RETRIEVAL_QUERY")
         sample = settings.transcripts_dir / "Prueba_Semana01_Para_NotebookLM.txt"
         atomic_write(sample, "La fotosíntesis convierte luz en energía química.")
         ingest_file(settings, sample, course_id="self-test", course_name="Prueba")
-        engine = RAGEngine(settings)
-        plan = engine.build_context("fotosíntesis", course_id="self-test")
-        return bool(engine.search_text("fotosíntesis")) and plan.mode == "full"
+        assistant = Assistant(settings)
+        context = assistant.read("¿Qué es?", assistant.store.list_knowledge_sources("self-test"))
+        return bool(find_text(assistant.store, "fotosintesis")) and context.mode == "full"
     except Exception:  # noqa: BLE001 — el resultado se informa en el JSON
         return False
 

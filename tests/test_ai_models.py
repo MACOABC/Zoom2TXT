@@ -1,4 +1,4 @@
-"""Qué modelo responde cada tarea y qué pasa cuando uno falla."""
+"""Qué modelo responde cada tarea y cuándo se deja descansar a uno."""
 
 from __future__ import annotations
 
@@ -6,15 +6,8 @@ import unittest
 from types import SimpleNamespace as NS
 
 import test_hardening as base
-from assistant_fixtures import KEY, AssistantTestCase
 
 from zoom2txt import config
-from zoom2txt.ai_gateway import (
-    AIAuthError,
-    GeminiGateway,
-    RateLimitExceededError,
-    parse_json_payload,
-)
 from zoom2txt.ai_models import (
     AUTO_MODEL,
     ModelRouter,
@@ -117,92 +110,6 @@ class ModelRoutingTests(unittest.TestCase):
         loaded = config.Settings.load()
         self.assertEqual(loaded.gemini_model, AUTO_MODEL)
         self.assertEqual(loaded.ai_grounding, "tutor")
-
-
-class GatewayTests(AssistantTestCase):
-    def gateway(self):
-        return GeminiGateway(lambda: KEY, ModelRouter(StateStore(self.s)))
-
-    def test_json_payload_extraction(self):
-        self.assertEqual(parse_json_payload('{"a": 1}'), {"a": 1})
-        self.assertEqual(parse_json_payload('```json\n{"a": [1, 2]}\n```'), {"a": [1, 2]})
-        self.assertEqual(parse_json_payload('Claro:\n[{"x": 1}]\nListo.'), [{"x": 1}])
-        with self.assertRaises(ValueError):
-            parse_json_payload("sin datos")
-
-    def test_stream_restarts_cleanly_when_model_fails_midway(self):
-        calls, pieces, resets = [], [], []
-
-        def stream(*, model, contents, config):
-            calls.append(model)
-            if len(calls) == 1:
-                yield NS(text="parcial ")
-                raise RuntimeError("503 UNAVAILABLE overloaded")
-            yield NS(text="respuesta ")
-            yield NS(
-                text="completa",
-                usage_metadata=NS(prompt_token_count=40, candidates_token_count=6),
-            )
-
-        self.client.models.generate_content_stream.side_effect = stream
-        gateway = self.gateway()
-        result = gateway.generate(
-            system="s",
-            contents="c",
-            preferred="gemini-3.8-flash",
-            on_chunk=pieces.append,
-            on_reset=lambda: resets.append(1),
-        )
-        self.assertEqual(result.text, "respuesta completa")
-        self.assertEqual(calls[0], "gemini-3.8-flash")
-        self.assertEqual(result.fallback_from, "gemini-3.8-flash")
-        self.assertEqual((result.input_tokens, result.output_tokens), (40, 6))
-        self.assertEqual(resets, [1])
-        self.assertEqual(pieces, ["parcial ", "respuesta ", "completa"])
-        self.assertEqual(gateway.router.usage_today()[result.model]["requests"], 1)
-
-    def test_schema_rejection_retries_without_schema_on_same_model(self):
-        configs = []
-
-        def generate(*, model, contents, config):
-            configs.append((model, config.response_json_schema))
-            if config.response_json_schema is not None:
-                raise RuntimeError("400 INVALID_ARGUMENT: response_json_schema is not supported")
-            return NS(text='{"cards": []}')
-
-        self.client.models.generate_content.side_effect = generate
-        payload, result = self.gateway().generate_json(
-            system="s", contents="c", json_schema={"type": "object"}
-        )
-        self.assertEqual(payload, {"cards": []})
-        self.assertEqual(len(configs), 2)
-        self.assertEqual(configs[0][0], configs[1][0])
-        self.assertIsNone(configs[1][1])
-
-    def test_invalid_key_stops_immediately_with_clear_message(self):
-        self.client.models.generate_content.side_effect = RuntimeError(
-            "400 INVALID_ARGUMENT API key not valid. Please pass a valid API key."
-        )
-        with self.assertRaises(AIAuthError) as ctx:
-            self.gateway().generate(system="s", contents="c")
-        self.assertEqual(self.client.models.generate_content.call_count, 1)
-        self.assertIn("aistudio.google.com/apikey", str(ctx.exception))
-        self.assertNotIn(KEY, str(ctx.exception))
-
-    def test_daily_quota_everywhere_is_reported_as_daily(self):
-        self.client.models.generate_content.side_effect = RuntimeError(
-            "429 RESOURCE_EXHAUSTED quota GenerateRequestsPerDayPerProjectPerModel-FreeTier"
-        )
-        gateway = self.gateway()
-        with self.assertRaises(RateLimitExceededError) as ctx:
-            gateway.generate(system="s", contents="c")
-        self.assertTrue(ctx.exception.daily)
-        self.assertGreaterEqual(len(gateway.router.exhausted_today()), 3)
-
-    def test_missing_key_is_an_auth_error(self):
-        gateway = GeminiGateway(lambda: "", ModelRouter(StateStore(self.s)))
-        with self.assertRaises(AIAuthError):
-            gateway.generate(system="s", contents="c")
 
 
 if __name__ == "__main__":

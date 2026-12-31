@@ -18,6 +18,7 @@ from pathlib import Path
 
 from zoom2txt.config import DATA_DIR, Settings, load_gemini_api_key
 from zoom2txt.download.zoom_downloader import ZoomDownloadError, descargar_zoom
+from zoom2txt.knowledge import ingest_file
 from zoom2txt.progress import (
     STAGE_AUDIO,
     STAGE_DOWNLOAD,
@@ -460,10 +461,12 @@ def _deliver(job: _Class, txt: Path) -> Path:
             "NotebookLM: subida automática no completada",
             lambda: upload_class(job.settings, job.store, job.key, job.log, cancel=job.cancel),
         )
-    from zoom2txt.rag_engine import auto_ingest_transcript
-
-    auto_ingest_transcript(
-        job.settings, txt, course_id=course_id, course_name=course_name, title=job.title
+    _optional(
+        job.log,
+        "El asistente leerá esta clase cuando lo abras",
+        lambda: ingest_file(
+            job.settings, txt, course_id, course_name, "transcript", job.title, job.store
+        ),
     )
     return txt
 

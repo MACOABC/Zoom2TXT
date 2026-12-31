@@ -66,7 +66,7 @@ class PipelineTests(unittest.TestCase):
             patch.object(
                 pipeline, "transcribir_con_gemini", side_effect=transcribe or self.fake_transcribe
             ) as tr,
-            patch("zoom2txt.rag_engine.auto_ingest_transcript"),
+            patch("zoom2txt.core.pipeline.ingest_file"),
         ):
             yield tr
 
@@ -76,7 +76,7 @@ class PipelineTests(unittest.TestCase):
             load_key = stack.enter_context(
                 patch.object(pipeline, "load_gemini_api_key", return_value="")
             )
-            stack.enter_context(patch("zoom2txt.rag_engine.auto_ingest_transcript"))
+            stack.enter_context(patch("zoom2txt.core.pipeline.ingest_file"))
             for target in (
                 "zoom2txt.core.pipeline.descargar_zoom",
                 "zoom2txt.core.pipeline.transcribir_con_gemini",

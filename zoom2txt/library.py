@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path, PureWindowsPath
@@ -79,87 +79,57 @@ NO_COURSE = ("general", "Sin curso")  # (id, nombre) de lo que no pertenece a ni
 
 
 class CourseResolver:
-    """Relaciona un archivo con su curso usando lo que la app ya sabe. Carga los
-    catálogos una sola vez, así sincronizar cientos de archivos no repite
-    consultas por cada uno."""
+    """Averigua de qué curso es un archivo con lo que la app ya sabe. Carga los registros una
+    sola vez: así, leer cientos de archivos no repite consultas."""
 
     def __init__(self, store: StateStore):
-        self.known_courses: dict[str, str] = {}
-        self.short_to_course: dict[str, tuple[str, str]] = {}
-        meta = store.get("meta", "current_courses")
-        for choice in meta.get("choices", []):
-            if choice.get("id") and choice.get("name"):
-                self._remember(str(choice["id"]), str(choice["name"]), override=True)
-        for course in store.list("course"):
-            if course.get("id") and course.get("name"):
-                self._remember(str(course["id"]), str(course["name"]), override=True)
+        published = [*store.get("meta", "current_courses").get("choices", []), *store.list("course")]
+        self.known_courses = {
+            str(c["id"]): str(c["name"]) for c in published if c.get("id") and c.get("name")
+        }
+        # «APRENDIZ. DE MÁQUINA / 755» también se reconoce como «AprendizDeMaquina», salvo que
+        # dos cursos se llamen igual.
+        named: dict[str, set[str]] = defaultdict(set)
+        for cid, name in self.known_courses.items():
+            for text in (name, name.split("/")[0]):
+                named[short_name_for(text).lower()].add(cid)
         for course in store.list_rag_courses():
-            if course.get("id") and course.get("name"):
-                self._remember(str(course["id"]), str(course["name"]), override=False)
-        self.recordings = store.list("recording")
-        self.jobs = store.list("job")
-        self.catalog = store.list("catalog")
+            if course["id"] not in self.known_courses:
+                self.known_courses[course["id"]] = course["name"]
+                named.setdefault(short_name_for(course["name"]).lower(), {course["id"]})
+        self._by_name = {short: ids.pop() for short, ids in named.items() if len(ids) == 1}
+        self._recordings = store.list("recording")
+        self._jobs = store.list("job")
+        self._catalog = store.list("catalog")
 
-    def _remember(self, cid: str, name: str, override: bool) -> None:
-        short = short_name_for(name).lower()
-        if override:
-            self.known_courses[cid] = name
-            self.short_to_course[short] = (cid, name)
-        else:
-            self.known_courses.setdefault(cid, name)
-            self.short_to_course.setdefault(short, (cid, name))
-
-    def resolve(self, file_path: Path, course_id: str = "", course_name: str = "") -> tuple[str, str]:
+    def resolve(self, path: Path, course_id: str = "", course_name: str = "") -> tuple[str, str]:
+        """(id, nombre) del curso: el indicado, el de la clase registrada o el que dice el nombre
+        del archivo."""
         cid = str(course_id or "").strip()
-        cname = str(course_name or "").strip()
-        if cid and not cname and cid in self.known_courses:
-            cname = self.known_courses[cid]
-        if cid and cname:
-            return cid, cname
-
-        resolved_str = str(file_path.resolve()) if file_path.exists() else str(file_path)
-        if file_path.name.endswith(TXT_SUFFIX):
-            stem = file_path.name[: -len(TXT_SUFFIX)]
-        else:
-            stem = file_path.stem
-
-        for rec in self.recordings:
-            rec_path = rec.get("path", "")
-            rec_name = rec.get("name", "")
-            if (rec_path and Path(rec_path).name == file_path.name) or (rec_name and rec_name == stem):
-                rcid = str(rec.get("course_id", "")).strip()
-                if rcid:
-                    cid = cid or rcid
-                    cname = cname or self.known_courses.get(rcid, "")
-                    break
-
-        if not cid:
-            for job in self.jobs:
-                job_txt = job.get("txt", "")
-                job_name = job.get("name", "") or job.get("display_name", "")
-                if (job_txt and (job_txt == resolved_str or Path(job_txt).name == file_path.name)) or (
-                    job_name and job_name == stem
-                ):
-                    jcid = str(job.get("course_id", "")).strip()
-                    if jcid:
-                        cid = jcid
-                        cname = cname or self.known_courses.get(jcid, "")
-                        break
-
-        if cid and not cname:
-            for cat in self.catalog:
-                if str(cat.get("course_id", "")) == cid and cat.get("course_name"):
-                    cname = str(cat["course_name"])
-                    break
-
+        stem = path.name.removesuffix(TXT_SUFFIX) if path.name.endswith(TXT_SUFFIX) else path.stem
         prefix = course_prefix(stem)
-        if not cid and prefix.lower() in self.short_to_course:
-            cid, cname = self.short_to_course[prefix.lower()]
+        cid = cid or self._registered(path, stem) or self._by_name.get(prefix.lower(), "")
         if not cid:
-            cid = prefix or "general"
-        if not cname:
-            cname = self.known_courses.get(cid, prefix or cid)
-        return cid, cname
+            return (prefix, prefix) if prefix != stem else NO_COURSE
+        name = str(course_name or "").strip() or self.known_courses.get(cid, "")
+        return cid, name or self._catalog_name(cid) or cid
+
+    def _registered(self, path: Path, stem: str) -> str:
+        """Curso de la clase que produjo este archivo."""
+        for row, file in (
+            *((row, row.get("path")) for row in self._recordings),
+            *((row, row.get("txt")) for row in self._jobs),
+        ):
+            same_file = bool(file) and Path(file).name == path.name
+            if (same_file or stem in (row.get("name"), row.get("display_name"))) and row.get(
+                "course_id"
+            ):
+                return str(row["course_id"]).strip()
+        return ""
+
+    def _catalog_name(self, cid: str) -> str:
+        names = (row.get("course_name") for row in self._catalog if row.get("course_id") == cid)
+        return next(filter(None, names), "")
 
 
 # ── Transcripciones ───────────────────────────────────────────────

@@ -26,8 +26,9 @@ from zoom2txt.config import Settings
 from zoom2txt.gui import files, widgets
 from zoom2txt.gui.charts import BarChart
 from zoom2txt.gui.command_palette import highlight_snippet
-from zoom2txt.rag_engine import RAGEngine
+from zoom2txt.search import find_text
 from zoom2txt.security import redact
+from zoom2txt.storage import StateStore
 
 PATH_ROLE = Qt.ItemDataRole.UserRole
 SEARCH_ROLE = Qt.ItemDataRole.UserRole + 2  # el texto por el que se encuentra la fila
@@ -73,13 +74,13 @@ class _HitRow(QWidget):
 
 class LibraryView(QWidget):
     ask_requested = Signal(str)
-    read_requested = Signal(str, str, str, object)  # (ruta, título, búsqueda, fuente o None)
+    read_requested = Signal(str, str, object)  # (ruta, título, opciones del lector)
 
     def __init__(self, settings: Settings):
         super().__init__()
         self._settings = settings
         self._loader: LibraryLoader | None = None
-        self._engine: RAGEngine | None = None
+        self._store: StateStore | None = None
         self._hits: list[dict] = []
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -198,7 +199,7 @@ class LibraryView(QWidget):
             self._loader.requestInterruption()
 
     def settings_changed(self) -> None:
-        self._engine = None  # puede ser otra cuenta, con otras fuentes
+        self._store = None  # puede ser otra cuenta, con otras fuentes
 
     # ── Datos ─────────────────────────────────────────────────────
     def refresh(self) -> None:
@@ -215,7 +216,7 @@ class LibraryView(QWidget):
 
     def _loaded(self, stats: library.LibraryStats) -> None:
         count = len(stats.items)
-        words = f"{stats.total_words:,}".replace(",", " ")
+        words = widgets.number(stats.total_words)
         average = round(stats.total_words / count) if count else 0
         courses = len(stats.by_course)
         self.card_txt.set_value(str(count), f"de {courses} curso{'s' if courses != 1 else ''}")
@@ -249,7 +250,7 @@ class LibraryView(QWidget):
             name.setData(SEARCH_ROLE, f"{title} {item.name} {item.course}")
             course = QTableWidgetItem(item.course)
             course.setToolTip(item.course)
-            words = widgets.SortItem(f"{item.words:,}".replace(",", " "), item.words)
+            words = widgets.SortItem(widgets.number(item.words), item.words)
             saved = widgets.SortItem(f"{item.modified:%d/%m/%Y}", item.modified)
             for column, cell in enumerate((name, course, words, saved)):
                 self.table.setItem(row, column, cell)
@@ -287,8 +288,8 @@ class LibraryView(QWidget):
         self._hits = []
         self.hits_list.clear()
         if len(query) >= MIN_CONTENT_QUERY:
-            self._engine = self._engine or RAGEngine(self._settings)
-            self._hits = self._engine.search_text(query, limit=20)
+            self._store = self._store or StateStore(self._settings)
+            self._hits = find_text(self._store, query, limit=20)
         for hit in self._hits:
             item = QListWidgetItem(self.hits_list)
             row = _HitRow(hit)
@@ -310,7 +311,7 @@ class LibraryView(QWidget):
         path = self._selected_path()
         name = Path(path).name[: -len(library.TXT_SUFFIX)]
         title = library.friendly_title(name, with_course=True)
-        self.read_requested.emit(path, title, self.search.text().strip(), None)
+        self.read_requested.emit(path, title, {"find": self.search.text().strip()})
 
     def _ask(self) -> None:
         self.ask_requested.emit(self._selected_path())
@@ -324,9 +325,12 @@ class LibraryView(QWidget):
 
     def _open_hit(self, item: QListWidgetItem) -> None:
         hit = self._hits[self.hits_list.row(item)]
-        self.read_requested.emit(
-            hit["path"], hit["title"], self.search.text().strip(), hit["source_id"]
-        )
+        options = {
+            "find": self.search.text().strip(),
+            "quote": hit["quote"],
+            "source_id": hit["source_id"],
+        }
+        self.read_requested.emit(hit["path"], hit["title"], options)
 
     def _context_menu(self, position) -> None:
         index = self.table.indexAt(position)

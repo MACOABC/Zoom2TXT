@@ -2,8 +2,8 @@
 
 Dos garantías que las pruebas verifican:
 
-* **Nada se pierde.** Unir los trozos devuelve exactamente las palabras del
-  documento, en su orden (``join_chunks`` deshace lo que hace ``chunk_sections``).
+* **Nada se pierde.** Los trozos, sin lo que cada uno repite del anterior, tienen
+  exactamente las palabras del documento y en su orden.
 * **Todo se puede ubicar.** Cada trozo sabe de qué página, diapositiva, sección o
   minuto salió, para que la cita lleve al lugar correcto.
 """
@@ -186,14 +186,19 @@ def chunk_sections(
     return builder.chunks
 
 
-def join_chunks(chunks: list[tuple[str, int]]) -> str:
-    """Reconstruye el texto a partir de ``(contenido, solapamiento)`` consecutivos."""
-    parts = [skip_words(content, overlap) for content, overlap in chunks]
-    return "\n\n".join(p for p in parts if p)
+def shared_words(before: str, after: str) -> int:
+    """Con cuántas palabras del final de un trozo empieza el siguiente. Solo hace falta con
+    trozos guardados antes de que la app anotara ese dato."""
+    end, start = before.split(), after.split()
+    for size in range(min(MAX_WORDS // 2, len(end), len(start)), 7, -1):
+        if end[-size:] == start[:size]:
+            return size
+    return 0
 
 
 # ── Transcripciones ───────────────────────────────────────────────
-_TIME_MARK_HEAD = re.compile(r"^\s*\[(~?)(\d{1,2}):(\d{2})(?::\d{2})?\]")
+_TIME_MARK = re.compile(r"\[(~?)(\d{1,2}):(\d{2})(?::\d{2})?\]")
+_TIME_MARK_HEAD = re.compile(r"^\s*" + _TIME_MARK.pattern)
 
 
 def transcript_minutes(paragraphs: list[str]) -> list[dict]:
@@ -228,12 +233,46 @@ def transcript_minutes(paragraphs: list[str]) -> list[dict]:
     return minutes
 
 
+def minute_at(text: str, position: int, metadata: dict) -> dict:
+    """Los metadatos de un trozo con el minuto en que se dijo lo que hay en esa posición: el de
+    la última marca o, si no hay ninguna antes, el del trozo más lo que se avanzó desde ahí."""
+    marks = list(_TIME_MARK.finditer(text, 0, position))
+    if marks:
+        tilde, hours, minutes = marks[-1].groups()
+        minute, exact, since = int(hours) * 60 + int(minutes), not tilde, marks[-1].end()
+    elif "approx_minute" in metadata:
+        minute, since = metadata["approx_minute"], 0
+        exact = position == 0 and metadata.get("exact_minute", False)
+    else:
+        return metadata
+    if not exact:
+        minute += round(len(text[since:position].split()) / SPEECH_WORDS_PER_MINUTE)
+    return {**metadata, "approx_minute": minute, "exact_minute": exact}
+
+
 def minute_label(minute: int, exact: bool = False) -> str:
     """«min 35» o «1 h 05 min», con «~» si el minuto es estimado."""
     about = "" if exact else "~"
     if minute < 60:
         return f"min {about}{minute}"
     return f"{about}{minute // 60} h {minute % 60:02d} min"
+
+
+def locator(metadata: dict, source_type: str) -> str:
+    """Dónde está un trozo dentro de su fuente: «min 35», «pág. 4» o «diap. 7 · Título»."""
+    parts = []
+    if metadata.get("page"):
+        parts.append(f"pág. {metadata['page']}")
+    if metadata.get("slide"):
+        parts.append(f"diap. {metadata['slide']}")
+    minute = metadata.get("approx_minute")
+    if isinstance(minute, int) and source_type == "transcript":
+        parts.append(minute_label(minute, bool(metadata.get("exact_minute"))))
+    if metadata.get("cell"):
+        parts.append(f"celda {metadata['cell']}")
+    if metadata.get("section"):
+        parts.append(str(metadata["section"])[:60])
+    return " · ".join(parts)
 
 
 def transcript_sections(text: str, base_metadata: dict | None = None) -> list[SectionData]:

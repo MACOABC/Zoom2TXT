@@ -94,17 +94,32 @@ class StorageTests(unittest.TestCase):
 
     def test_chat_sessions_are_independent(self):
         store = StateStore(self.s)
-        first = store.get_or_create_chat_session("c1", title="Curso")
+        first = store.create_chat_session("c1", title="Curso")
         store.append_chat_message(first, "user", "hola", meta={"mode": "full"})
         second = store.create_chat_session("c1", title="Curso")
         self.assertNotEqual(first, second)
-        self.assertEqual(store.get_or_create_chat_session("c1"), second)
         sessions = store.list_chat_sessions("c1")
         self.assertEqual([s["id"] for s in sessions], [second, first])
         self.assertEqual(sessions[1]["first_question"], "hola")
         self.assertEqual(store.get_chat_messages(first)[0]["meta"], {"mode": "full"})
         store.delete_chat_session(second)
-        self.assertEqual(store.get_or_create_chat_session("c1"), first)
+        self.assertEqual([s["id"] for s in store.list_chat_sessions("c1")], [first])
+        self.assertEqual(store.list_chat_sessions("c2"), [])
+
+    def test_a_version_3_database_is_upgraded_with_a_backup(self):
+        store = StateStore(self.s)
+        store.put("job", "uno", name="Clase")
+        with closing(sqlite3.connect(store.path)) as db:
+            db.execute("ALTER TABLE knowledge_sources DROP COLUMN index_version")
+            db.execute("PRAGMA user_version=3")
+            db.commit()
+        upgraded = StateStore(self.s)
+        self.assertEqual(upgraded.get("job", "uno")["name"], "Clase")
+        with upgraded.connect() as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
+            columns = {r[1] for r in db.execute("PRAGMA table_info(knowledge_sources)")}
+        self.assertIn("index_version", columns)
+        self.assertTrue(store.path.with_name(f"state-backup-v3-antes-de-v{SCHEMA_VERSION}.sqlite3").exists())
 
     def test_activity_log_is_redacted_and_rotates(self):
         with patch.object(config, "DEBUG_DIR", self.root / "debug"):

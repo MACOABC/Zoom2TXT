@@ -6,7 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import test_hardening as base
 
-from zoom2txt.rag_engine import ingest_file
+from zoom2txt.knowledge import ingest_file
 from zoom2txt.storage import atomic_write
 
 KEY = "AIzaSyTestFakeKeyForUnitTest123456"  # gitleaks:allow (clave ficticia)

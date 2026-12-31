@@ -82,10 +82,12 @@ CATALOG: tuple[ModelInfo, ...] = (
 CATALOG_IDS: tuple[str, ...] = tuple(m.id for m in CATALOG)
 _BY_ID = {m.id: m for m in CATALOG}
 
-# Orden de preferencia por tipo de tarea en modo Automático.
+# Orden de preferencia por tipo de tarea en modo Automático. Lo que la app pide por su cuenta
+# («light») nunca gasta la cuota de los modelos capaces, que es de pocas decenas al día.
 _TASK_ORDER = {
     "chat": ("lite", "flash", "pro"),
     "deep": ("flash", "pro", "lite"),
+    "light": ("lite",),
 }
 # Familias que la API lista pero no sirven para texto→texto.
 _EXCLUDED = (
@@ -202,6 +204,7 @@ class ModelRouter:
         if discovered:
             ids = [m for m in CATALOG_IDS if m in discovered]
             ids += [m for m in discovered if m not in ids and "preview" not in m and "exp" not in m]
+            ids = ids or discovered  # una cuenta que solo tiene versiones preliminares
         else:
             ids = list(CATALOG_IDS)
         now = self.clock()
@@ -212,13 +215,9 @@ class ModelRouter:
     # ── Enrutado ──────────────────────────────────────────────────
     def chain(self, preferred: str | None = None, task: str = "chat") -> list[str]:
         """Lista ordenada de modelos a intentar para una solicitud."""
-        infos = self.available()
-        order = _TASK_ORDER.get(task, _TASK_ORDER["chat"])
-        ranked = sorted(
-            infos,
-            key=lambda info: (order.index(info.tier) if info.tier in order else 9, infos.index(info)),
-        )
-        chain = [info.id for info in ranked]
+        order = _TASK_ORDER[task]
+        infos = [info for info in self.available() if info.tier in order]
+        chain = [info.id for info in sorted(infos, key=lambda info: order.index(info.tier))]
         if preferred and preferred != AUTO_MODEL:
             chain = [preferred] + [m for m in chain if m != preferred]
         usable = [m for m in chain if self.is_usable(m)]
@@ -232,7 +231,7 @@ class ModelRouter:
             ) <= self.clock():
                 usable.insert(0, preferred)
                 blocked.remove(preferred)
-        return usable or blocked
+        return usable if usable or task == "light" else blocked
 
     def state(self, model_id: str) -> dict:
         return self.store.get("ai_model_state", model_id)
