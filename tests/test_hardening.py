@@ -208,7 +208,7 @@ VTT = b"WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nHola, clase de prueba.\n"
 class HardeningTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="case-", dir=_session.name)
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()  # sin nombres cortos como RUNNER~1
         self.s = config.Settings(
             zoom_user="test",
             videos_dir=self.root / "videos",

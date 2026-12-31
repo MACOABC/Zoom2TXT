@@ -23,6 +23,4 @@ htmlcov/
 .agents/
 selftest*/
 selftest*.json
-assets/runtime/*/deno
-assets/runtime/*/deno.exe
 docs/images/_capture-*/

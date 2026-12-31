@@ -181,4 +181,4 @@ Consulta [CONTRIBUTING.md](CONTRIBUTING.md) antes de proponer cambios y [SECURIT
 
 ## Licencia
 
-[MIT](LICENSE). Inter se distribuye bajo SIL Open Font License; los iconos Lucide conservan su licencia ISC/MIT en `assets/LICENSE.lucide.txt`; Deno conserva su licencia en `assets/runtime/`.
+[MIT](LICENSE). Inter se distribuye bajo SIL Open Font License; los iconos Lucide conservan su licencia ISC/MIT en `assets/LICENSE.lucide.txt`.
