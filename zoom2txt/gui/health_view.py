@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import platform
 import sys
@@ -39,7 +40,7 @@ class HealthWorker(QThread):
 
     def __init__(self, settings, parent=None):
         super().__init__(parent)
-        self._settings = settings
+        self._settings = copy.copy(settings)
 
     def run(self) -> None:
         self.loaded.emit(full_health(self._settings))

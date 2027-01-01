@@ -4,6 +4,7 @@ La cola de clases vive aparte, en ``queue_worker.py``."""
 
 from __future__ import annotations
 
+import copy
 import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -163,7 +164,7 @@ class MaintenanceWorker(QThread):
 
     def __init__(self, settings, parent=None):
         super().__init__(parent)
-        self._settings = settings
+        self._settings = copy.copy(settings)  # guardar Ajustes no lo cambia a mitad de camino
         self.cancel_event = threading.Event()
 
     def cancel(self):
@@ -380,7 +381,7 @@ class SyncWorker(_AssistantWorker):
 
     def __init__(self, settings: Settings, parent=None):
         super().__init__(parent)
-        self._settings = settings
+        self._settings = copy.copy(settings)
 
     def run(self) -> None:
         from zoom2txt.knowledge import sync_materials, sync_transcripts
@@ -405,7 +406,7 @@ class AddFilesWorker(_AssistantWorker):
 
     def __init__(self, settings: Settings, files: list[Path], course: tuple[str, str], parent=None):
         super().__init__(parent)
-        self._settings = settings
+        self._settings = copy.copy(settings)
         self._files = files
         self._course = course
 

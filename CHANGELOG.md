@@ -22,7 +22,9 @@
 - Los textos de varias líneas ya no salen cortados, y las ventanas angostas conservan lo importante.
 - En una laptop con el texto ampliado, «Guardar cambios» y otros botones quedaban detrás de la barra de tareas. Ahora cada ventana se ajusta a la pantalla y el asistente deja más espacio para leer.
 - Al abrir la app ya no aparece por un instante una ventanita suelta, y la barra de título sigue el tema claro u oscuro.
-- Cerrar mientras trabaja pregunta si sigue en segundo plano.
+- Cerrar mientras trabaja pregunta si sigue en segundo plano, y cancelar una búsqueda ya no pone a transcribir lo pendiente.
+- Una clase que falló se puede volver a añadir con la cola en marcha: antes repetía el mismo error sin intentarlo.
+- Los archivos que le sueltas al asistente mientras prepara tus fuentes esperan su turno en vez de perderse.
 
 ### Motor
 

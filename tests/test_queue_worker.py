@@ -205,6 +205,24 @@ class QueueWorkerTests(unittest.TestCase):
         self.assertEqual(done, [(3, 0)])
         self.assertFalse(worker.enqueue([class_item(4)]))
 
+    def test_a_class_added_again_after_failing_gets_another_try(self):
+        """Por ejemplo, un enlace al que se le corrigió la contraseña."""
+        link = {"job_key": "b" * 24, "name": "Enlace", "play_url": "https://zoom.us/rec/play/x"}
+        worker = QueueWorker([link | {"password": "mal escrita"}, self.items[0]], self.s)
+        finished, done = observe(worker.item_finished), observe(worker.all_done)
+
+        def effect(url, password, *args, **kwargs):
+            if password == "mal escrita":
+                raise RuntimeError("Contraseña incorrecta")
+            if not url:  # ya va por la segunda clase
+                worker.enqueue([link | {"password": "corregida"}])
+            return self.txt
+
+        with patch.object(queue_worker, "run_pipeline", side_effect=effect):
+            worker.run()
+        self.assertEqual([state for _, state, _ in finished], ["failed", "done", "done"])
+        self.assertEqual(done, [(2, 0)])
+
     def test_a_class_added_before_the_quota_ends_is_kept_too(self):
         worker = QueueWorker(self.items[:1], self.s)
         paused = observe(worker.quota_paused)

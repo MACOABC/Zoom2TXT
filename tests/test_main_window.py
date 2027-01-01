@@ -21,7 +21,9 @@ from zoom2txt.gui import main_window, style
 from zoom2txt.gui.chat import SourcePeekDialog
 from zoom2txt.gui.classes_view import COURSE, NAME
 from zoom2txt.gui.gemini_key import KeyGuideDialog
+from zoom2txt.gui.health_view import HealthWorker
 from zoom2txt.gui.history_dialog import HistoryDialog
+from zoom2txt.gui.library_view import LibraryLoader
 from zoom2txt.gui.login_webview import BlackboardLoginDialog
 from zoom2txt.gui.main_window import (
     COPY_RETRY_MINUTES,
@@ -37,6 +39,7 @@ from zoom2txt.gui.queue_worker import QueueWorker
 from zoom2txt.gui.settings_dialog import SettingsDialog
 from zoom2txt.gui.setup_wizard import SetupWizard
 from zoom2txt.gui.study_dialogs import FlashcardsDialog, QuizDialog
+from zoom2txt.gui.workers import AddFilesWorker, MaintenanceWorker, SyncWorker
 from zoom2txt.health import HealthResult
 from zoom2txt.local_media import media_item
 from zoom2txt.storage import StateStore
@@ -330,6 +333,16 @@ class QueueStartTests(unittest.TestCase):
             self.assertEqual(window.stack.index(), PAGE_HEALTH)
             self.assertFalse(window.queue.running())
 
+    def test_nothing_starts_once_the_app_is_closing(self):
+        with (
+            window_for(self.s) as window,
+            patch.object(main_window, "missing_setup", return_value=[]),
+            patch.object(main_window, "pipeline_blockers", return_value=[]),
+        ):
+            window._begin_closing()
+            self.assertFalse(window.start_items([class_item()]))
+            self.assertFalse(window.queue.running())
+
     def test_adding_to_a_running_queue_does_not_ask_again(self):
         with window_for(self.s) as window:
             window.queue.add([class_item(1)])
@@ -405,6 +418,46 @@ class WorkingTests(unittest.TestCase):
             self.assertFalse(dialog.call_args.kwargs["account_locked"])
             library.assert_called_once_with()
             queue.assert_called_once_with()
+
+    def test_nothing_starts_by_itself_while_settings_are_open(self):
+        """La cola trabajaría para una cuenta que se está cambiando."""
+        with (
+            window_for(self.s) as window,
+            patch.object(main_window, "SettingsDialog") as dialog,
+            patch.object(main_window, "MaintenanceWorker") as maintenance,
+            patch.object(main_window, "copies_pending", return_value=True),
+            patch("zoom2txt.health.pipeline_blockers", return_value=[]),
+            patch("zoom2txt.gui.queue_controller.missing_setup", return_value=[]),
+        ):
+            window.queue.add([class_item()])
+            window.queue._worker.finish(0, "pending", "Cuota")
+            window.queue._worker.all_done.emit(0, 0)
+            window.queue.schedule_resume(1.0)
+
+            def while_open():
+                self.assertFalse(window.queue.check_resume(now=2.0))
+                window.retry_copies()
+                maintenance.assert_not_called()
+
+            dialog.return_value.exec.side_effect = while_open
+            window.open_settings()
+            dialog.return_value.exec.assert_called_once()
+            window.retry_copies()
+            maintenance.assert_called_once()
+            window._maintenance = None
+            self.assertTrue(window.queue.check_resume(now=2.0))
+
+    def test_every_thread_keeps_its_own_settings(self):
+        for worker in (
+            MaintenanceWorker(self.s),
+            SyncWorker(self.s),
+            AddFilesWorker(self.s, [], ("", "")),
+            LibraryLoader(self.s),
+            HealthWorker(self.s),
+        ):
+            with self.subTest(worker=type(worker).__name__):
+                self.assertIsNot(worker._settings, self.s)
+                self.assertEqual(worker._settings, self.s)
 
     def test_a_real_queue_can_be_paused_from_the_window(self):
         with window_for(self.s) as window:

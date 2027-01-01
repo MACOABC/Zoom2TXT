@@ -4,6 +4,7 @@ Cada una se lee en el lector integrado o se lleva al asistente."""
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Callable
 from pathlib import Path
 
@@ -46,7 +47,7 @@ class LibraryLoader(QThread):
 
     def __init__(self, settings, parent=None):
         super().__init__(parent)
-        self._settings = settings
+        self._settings = copy.copy(settings)
 
     def run(self):
         try:

@@ -100,6 +100,28 @@ class QueueControllerTests(unittest.TestCase):
         self.assertIn(("skip", 1), worker.calls)
         self.assertEqual([entry.item for entry in self.queue.entries], [self.items[0], self.items[2]])
 
+    def test_what_was_removed_does_not_count_in_the_progress(self):
+        self.queue.add(self.items)
+        worker = self.queue._worker
+        worker.finish(0, "failed", "Sin audio")
+        worker.item_started.emit(1)
+        worker.stage.emit(3)
+        self.queue.discard(self.items[2]["job_key"])
+        self.assertEqual(self.queue.position(), (2, 2))
+        self.assertAlmostEqual(self.queue.batch_progress(), 1.95 / 2)
+        self.queue.add(self.items[:1])  # otro intento: ocupa el lugar del anterior
+        self.assertEqual(self.queue.position(), (1, 2))
+
+    def test_a_class_removed_at_the_last_moment_does_not_start(self):
+        self.queue.add(self.items[:1])
+        worker = self.queue._worker
+        worker.finish(0)
+        worker.accepting = False
+        self.queue.add(self.items[1:2])
+        self.queue.discard(self.items[1]["job_key"])
+        worker.all_done.emit(1, 0)
+        self.assertFalse(self.queue.running())
+
     def test_pausing_and_retrying_reach_the_running_batch(self):
         self.queue.add(self.items[:1])
         worker = self.queue._worker
@@ -234,6 +256,27 @@ class QueueControllerTests(unittest.TestCase):
         self.queue.pause()
         self.assertEqual(self.queue.resume_at, 0)
         self.assertFalse(self.queue.check_resume(now=2000))
+
+    def test_the_wait_ends_when_there_is_nothing_left_to_wait_for(self):
+        def remove_them():
+            for item in self.items[:2]:
+                self.queue.discard(item["job_key"])
+
+        def continue_by_hand():
+            self.queue.add(self.items[:2])
+
+        def prefer_a_click():
+            self.s.auto_resume_quota = False
+            self.queue.settings_changed()
+
+        for action in (remove_them, continue_by_hand, prefer_a_click):
+            with self.subTest(action=action.__name__):
+                self.queue = self.make_queue()
+                self.pause_for_quota(time.time() + 3600)
+                self.assertTrue(self.queue.resume_at)
+                action()
+                self.assertEqual(self.queue.resume_at, 0)
+                self.assertFalse(self.queue._timer.isActive())
 
     def test_the_wait_is_programmed_again_after_a_restart(self):
         until = time.time() + 3600

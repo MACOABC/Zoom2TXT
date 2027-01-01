@@ -85,9 +85,12 @@ def run(app) -> int:
     logs.write(f"── Zoom2TXT Gemini {__version__} en {platform.platform()}")
     prepare_data(settings, imported)
     apply_theme(app, settings.theme)
+    keep = _keep_for_later(app, files)
+    instance.activated.connect(keep)
     if not settings.wizard_done and credentials_status(settings):
         run_wizard(settings)
     window = MainWindow(settings)
+    instance.activated.disconnect(keep)
     instance.activated.connect(window.open_files)
     show(app, window)
     if files:
@@ -99,6 +102,18 @@ def run(app) -> int:
     code = app.exec()
     instance.release()
     return code
+
+
+def _keep_for_later(app, files: list[Path]):
+    """Lo que se abra con la app durante la bienvenida espera aquí a que exista la ventana."""
+
+    def receive(more: list[Path]) -> None:
+        files.extend(more)
+        if dialog := app.activeModalWidget():
+            dialog.raise_()
+            dialog.activateWindow()
+
+    return receive
 
 
 def show(app, window) -> None:

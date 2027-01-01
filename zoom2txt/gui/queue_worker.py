@@ -111,7 +111,7 @@ class QueueWorker(QThread):
 
     def _run_all(self) -> tuple[int, int]:
         seen: dict[str, _Outcome] = {}
-        held: list[dict] = []  # clases que esperan la cuota o el inicio de sesión
+        held: dict[str, dict] = {}  # clases que esperan la cuota o el inicio de sesión
         stop = ""  # por qué ya no se empiezan más clases
         while (entry := self._take()) is not None:
             index, item = entry
@@ -119,20 +119,21 @@ class QueueWorker(QThread):
             if index in self._skipped:
                 self.item_finished.emit(index, "pending", "")
                 continue
-            if key not in seen:
+            # Una que falló y se volvió a añadir se intenta otra vez: quizá ya está corregida.
+            if key not in seen or seen[key].state != "done":
                 if self._must_skip(stop, key):
                     seen[key] = _Outcome("pending")
                 else:
                     seen[key] = self._attempt(index, item)
                     stop = seen[key].stop or stop
                 if seen[key].state == "pending" and stop in ("quota", "login"):
-                    held.append(item)
+                    held[key] = item
             self.item_finished.emit(index, seen[key].state, seen[key].text)
         if held and not self.cancel_event.is_set():
             if stop == "quota":
-                self.quota_paused.emit(held, self._quota_resume_at())
+                self.quota_paused.emit(list(held.values()), self._quota_resume_at())
             else:
-                self.login_needed.emit(held)
+                self.login_needed.emit(list(held.values()))
         states = [outcome.state for outcome in seen.values()]
         return states.count("done"), states.count("failed")
 

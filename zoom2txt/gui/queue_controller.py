@@ -27,7 +27,7 @@ STEP_SHARE = (0.35, 0.10, 0.50, 0.05)  # parte aproximada del tiempo de una clas
 RESUME_CHECK_MS = 30_000
 
 
-@dataclass
+@dataclass(eq=False)  # dos intentos de la misma clase son entradas distintas
 class Entry:
     """Una clase de la cola. ``state``: queued, running, done, failed o paused."""
 
@@ -91,6 +91,7 @@ class QueueController(QObject):
         self.waiting: tuple[int, str] | None = None  # (segundos, motivo) de un reintento
         self.pausing = False
         self.resume_at = 0.0  # hora en que se retoma sola; 0 si no está programado
+        self.on_hold = False  # con Ajustes abierto no empieza nada por su cuenta
         self._timer = QTimer(self)
         self._timer.setInterval(RESUME_CHECK_MS)
         self._timer.timeout.connect(self.check_resume)
@@ -111,20 +112,25 @@ class QueueController(QObject):
         """Lo que quedó sin terminar y se puede continuar o reintentar."""
         return [entry.item for entry in self.entries if entry.state in ("paused", "failed")]
 
+    def _counted(self) -> list[Entry]:
+        """La tanda sin las clases que se quitaron ni los intentos ya repetidos."""
+        return [entry for entry in self._batch if entry in self.entries]
+
     def position(self) -> tuple[int, int]:
         """(número de la clase en curso, total de la tanda)."""
-        number = self._batch.index(self.current) + 1 if self.current in self._batch else 0
-        return number, len(self._batch)
+        batch = self._counted()
+        return batch.index(self.current) + 1 if self.current in batch else 0, len(batch)
 
     def batch_progress(self) -> float:
         """Avance de toda la tanda, de 0 a 1."""
-        if not self._batch:
+        batch = self._counted()
+        if not batch:
             return 0.0
-        done = float(sum(entry.state not in ("queued", "running") for entry in self._batch))
+        done = float(sum(entry.state not in ("queued", "running") for entry in batch))
         if self.current is not None:
             done += sum(STEP_SHARE[: self.step])
             done += STEP_SHARE[self.step] * max(0.0, self.fraction)
-        return done / len(self._batch)
+        return done / len(batch)
 
     # ── Órdenes ───────────────────────────────────────────────────
     def add(self, items: list[dict]) -> int:
@@ -163,6 +169,7 @@ class QueueController(QObject):
         return placed
 
     def _start(self, items: list[dict]) -> None:
+        self.cancel_resume()
         self.entries = [entry for entry in self.entries if entry.state in ("paused", "failed")]
         self._batch = self._place(items)
         self.pausing = False
@@ -200,9 +207,13 @@ class QueueController(QObject):
         entry = self.find(key)
         if entry is None or entry.state == "running":
             return
-        if entry.state == "queued" and self._worker is not None:
+        if entry.item in self._late:
+            self._late.remove(entry.item)
+        elif entry.state == "queued" and self._worker is not None:
             self._worker.skip(self._batch.index(entry))
         self.entries.remove(entry)
+        if not any(other.state == "paused" for other in self.entries):
+            self.cancel_resume()
         self._save()
         self.entry_changed.emit(key)
         self.changed.emit()
@@ -290,7 +301,7 @@ class QueueController(QObject):
     def check_resume(self, now: float | None = None) -> bool:
         """Retoma la cola si ya hay cuota. Devuelve True si la arrancó."""
         now = time.time() if now is None else float(now)
-        if not self.resume_at or now < self.resume_at or self.running():
+        if not self.resume_at or now < self.resume_at or self.running() or self.on_hold:
             return False
         store = StateStore(self._settings)
         use_fallback = bool(self._settings.transcribe_fallback)
@@ -332,6 +343,8 @@ class QueueController(QObject):
 
     def settings_changed(self) -> None:
         """Con otra cuenta de Blackboard, muestra la cola de esa cuenta."""
+        if not self._settings.auto_resume_quota:
+            self.cancel_resume()
         if not self.running() and StateStore(self._settings).namespace != self._namespace:
             self.cancel_resume()
             self.restore()

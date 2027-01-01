@@ -538,13 +538,14 @@ class ClassesView(QWidget):
         self.scan_btn.setText("Buscar clases nuevas")
         self.course_combo.setEnabled(True)
         self.busy_changed.emit("")
-        if self._login_pending and not self._scan.cancel_event.is_set():
+        cancelled = self._scan.cancel_event.is_set()
+        if self._login_pending and not cancelled:
             self.status.setText("Conecta Blackboard para buscar tus clases.")
             if connect_blackboard(self.window(), self._settings, self.log.emit):
                 self.scan(transcribe=self._transcribe_after)
             return
         self.reload()
-        if self._transcribe_after and self.selected():
+        if self._transcribe_after and not cancelled and self.selected():
             self.start_requested.emit(self.selected())
 
     def _show_status(self) -> None:

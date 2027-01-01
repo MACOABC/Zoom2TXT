@@ -165,9 +165,10 @@ class GeminiGateway:
                 try:
                     text, response = request.run(on_chunk, left, cancel)
                 except InterruptedError:
-                    if not request.pieces:
+                    written = "".join(request.pieces).strip()
+                    if not written:
                         raise
-                    return Generation("".join(request.pieces).strip(), model, stopped=True)
+                    return Generation(written, model, stopped=True)
                 except Exception as exc:  # noqa: BLE001 — se clasifica y se decide
                     info = classify_error(exc)
                     if request.pieces and on_reset is not None:

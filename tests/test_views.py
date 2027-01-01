@@ -576,6 +576,14 @@ class ClassesTests(ViewTestCase):
         scan.end()
         self.assertTrue(view.scan_btn.isEnabled())
 
+    def test_a_cancelled_search_does_not_start_transcribing(self):
+        view = self.classes([class_item()])
+        started = observe(view.start_requested)
+        scan = self.scan(view, transcribe=True)
+        view.scan_btn.click()
+        scan.end()
+        self.assertEqual(started, [])
+
 
 class ManualTests(ViewTestCase):
     def manual(self, accept=True):

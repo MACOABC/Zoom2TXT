@@ -129,6 +129,24 @@ class StartupTests(unittest.TestCase):
         with self.opened(audio, note) as open_app:
             self.assertEqual(open_app(use), 0)
 
+    def test_a_file_opened_during_the_setup_is_not_lost(self):
+        self.s.wizard_done = False
+        self.s.save()
+        audio = self.root / "Mi clase.mp3"
+        audio.write_bytes(b"audio sintetico")
+
+        def open_another_copy():
+            base.APP.findChildren(SingleInstance)[-1].activated.emit([audio])
+
+        wizard = Mock()
+        wizard.return_value.exec.side_effect = open_another_copy
+
+        def use(window):
+            self.assertEqual([file.path for file in window.manual._files], [audio])
+
+        with self.opened(wizard=wizard) as open_app:
+            self.assertEqual(open_app(use), 0)
+
     def test_only_a_key_that_was_imported_is_announced(self):
         self.s.save()
         for status, mentioned in (("importada", True), ("conservada", False), (None, False)):

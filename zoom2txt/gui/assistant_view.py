@@ -151,6 +151,7 @@ class AssistantView(QWidget):
         self._session_id: int | None = None
         self._session_choice: dict[Scope, int | None] = {}
         self._question: _Question | None = None
+        self._waiting_files: list[tuple[list[Path], tuple[str, str]]] = []
         self._auto_hidden = False  # las fuentes se ocultaron solas por falta de ancho
         self._indexing_since = 0.0
         self._wait_seconds = 0
@@ -520,11 +521,15 @@ class AssistantView(QWidget):
 
     def add_files(self, paths: list[Path], course: tuple[str, str] | None = None) -> None:
         """Incorpora estos archivos al curso abierto; se leen desde donde están."""
-        if not paths or self._indexing():
+        if not paths:
             return
         if course is None:
             opened, every = self.scope()
             course = NO_COURSE if every else (opened, self.course_name())
+        if self._indexing():
+            self._waiting_files.append((paths, course))
+            self._set_status("Los leo en cuanto termine de preparar tus fuentes…")
+            return
         self._set_status(f"Leyendo {plural(len(paths), 'archivo', 'archivos')}…")
         self.files_worker = AddFilesWorker(self.settings, paths, course, self)
         self.files_worker.done.connect(self._on_files_added)
@@ -546,14 +551,19 @@ class AssistantView(QWidget):
         worker.failed.connect(
             lambda error: self._set_status(f"No se pudieron leer tus archivos: {error}")
         )
-        worker.finished.connect(self.progress_bar.hide)
+        worker.finished.connect(self._on_indexing_finished)
         worker.start()
+
+    def _on_indexing_finished(self) -> None:
+        self.progress_bar.hide()
+        if self._waiting_files:
+            self.add_files(*self._waiting_files.pop(0))
 
     def _on_indexing_progress(self, current: int, total: int, _name: str) -> None:
         self.progress_bar.setRange(0, total)
         self.progress_bar.setValue(current)
         # La primera lectura de un ciclo entero tarda minutos: avisa solo si se nota.
-        if time.monotonic() - self._indexing_since > 2.5:
+        if time.monotonic() - self._indexing_since > 2.5 and not self._waiting_files:
             self._set_status(f"Preparando tus fuentes para el asistente… {current} de {total}")
 
     def _after_indexing(self) -> None:
@@ -761,7 +771,13 @@ class AssistantView(QWidget):
         self.ask_worker.cancelled.connect(self._give_question_back)
         self.ask_worker.start()
 
+    def _is_late(self) -> bool:
+        """¿Este aviso es de una respuesta que ya se detuvo? Google tarda en cortar el envío."""
+        return self._question is None or self.sender() is not self.ask_worker
+
     def _on_chunk(self, piece: str) -> None:
+        if self._is_late():
+            return
         if not self._question.text:
             self.busy_label.setText("Escribiendo la respuesta…")
         self._question.text += piece
@@ -769,6 +785,8 @@ class AssistantView(QWidget):
             self._stream_timer.start()
 
     def _on_reset(self) -> None:
+        if self._is_late():
+            return
         self._question.text = ""
         self._question.reply.stream("")
         self.busy_label.setText("Cambiando de modelo…")
@@ -977,6 +995,7 @@ class AssistantView(QWidget):
 
     def stop(self) -> None:
         self._countdown_timer.stop()
+        self._waiting_files.clear()
         for worker in self._workers():
             worker.cancel()
 

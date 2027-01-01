@@ -188,6 +188,52 @@ class ConversationTests(PageTestCase):
         self.assertFalse(view.composer.send_btn.isHidden())
         self.assertTrue(view.new_chat_btn.isEnabled())
 
+    def test_stopping_before_any_word_gives_the_question_back(self):
+        hold = threading.Event()
+        self.addCleanup(hold.set)
+        started = threading.Event()
+
+        def stream(**_):
+            yield NS(text="\n")
+            started.set()
+            hold.wait(10)
+            yield NS(text="tarde")
+
+        self.client.models.generate_content_stream.side_effect = stream
+        view = self.page()
+        view.composer.set_text("¿Qué es una derivada?")
+        view.composer.send_btn.click()
+        self.assertTrue(wait_until(started.is_set))
+        view.composer.stop_btn.click()
+        self.finish(view)
+        self.assertEqual(view.composer.text(), "¿Qué es una derivada?")
+        self.assertEqual(view.messages(), [])
+
+    def test_a_late_piece_of_a_stopped_answer_is_ignored(self):
+        view = self.page()
+        self.ask(view, "¿Qué es una derivada?")
+        stopped = view.ask_worker
+        with patch("sys.excepthook") as error:
+            stopped.chunk_received.emit("tarde")
+            stopped.reset.emit()
+        error.assert_not_called()
+
+        hold = threading.Event()
+        self.addCleanup(hold.set)
+
+        def stream(**_):
+            yield NS(text="Una integral suma.")
+            hold.wait(10)
+
+        self.client.models.generate_content_stream.side_effect = stream
+        view.composer.set_text("¿Y una integral?")
+        view.composer.send_btn.click()
+        self.assertTrue(wait_until(lambda: view._question and view._question.text))
+        stopped.chunk_received.emit("tarde")
+        self.assertEqual(view._question.text, "Una integral suma.")
+        hold.set()
+        self.finish(view)
+
     def test_a_failure_gives_the_question_back(self):
         self.source("Calculo_Semana01", CLASS)
         view = self.page()
@@ -404,6 +450,20 @@ class SourceTests(PageTestCase):
         restore.trigger()
         self.assertTrue(wait_until(lambda: not view.busy()))
         self.assertEqual(len(view.store.list_knowledge_sources(all_courses=True)), 2)
+
+    def test_files_added_while_it_reads_wait_their_turn(self):
+        view = self.page()
+        note = self.root / "apuntes.txt"
+        note.write_text("La integral es el área bajo la curva.", encoding="utf-8")
+        hold = threading.Event()
+        self.addCleanup(hold.set)
+        with patch("zoom2txt.knowledge.sync_transcripts", side_effect=lambda *_: hold.wait(10) * 0):
+            view.sync()
+            view.add_files([note])
+            self.assertIn("en cuanto termine", view.status.text())
+            hold.set()
+            self.assertTrue(wait_until(lambda: "sumó 1 archivo" in view.status.text()))
+        self.assertTrue(wait_until(lambda: not view.busy()))
 
     def test_new_classes_appear_by_themselves(self):
         self.source("Calculo_Semana01", CLASS, "calc", "Cálculo I")

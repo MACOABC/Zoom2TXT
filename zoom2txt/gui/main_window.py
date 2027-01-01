@@ -422,7 +422,7 @@ class MainWindow(QMainWindow):
     # ── Cola ──────────────────────────────────────────────────────
     def start_items(self, items: list[dict]) -> bool:
         """Pone estas clases en la cola. Devuelve False si antes hay que resolver algo."""
-        if not self.queue.running() and not self._ready_for(items):
+        if self._closing or (not self.queue.running() and not self._ready_for(items)):
             return False
         self.queue.add(items)
         return True
@@ -513,6 +513,9 @@ class MainWindow(QMainWindow):
         """Termina en segundo plano las copias a Drive y a NotebookLM que quedaron pendientes."""
         if self._closing or (self._maintenance is not None and self._maintenance.isRunning()):
             return
+        if self.queue.on_hold:
+            self._copy_timer.start(60_000)
+            return
         if self.queue.running() or not copies_pending(self.settings, StateStore(self.settings)):
             return  # al terminar la cola se vuelve a comprobar
         self._maintenance = MaintenanceWorker(self.settings, self)
@@ -528,9 +531,14 @@ class MainWindow(QMainWindow):
 
     # ── Ajustes e historial ───────────────────────────────────────
     def open_settings(self, section: str = "accounts", notice: str = "") -> None:
-        SettingsDialog(
+        dialog = SettingsDialog(
             self.settings, self, section=section, notice=notice, account_locked=self._busy()
-        ).exec()
+        )
+        self.queue.on_hold = True  # nada empieza por su cuenta con la cuenta a medio cambiar
+        try:
+            dialog.exec()
+        finally:
+            self.queue.on_hold = False
         if self.settings.theme != style.current_mode:
             self._apply_theme()
         self._apply_settings()  # también al cancelar: restaurar un respaldo surte efecto al momento
