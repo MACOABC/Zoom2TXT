@@ -11,6 +11,7 @@ import test_hardening as base
 from zoom2txt.blackboard import client as bc
 from zoom2txt.blackboard.materials import document_files, material_url
 from zoom2txt.gui import workers
+from zoom2txt.gui.workers import _material_path
 from zoom2txt.storage import StateStore, atomic_write, digest
 
 BASE = "https://campus.example.invalid"
@@ -183,6 +184,20 @@ class MaterialDocumentTests(unittest.TestCase):
             self.assertEqual(len(files), 1)
             self.assertEqual(files[0].download_url, "")
             self.assertTrue(client.session.get.call_args.args[0].endswith("/attachments"))
+
+    def test_a_very_long_name_keeps_its_extension(self):
+        name = "Lectura obligatoria de la semana tres sobre redes de computadoras " * 2 + ".pdf"
+        client = self.materials_client([item(handler="resource/x-bb-file", title="L", body="")])
+        client.session.get.return_value = Mock(
+            status_code=200, json=lambda: {"results": [{"id": "a", "fileName": name}]}
+        )
+        (file,) = client.list_course_materials("c", "Course")
+        self.assertRegex(file.filename, r"^Lectura obligatoria .{20,70}\.pdf$")
+        root = self.root.resolve()
+        folder = root / ("c" * (195 - len(str(root))))  # Windows solo admite 260 en total
+        path = _material_path(folder, f"Semana 3/{file.filename}")
+        self.assertEqual(path.suffix, ".pdf")
+        self.assertLess(len(str(path)), 240)
 
     def test_partial_resource_failure_preserves_other_files(self):
         client = self.materials_client([item("broken"), item("good", body=bbml())])

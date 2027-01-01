@@ -12,7 +12,7 @@
 - **El asistente cita la frase exacta** y la muestra resaltada en su clase. Entiende «semanas 10 y 11» o «la última clase», se puede detener y acepta tus propios documentos.
 - **Encuentra mejor.** El texto correcto sale primero el 83 % de las veces (antes, 57 %).
 - **La cola se recupera sola** de un corte de Internet, de un Google saturado y de la cuota agotada.
-- **Transcribe tus propios archivos:** arrastra un audio o un video a Manual.
+- **Transcribe tus propios archivos:** arrastra un audio o un video a Manual. Solo hace falta la clave de Gemini, no una cuenta de Blackboard.
 - **Entrar a Blackboard es más simple.** La contraseña se envía una sola vez, solo al formulario de tu campus, y la app avisa si fue rechazada.
 - **Todo en español.** Los botones «Yes» y «No» y el menú del clic derecho seguían en inglés.
 
@@ -33,6 +33,9 @@
 - El enlace de una grabación que venció se renueva desde Blackboard, y una descarga en pausa sigue sin volver a entrar.
 - Al pausar se cierra también el descargador de respaldo; antes podía seguir bajando por detrás.
 - Corregir un TXT lo vuelve la versión buena: es la que se copia y la que lee el asistente.
+- Si borras el TXT de una clase para transcribirla otra vez, la lista dice «Falta su TXT» y ya no «TXT listo».
+- Un material con un nombre muy largo conserva su extensión, así que se puede abrir y consultar.
+- Un curso que nunca usó Zoom ya no aparece como «No se pudo revisar».
 
 ### Privacidad y seguridad
 
@@ -42,7 +45,7 @@
 - Si dos personas usan la app en la misma PC, la Biblioteca muestra a cada una solo sus clases.
 - Lo que borras de tu carpeta de transcripciones o de material también sale del asistente y de la agenda.
 - Los enlaces de una respuesta muestran a qué sitio llevan, y el modelo recibe los documentos como material para leer, no como órdenes.
-- Restaurar un respaldo suma a lo que hay: nunca hace retroceder una clase terminada.
+- Restaurar un respaldo suma a lo que hay: nunca hace retroceder una clase terminada ni deshace una decisión más reciente.
 
 ### Por dentro
 

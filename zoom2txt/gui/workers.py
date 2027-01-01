@@ -95,9 +95,10 @@ class ScanWorker(QThread):
         try:
             content_id = client.find_zoom_content(course_id)
             if not content_id:
-                ledger.course_error(course_id, name, "Módulo Zoom no disponible")
                 if any(row.get("course_id") == course_id for row in ledger.store.list("catalog")):
+                    ledger.course_error(course_id, name, "Módulo Zoom no disponible")
                     return f"{name}: su módulo de Zoom ya no aparece"
+                ledger.remember_course(course_id, name, [])
                 self.log.emit(f"[i] {name}: no usa Zoom en Blackboard.")
                 return ""
             portal = client.open_zoom_portal(course_id, content_id)
@@ -277,7 +278,8 @@ def _material_path(folder: Path, rel_path: str) -> Path:
 
     dest = folder / rel_path
     if len(str(dest.resolve())) > 235:
-        dest = folder / (safe_name(dest.stem, 60) + dest.suffix)
+        room = 235 - len(str(folder.resolve())) - len(dest.suffix)
+        dest = folder / (safe_name(dest.stem, max(20, min(60, room))) + dest.suffix)
     if not dest.resolve().is_relative_to(folder.resolve()):
         raise ValueError("Ruta de material fuera de la carpeta permitida.")
     return dest

@@ -309,14 +309,17 @@ class WeeksTests(ViewTestCase):
 
 class HistoryTests(ViewTestCase):
     def test_every_stored_state_has_a_plain_name(self):
+        txt = str(self.finished_class(1)[1])
         for job, text, tone in (
             ({}, "Por transcribir", "neutral"),
             ({"status": "downloaded"}, "Video en esta PC", "info"),
             ({"status": "transcribing"}, "Transcripción a medias", "info"),
             ({"status": "transcribing", "paused": True}, "En pausa", "warning"),
             ({"status": "downloading", "error": "403"}, "Por resolver", "error"),
-            ({"status": "sync_pending", "error": "x"}, "Copia pendiente", "warning"),
-            ({"status": "done", "paused": True}, "TXT listo", "success"),
+            ({"status": "sync_pending", "error": "x", "txt": txt}, "Copia pendiente", "warning"),
+            ({"status": "done", "paused": True, "txt": txt}, "TXT listo", "success"),
+            ({"status": "done", "txt": "borrado.txt"}, "Falta su TXT", "warning"),
+            ({"status": "done", "txt": "borrado.txt", "error": "x"}, "Por resolver", "error"),
             ({"status": "waiting_captions"}, "Por transcribir", "neutral"),  # de otra edición
         ):
             with self.subTest(job=job):

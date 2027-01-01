@@ -110,12 +110,9 @@ class HistoryDialog(QDialog):
         self._omitted = [row for row in self._registry.records() if row.get("status") in OMITTED]
         self.jobs.setRowCount(len(self._jobs))
         for index, job in enumerate(self._jobs):
-            text, tone = job_status(job)
-            if tone == "success" and not file_ok(job.get("txt")):
-                text, tone = "Falta su TXT", "warning"
             cells = (
                 self._name(job),
-                widgets.status_item(text, tone),
+                widgets.status_item(*job_status(job)),
                 _date(job),
                 QTableWidgetItem(_problem(job)),
             )
@@ -148,7 +145,7 @@ class HistoryDialog(QDialog):
         return [
             job
             for job in self._selected(self.jobs, self._jobs)
-            if job_status(job)[1] != "success" or not file_ok(job.get("txt"))
+            if job_status(job)[1] != "success"
         ]
 
     def _update_buttons(self) -> None:

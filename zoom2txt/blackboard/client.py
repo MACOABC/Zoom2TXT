@@ -98,6 +98,14 @@ def _safe_segment(name: str) -> str:
     return safe_name(name, 80)
 
 
+def _safe_filename(name: str) -> str:
+    """Recorta un nombre largo sin quitarle la extensión: sin ella no se sabría qué archivo es."""
+    suffix = Path(name.strip()).suffix
+    if len(name) <= 80 or not re.fullmatch(r"\.[A-Za-z0-9]{1,10}", suffix):
+        return _safe_segment(name)
+    return safe_name(name.strip().removesuffix(suffix), 80 - len(suffix)) + suffix
+
+
 @dataclass
 class Recording:
     course_id: str
@@ -1227,7 +1235,7 @@ class BlackboardClient:
                 if str(att["id"]) in seen_attachments:
                     continue
                 seen_attachments.add(str(att["id"]))
-                fname = _safe_segment(str(att.get("fileName", "archivo")))
+                fname = _safe_filename(str(att.get("fileName", "archivo")))
                 stable = (
                     __import__("hashlib")
                     .sha256(f"{it['id']}:{att.get('id')}".encode())

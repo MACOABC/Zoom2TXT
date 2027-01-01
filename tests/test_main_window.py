@@ -38,9 +38,10 @@ from zoom2txt.gui.settings_dialog import SettingsDialog
 from zoom2txt.gui.setup_wizard import SetupWizard
 from zoom2txt.gui.study_dialogs import FlashcardsDialog, QuizDialog
 from zoom2txt.health import HealthResult
+from zoom2txt.local_media import media_item
 from zoom2txt.storage import StateStore
 from zoom2txt.transcription import quota
-from zoom2txt.work_items import item_from_job
+from zoom2txt.work_items import item_from_job, missing_setup
 
 
 class LocalCompletionTests(unittest.TestCase):
@@ -299,6 +300,22 @@ class QueueStartTests(unittest.TestCase):
                     self.assertEqual(window.start_items([class_item()]), started)
                 opened.assert_called_once()
                 self.assertEqual(window.queue.running(), started)
+
+    def test_own_recordings_only_need_the_key(self):
+        """Sin campus, la app pedía una cuenta de Blackboard para transcribir un audio propio."""
+        audio = self.root / "Entrevista.m4a"
+        audio.write_bytes(b"audio sintetico")
+        config.save_gemini_api_key("clave-ficticia-suficiente-1")  # gitleaks:allow
+        self.s.blackboard_url = ""
+        with (
+            window_for(self.s) as window,
+            patch.object(window, "open_settings") as asked,
+            patch.object(main_window, "pipeline_blockers", return_value=[]),
+        ):
+            self.assertTrue(window.start_items([media_item(audio)]))
+            asked.assert_not_called()
+            window.queue.entries[0].state = "done"
+        self.assertEqual(missing_setup(self.s, [media_item(audio), class_item()]), ["blackboard"])
 
     def test_a_blocker_is_explained_and_nothing_starts(self):
         blocker = HealthResult("disk", "Espacio en disco", "error", "Solo quedan 0.5 GB libres", "")

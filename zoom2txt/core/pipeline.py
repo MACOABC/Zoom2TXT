@@ -50,6 +50,7 @@ from zoom2txt.transcription.quota import (
     quota_resume_time,
 )
 from zoom2txt.transcription.vocabulary import course_vocabulary
+from zoom2txt.work_items import WITH_TEXT
 from zoom2txt.workflow import LOCAL_ZONE
 
 Log = Callable[[str], None]
@@ -208,12 +209,10 @@ def _open_class(settings, key, title, log, on_stage, cancel) -> _Class:
     name = row.get("name") or safe_name(title, 105) + (
         "" if title.endswith(key[:8]) else "_" + key[:8]
     )
-    fields: dict = {
-        "name": name,
-        "display_name": title,
-        "status": row.get("status", "pending"),
-        "paused": False,
-    }
+    status = row.get("status", "pending")
+    if status in WITH_TEXT and not file_ok(row.get("txt")):
+        status = "pending"  # borraste su TXT para transcribirla otra vez
+    fields: dict = {"name": name, "display_name": title, "status": status, "paused": False}
     course_id = str(row.get("course_id") or store.get("catalog", key).get("course_id") or "")
     if course_id.strip() and not row.get("course_id"):
         fields["course_id"] = course_id.strip()

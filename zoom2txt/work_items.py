@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 
 from zoom2txt.config import credentials_status
+from zoom2txt.storage import file_ok
 from zoom2txt.workflow import WorkLedger
 
 _SETUP = {"blackboard": "tu cuenta de Blackboard", "gemini": "tu clave de Gemini"}
@@ -18,7 +19,7 @@ def setup_notice(missing: list[str]) -> str:
 def missing_setup(settings, items: Iterable[dict]) -> list[str]:
     """Qué falta configurar para transcribir estas entradas. Un archivo propio o un enlace no
     pasan por Blackboard."""
-    from_campus = any(item.get("meeting_id") for item in items)
+    from_campus = any(item.get("meeting_id") and item.get("source") != "local" for item in items)
     return [name for name in credentials_status(settings) if name != "blackboard" or from_campus]
 
 
@@ -59,6 +60,8 @@ def item_from_job(job: dict) -> dict:
     }
 
 
+WITH_TEXT = ("done", "transcribed", "sync_pending")  # estados de una clase que ya tiene su TXT
+
 # (texto, tono) de cada estado guardado; el tono es un color del tema.
 _STATUS = {
     "done": ("TXT listo", "success"),
@@ -74,10 +77,11 @@ _STATUS = {
 def job_status(job: dict) -> tuple[str, str]:
     """Cómo se muestra un trabajo guardado: (texto, tono)."""
     status = job.get("status")
-    if status in ("done", "transcribed", "sync_pending"):
+    lost = status in WITH_TEXT and not file_ok(job.get("txt"))  # borraste o moviste su archivo
+    if status in WITH_TEXT and not lost:
         return _STATUS[status]
     if job.get("error"):
         return "Por resolver", "error"
     if job.get("paused"):
         return "En pausa", "warning"
-    return _STATUS.get(status, ("Por transcribir", "neutral"))
+    return ("Falta su TXT", "warning") if lost else _STATUS.get(status, ("Por transcribir", "neutral"))

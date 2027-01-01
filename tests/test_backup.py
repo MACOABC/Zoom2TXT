@@ -11,6 +11,7 @@ from unittest.mock import patch
 import test_hardening as base
 
 from zoom2txt import backup, config
+from zoom2txt.blackboard.registry import Registry, recording_key
 from zoom2txt.storage import StateStore, atomic_write
 
 
@@ -100,6 +101,23 @@ class RestoreTests(unittest.TestCase):
         self.assertEqual(store.get("job", "vieja")["status"], "done")
         self.assertEqual(store.get("job", "pendiente")["status"], "uploaded")
         self.assertEqual(store.get("catalog", "vieja")["name"], "Nombre nuevo")
+
+    def test_an_old_backup_does_not_undo_what_was_decided_later(self):
+        store, registry = StateStore(self.s), Registry(self.s)
+        store.put("job", "copia", status="done", txt="vieja.txt", txt_hash="a", sync_local=True)
+        for meeting in ("recuperada", "omitida"):
+            registry.mark_skipped("c", meeting, "Omitida")
+        registry.restore(recording_key("c", "omitida"))
+        archive = backup.export_history(self.s, self.root / "respaldo.zip")
+
+        store.put("job", "copia", status="sync_pending", txt="nueva.txt", sync_local=False)
+        registry.restore(recording_key("c", "recuperada"))
+        registry.mark_skipped("c", "omitida", "Omitida")
+        backup.restore_history(self.s, archive)
+        job = store.get("job", "copia")  # su copia a la nube sigue pendiente
+        self.assertEqual((job["status"], job["txt"]), ("sync_pending", "nueva.txt"))
+        states = [store.get("recording", recording_key("c", m))["status"] for m in ("recuperada", "omitida")]
+        self.assertEqual(states, ["pending", "omitted"])
 
     def test_finished_work_from_another_computer_is_brought_in(self):
         store = StateStore(self.s)

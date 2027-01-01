@@ -143,6 +143,7 @@ class ScanTests(unittest.TestCase):
     def test_a_course_without_zoom_is_not_a_problem_unless_it_had_classes(self):
         self.scan(without_zoom=["primero"])
         self.assertEqual(self.events["done"], [([],)])
+        self.assertFalse(WorkLedger(self.s).overview()["partial"])  # Inicio no dice que algo falló
         self.scan()
         self.scan(without_zoom=["primero"])
         ((problems,),) = self.events["done"]

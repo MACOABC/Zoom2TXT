@@ -15,6 +15,7 @@ from pathlib import Path
 from zoom2txt import APP_NAME, __version__
 from zoom2txt.security import redact
 from zoom2txt.storage import StateStore
+from zoom2txt.work_items import WITH_TEXT
 
 FORMAT_VERSION = 1
 _ALLOWED = {"manifest.json", "state.sqlite3"}
@@ -354,19 +355,17 @@ def _inspect(source: Path) -> tuple[dict, bytes]:
     return manifest, database
 
 
-# Lo terminado nunca retrocede, aunque la otra copia sea más reciente.
-_FINISHED = {"done": 2, "omitted": 1}
-
-
 def _merge_records(local: dict, local_updated: float, incoming: dict, updated: float) -> dict | None:
-    """Combina un registro local con el del respaldo; None si el local ya es el mejor."""
-    ours = _FINISHED.get(str(local.get("status")), 0)
-    theirs = _FINISHED.get(str(incoming.get("status")), 0)
-    if theirs < ours or (theirs == ours and updated <= local_updated):
+    """Combina un registro local con el del respaldo; None si el local ya es el mejor.
+
+    Una clase con su TXT nunca retrocede, aunque la otra copia sea más reciente. En lo demás, como
+    omitir una clase o recuperarla, vale lo último que decidió el estudiante."""
+    ours, theirs = (row.get("status") in WITH_TEXT for row in (local, incoming))
+    if (ours and not theirs) or (ours == theirs and updated <= local_updated):
         return None
     # El respaldo no lleva enlaces ni otros campos privados: se conservan los locales.
     merged = {**local, **incoming}
-    if theirs > ours and "error" in merged:
+    if theirs and not ours and "error" in merged:
         merged["error"] = ""
     return merged
 

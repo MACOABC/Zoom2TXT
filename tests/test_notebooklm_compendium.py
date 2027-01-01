@@ -167,6 +167,19 @@ class NotebookLMTests(unittest.TestCase):
         self.assertEqual(names["_1200_1"].name, "NotebookLM_Curso X _1200_1.txt")
         self.assertIn("ciclo anterior", names["_900_1"].read_text(encoding="utf-8"))
 
+    def test_a_course_keeps_its_file_even_if_an_older_one_appears(self):
+        from zoom2txt.notebooklm_bridge import update_course_compendium
+
+        self.s.notebooklm_compendium = True
+        self.s.drive_dir = str(self.root)
+        store = StateStore(self.s)
+        for course, text in (("_1200_1", "este ciclo"), ("_900_1", "hace dos ciclos")):
+            store.put("course", course, name=COURSE)
+            self.add_job(store, course, "Clase", text, course=course)
+            update_course_compendium(self.s, store, course, lambda _: None)
+        first = self.root / "NotebookLM" / "NotebookLM_Curso X.txt"
+        self.assertIn("este ciclo", first.read_text(encoding="utf-8"))
+
     def test_course_update_reads_the_finished_txts_of_the_active_profile(self):
         from zoom2txt.notebooklm_bridge import update_course_compendium
 

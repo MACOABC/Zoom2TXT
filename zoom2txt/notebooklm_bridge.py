@@ -155,16 +155,19 @@ def _entry_sort_key(row: dict) -> tuple[int, str, str]:
 
 
 def _file_label(store, course_id: str, course_name: str) -> str:
-    """Nombre del compendio. Si dos cursos se llaman igual, el más nuevo lleva su
-    identificador para que uno no reemplace al otro."""
+    """Nombre del compendio. Si dos cursos se llaman igual, el segundo lleva su identificador para
+    que uno no reemplace al otro. Se recuerda de quién es el nombre corto."""
     wanted = safe_name(course_name).casefold()
-    same_name = {
-        str(row["id"])
-        for row in store.list("course")
-        if safe_name(str(row.get("name") or "")).casefold() == wanted
-    } | {course_id}
-    oldest = min(same_name, key=lambda key: (len(key), key))
-    return course_name if course_id == oldest else f"{course_name} {course_id}"
+    owner = store.get("compendium", wanted).get("course_id")
+    if not owner:
+        same_name = {
+            str(row["id"])
+            for row in store.list("course")
+            if safe_name(str(row.get("name") or "")).casefold() == wanted
+        } | {course_id}
+        owner = min(same_name, key=lambda key: (len(key), key))
+        store.put("compendium", wanted, course_id=owner)
+    return course_name if course_id == owner else f"{course_name} {course_id}"
 
 
 def update_course_compendium(

@@ -22,6 +22,7 @@ from zoom2txt.security import write_private_json
 from zoom2txt.storage import StateStore, digest
 from zoom2txt.transcription import gemini_engine as ge
 from zoom2txt.transcription import quota
+from zoom2txt.work_items import job_status
 
 KEY = "a" * 24
 SOURCE = "ab" * 32
@@ -329,6 +330,19 @@ class PipelineTests(unittest.TestCase):
                 self.assertEqual(video.exists(), condition != "clean")
                 if condition == "legacy_cache":
                     self.assertIs(store.get("job", key)["quality_known"], False)
+
+    def test_a_class_whose_text_was_deleted_starts_again(self):
+        with self.normal():
+            self.run_pipe()[0].unlink()
+        store = StateStore(self.s)
+        with self.normal(), patch.object(pipeline, "load_gemini_api_key", return_value=""):
+            with self.assertRaises(Exception):  # noqa: B017 — falla antes de bajar nada
+                self.run_pipe()
+        self.assertEqual(job_status(store.get("job", KEY)), ("Por resolver", "error"))
+        with self.normal() as transcribed:
+            self.run_pipe()
+        self.assertEqual(transcribed.call_count, 1)
+        self.assertEqual(job_status(store.get("job", KEY)), ("TXT listo", "success"))
 
     def test_a_resumed_download_uses_the_saved_permission(self):
         """Sin él, una clase en pausa volvía a recorrer Blackboard o pedía iniciar sesión."""
