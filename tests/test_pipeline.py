@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import sqlite3
 import threading
@@ -14,7 +15,10 @@ import test_hardening as base
 from cache_fixtures import save_manifest, write_cache
 
 from zoom2txt.ai_gateway import AIError
+from zoom2txt.blackboard.access import cookies_path
 from zoom2txt.core import pipeline
+from zoom2txt.download.zoom_downloader import ZoomUnreachable
+from zoom2txt.security import write_private_json
 from zoom2txt.storage import StateStore, digest
 from zoom2txt.transcription import gemini_engine as ge
 from zoom2txt.transcription import quota
@@ -27,7 +31,9 @@ class PipelineTests(unittest.TestCase):
     setUp = base.HardeningTests.setUp
     tearDown = base.HardeningTests.tearDown
 
-    def run_pipe(self, key=KEY, *, zoom_url="https://campus.zoom.us/rec/play/x", cancel=None):
+    def run_pipe(
+        self, key=KEY, *, zoom_url="https://campus.zoom.us/rec/play/x", cancel=None, access=None
+    ):
         stages, log = [], []
         result = pipeline.run_pipeline(
             zoom_url,
@@ -38,6 +44,7 @@ class PipelineTests(unittest.TestCase):
             stages.append,
             cancel if cancel is not None else threading.Event(),
             job_key=key,
+            access=access,
         )
         return result, stages, log
 
@@ -322,6 +329,47 @@ class PipelineTests(unittest.TestCase):
                 self.assertEqual(video.exists(), condition != "clean")
                 if condition == "legacy_cache":
                     self.assertIs(store.get("job", key)["quality_known"], False)
+
+    def test_a_resumed_download_uses_the_saved_permission(self):
+        """Sin él, una clase en pausa volvía a recorrer Blackboard o pedía iniciar sesión."""
+        permission = cookies_path(StateStore(self.s), KEY)
+        asked, used = [], []
+
+        def access():
+            asked.append(True)
+            write_private_json(permission, {"netscape": "# Netscape HTTP Cookie File\n"})
+            return "https://campus.zoom.us/rec/play/x", permission
+
+        def download(url, password, name, folder, log, cookies, cancel=None):
+            used.append(cookies)
+            if len(used) == 1:
+                raise ZoomUnreachable("Sin conexión.")
+            return self.fake_download(url, password, name, folder)
+
+        with self.normal(), patch.object(pipeline, "descargar_zoom", side_effect=download):
+            with self.assertRaises(ZoomUnreachable):
+                self.run_pipe(zoom_url="", access=access)
+            self.run_pipe(zoom_url="", access=access)
+        self.assertEqual(len(asked), 1)
+        self.assertEqual(used, [permission, permission])
+        self.assertFalse(permission.exists())  # con el video en la PC ya no hace falta
+
+    def test_a_copy_waits_for_the_program_that_uploads_it(self):
+        drive = self.root / "Drive"
+        drive.mkdir()
+        self.s.drive_dir = str(drive)
+        replace, busy = os.replace, [True, True]
+
+        def locked(source, target):
+            if Path(target).parent == drive and busy:
+                busy.pop()
+                raise PermissionError("OneDrive tiene abierto el archivo")
+            replace(source, target)
+
+        with self.normal(), patch("os.replace", side_effect=locked):
+            txt, _, _ = self.run_pipe()
+        self.assertEqual(StateStore(self.s).get("job", KEY)["status"], "done")
+        self.assertEqual((drive / txt.name).read_bytes(), txt.read_bytes())
 
     def test_truncated_edit_preserves_video_and_an_intact_copy_in_drive(self):
         drive = self.root / "Drive"

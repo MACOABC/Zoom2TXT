@@ -9,6 +9,7 @@ import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from http.cookiejar import MozillaCookieJar
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import MagicMock, Mock, patch
@@ -608,14 +609,30 @@ Repite.
             queue_worker.QueueWorker([item, item], self.s).run()
         self.assertEqual(run.call_count, 1)
 
-    def test_encrypted_cookie_export(self):
+    def test_only_the_zoom_permission_is_saved_and_always_encrypted(self):
         c = self.client()
-        c.session.cookies = requests.cookies.RequestsCookieJar()
-        c.session.cookies.set("session", "DUMMY_COOKIE", domain="example.invalid", secure=True)
-        path = self.root / "cookies.json"
-        c.export_cookies(path)
-        self.assertNotIn("DUMMY_COOKIE", path.read_text())
-        self.assertIn("DUMMY_COOKIE", read_private_json(path)["netscape"])
+        c.session.cookies = jar = requests.cookies.RequestsCookieJar()
+        jar.set("campus", "DEL_CAMPUS", domain="example.invalid", secure=True)
+        jar.set("zoom", "DE_ZOOM", domain=".zoom.us", secure=True, expires=4_000_000_000)
+        jar.set("portal", "DEL_PORTAL", domain="applications.zoom.us", path="/lti")
+        jar.set("vieja", "VENCIDA", domain=".zoom.us", expires=1_000)
+        path = self.root / "permiso.json"
+        with patch("tempfile.mkstemp", wraps=tempfile.mkstemp) as made:
+            c.export_cookies(path)
+        # El único archivo temporal es el que ya va cifrado.
+        self.assertEqual([call.kwargs["prefix"] for call in made.call_args_list], [".permiso.json."])
+        self.assertNotIn("DE_ZOOM", path.read_text())
+        plain = self.root / "cookies.txt"
+        plain.write_text(read_private_json(path)["netscape"], encoding="utf-8")
+        loaded = MozillaCookieJar()
+        loaded.load(plain, ignore_discard=True)
+        self.assertEqual(
+            sorted((k.domain, k.path, k.name, k.value, k.secure) for k in loaded),
+            [
+                (".zoom.us", "/", "zoom", "DE_ZOOM", True),
+                ("applications.zoom.us", "/lti", "portal", "DEL_PORTAL", False),
+            ],
+        )
 
     def test_material_version_and_hash(self):
         mf = bc.MaterialFile("c", "Curso", "i", "a", "file.pdf", "file.pdf", version="new")

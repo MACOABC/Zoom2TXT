@@ -45,6 +45,22 @@ class RedactTests(unittest.TestCase):
             "descarga https://campus.zoom.us/rec/download/DlTok-888xyz listo", "DlTok-888xyz"
         )
 
+    def test_zoom_links_are_hidden_in_every_form_they_take(self):
+        self.assertHidden("https://campus.zoom.com/rec/share/TokenDeZoomCom?x=1", "TokenDeZoomCom")
+        self.assertHidden(
+            "https://campus.zoom.us/nws/recording/2.0/share/IdPrivado?recFileId=Archivo9&pageType=web",
+            "IdPrivado",
+            "Archivo9",
+        )
+        # Así lo escribe «requests» cuando falla la conexión: la ruta va sin el servidor.
+        result = self.assertHidden(
+            "HTTPSConnectionPool(host='campus.zoom.us', port=443): Max retries exceeded with url: "
+            "/rec/play/TokenSuelto?pwd=abc99 (Caused by SSLError('certificado'))",
+            "TokenSuelto",
+            "abc99",
+        )
+        self.assertIn("certificado", result)
+
     def test_authorization_header_hides_scheme_and_secret(self):
         self.assertHidden("Authorization: Bearer eyJhbGciOi.SECRETO", "Bearer", "eyJhbGciOi", "SECRETO")
         self.assertHidden("authorization=Basic SECRETOBASICO", "Basic", "SECRETOBASICO")
@@ -67,6 +83,7 @@ class RedactTests(unittest.TestCase):
         self.assertIn("texto", result)
         self.assertIn("fin", result)
         self.assertHidden("Set-Cookie: _zm_ssid=ZMS999; Path=/; Secure", "ZMS999")
+        self.assertHidden("ERROR: fallo con Cookie: a=GALLETA1; b=GALLETA2", "GALLETA1", "GALLETA2")
         self.assertHidden("enviando _zm_page_auth=PAGE321 y zm_aid=AID654", "PAGE321", "AID654")
 
     def test_signed_url_parameters_are_hidden(self):

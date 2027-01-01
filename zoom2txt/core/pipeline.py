@@ -7,9 +7,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
-import shutil
-import tempfile
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -18,6 +15,7 @@ from pathlib import Path
 
 from zoom2txt import class_cards
 from zoom2txt.assistant import Assistant
+from zoom2txt.blackboard.access import cookies_path
 from zoom2txt.config import DATA_DIR, Settings, load_gemini_api_key
 from zoom2txt.download.zoom_downloader import ZoomDownloadError, descargar_zoom
 from zoom2txt.knowledge import ingest_file
@@ -30,7 +28,14 @@ from zoom2txt.progress import (
     report,
 )
 from zoom2txt.security import read_private_json, redact, write_private_json
-from zoom2txt.storage import StateStore, digest, file_ok, resolve_course_name, safe_name
+from zoom2txt.storage import (
+    StateStore,
+    atomic_write,
+    digest,
+    file_ok,
+    resolve_course_name,
+    safe_name,
+)
 from zoom2txt.transcription.gemini_client import GeminiAuthError
 from zoom2txt.transcription.gemini_engine import (
     assemble_cached,
@@ -330,7 +335,11 @@ def _video(job: _Class, source: _ZoomSource) -> Path:
     if saved and file_ok(saved, row.get("video_hash", "")):
         job.log("[+] Video local verificado. Se reutiliza la descarga guardada.")
         return saved
-    source.url = source.url or str(_read_private_state(_link_file(job)).get("zoom_url") or "")
+    access = cookies_path(job.store, job.key)
+    if not source.url:
+        source.url = str(_read_private_state(_link_file(job)).get("zoom_url") or "")
+        if source.url and access.is_file():
+            source.cookies = source.cookies or access  # el enlace solo abre con su permiso
     if not source.url and not source.renew():
         raise RuntimeError(
             "Falta el video y también su enlace. Busca las clases otra vez para recuperar el "
@@ -346,6 +355,7 @@ def _video(job: _Class, source: _ZoomSource) -> Path:
         source.renew()
         video = _download(job, source)
     job.save(status="downloaded", video=str(video), video_hash=digest(video))
+    access.unlink(missing_ok=True)
     return video
 
 
@@ -594,21 +604,11 @@ def _copy_text(txt: Path, folder: Path) -> None:
     if destination.resolve() == txt.resolve() or file_ok(destination, source_hash):
         return
     if file_ok(destination):
-        _replace_copy(destination, destination.with_name(destination.name + ".previous"))
-    _replace_copy(txt, destination)
-
-
-def _replace_copy(source: Path, destination: Path) -> None:
-    fd, name = tempfile.mkstemp(prefix=".zoom2txt-", dir=destination.parent)
-    os.close(fd)
-    temporary = Path(name)
-    try:
-        shutil.copy2(source, temporary)
-        if digest(temporary) != digest(source):
-            raise OSError("La copia no coincide con el original.")
-        os.replace(temporary, destination)
-    finally:
-        temporary.unlink(missing_ok=True)
+        previous = destination.with_name(destination.name + ".previous")
+        atomic_write(previous, destination.read_bytes())
+    atomic_write(destination, txt.read_bytes())
+    if not file_ok(destination, source_hash):
+        raise OSError("La copia no coincide con el original.")
 
 
 def _drop_video(video: Path, settings: Settings, log: Log, keep: bool, checksum: str) -> None:

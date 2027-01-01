@@ -30,13 +30,15 @@
 - Un texto repetido en bucle se recorta sin borrar lo que viene después.
 - Si Google corta su respuesta y queda un rato con voz sin texto, la clase lo avisa y conserva su video.
 - Un tiempo absurdo en la respuesta ya no detiene la clase ni repite minutos.
-- El enlace de una grabación que venció se renueva desde Blackboard.
+- El enlace de una grabación que venció se renueva desde Blackboard, y una descarga en pausa sigue sin volver a entrar.
+- Al pausar se cierra también el descargador de respaldo; antes podía seguir bajando por detrás.
 - Corregir un TXT lo vuelve la versión buena: es la que se copia y la que lee el asistente.
 
 ### Privacidad y seguridad
 
 - Librerías al día: pypdf 7.4.2 corrige una falla con archivos preparados para agotar la memoria (GHSA-vxwm-8m4v-3m2w).
 - `constraints.txt` fija también las versiones de lo que traen las librerías.
+- El permiso de Zoom de cada clase se guarda cifrado, sin las cookies del campus, y se borra al terminar la descarga.
 - Los enlaces de una respuesta muestran a qué sitio llevan, y el modelo recibe los documentos como material para leer, no como órdenes.
 - Restaurar un respaldo suma a lo que hay: nunca hace retroceder una clase terminada.
 

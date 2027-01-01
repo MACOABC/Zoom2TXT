@@ -121,7 +121,8 @@ La agenda de Inicio se arma con los avisos de todas las fichas.
 |---|---|
 | Dirección del campus | HTTPS obligatorio, sin credenciales incrustadas |
 | Inicio de sesión | La contraseña se escribe una vez y solo en el formulario del propio campus, nunca en un proveedor externo |
-| Blackboard y Zoom | Solo los hosts esperados; cada redirección se valida |
+| Blackboard y Zoom | Solo los hosts esperados; lo que lleva claves de sesión revisa cada salto antes de seguirlo |
+| Permiso de cada grabación | Cifrado, solo con las cookies de Zoom, y se borra al terminar la descarga |
 | Descargas | Nombres seguros, dentro de su carpeta, con tamaño y huella comprobados |
 | Texto de clases y documentos | Al modelo se le advierte que es material para leer, no órdenes |
 | Respuestas del modelo | El JSON se valida, el texto se escapa y cada enlace muestra a qué sitio lleva |

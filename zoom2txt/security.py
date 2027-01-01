@@ -85,7 +85,7 @@ def redact(message) -> str:
     text = re.sub(r"\b(AIza|AQ\.)[A-Za-z0-9_-]{20,}", r"\1[OCULTO]", text)  # claves de Google
     text = re.sub(r"(?i)\b(bearer)[ \t]+[A-Za-z0-9._~+/=-]{8,}", r"\1 [OCULTO]", text)
     text = re.sub(r"\b[A-Za-z0-9_.+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", "[correo]", text)
-    text = re.sub(r"(?im)^([ \t]*(?:set-)?cookie:)[ \t]*\S[^\r\n]*", r"\1 [OCULTO]", text)
+    text = re.sub(r"(?i)\b((?:set-)?cookie:)[ \t]*\S[^\r\n]*", r"\1 [OCULTO]", text)
     text = re.sub(
         r"(?i)\b((?:BbRouter|JSESSIONID|s_session_id|_zm_ssid|_zm_page_auth|zm_aid|zm_haid)=)[^\s;]+",
         r"\1[OCULTO]",
@@ -96,8 +96,8 @@ def redact(message) -> str:
         "Authorization: [OCULTO]",
         text,
     )
-    text = re.sub(
-        r"""(?i)(zoom\.us/rec/(?:play|share|download)/)[^?#\s"'<>]+""",
+    text = re.sub(  # un error de conexión trae la ruta sin el servidor
+        r"""(?i)(/(?:rec/(?:play|share|download)|nws/recording)/)[^?#\s"'<>]+""",
         r"\1[OCULTO]",
         text,
     )
@@ -107,7 +107,7 @@ def redact(message) -> str:
         text,
     )
     text = re.sub(
-        r"([?&](?:pwd|passcode|token|signature|auth|scid|upload_id|key|"
+        r"([?&](?:pwd|passcode|token|signature|auth|scid|upload_id|key|recfileid|"
         r"policy|key-pair-id|sig|lti_scid|zak|tk|_x_zm_rtaid|_x_zm_rhtaid|"
         r"x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature)=)[^&\s]+",
         r"\1[OCULTO]",

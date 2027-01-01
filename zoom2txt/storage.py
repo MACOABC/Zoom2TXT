@@ -70,7 +70,7 @@ def safe_name(value: str, limit: int = 100) -> str:
     name = re.sub(r'[<>:"/\\|?*%\x00-\x1f]', "_", str(value)).strip(". ")
     if not name:
         name = "Sin_nombre"
-    if name.split(".")[0].upper() in {
+    if name.split(".")[0].strip().upper() in {
         "CON",
         "PRN",
         "AUX",

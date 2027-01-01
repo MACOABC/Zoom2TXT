@@ -11,6 +11,8 @@ from zoom2txt.blackboard import registry as reg
 from zoom2txt.storage import atomic_write
 from zoom2txt.workflow import WorkLedger
 
+ZOOM = "https://applications.zoom.us"
+
 
 class WorkflowTests(unittest.TestCase):
     setUp = base.HardeningTests.setUp
@@ -23,7 +25,7 @@ class WorkflowTests(unittest.TestCase):
             client.session.get.return_value = Mock(status_code=code)
             with self.assertRaisesRegex(bc.BlackboardError, str(code)):
                 client.recording_detail(
-                    "origin",
+                    ZOOM,
                     "scid",
                     {},
                     bc.Recording("c", "Course", "m", "T", "2026-04-01"),
@@ -58,7 +60,7 @@ class WorkflowTests(unittest.TestCase):
             json=lambda: {"status": True, "result": {"recordingFiles": files}},
         )
         result = client.recording_detail(
-            "origin", "scid", {}, bc.Recording("c", "Course", "m", "T", "2026-04-01")
+            ZOOM, "scid", {}, bc.Recording("c", "Course", "m", "T", "2026-04-01")
         )
         self.assertTrue(result.play_url.endswith("video2"))
         self.assertEqual(result.extra["selected_video_bytes"], 800)
@@ -77,7 +79,7 @@ class WorkflowTests(unittest.TestCase):
             )
             with self.assertRaises(bc.BlackboardError):
                 client.recording_detail(
-                    "origin",
+                    ZOOM,
                     "scid",
                     {},
                     bc.Recording("c", "Course", "m", "T", "2026-04-01"),
@@ -99,7 +101,7 @@ class WorkflowTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(bc.BlackboardError, "solo audio"):
             client.recording_detail(
-                "origin",
+                ZOOM,
                 "scid",
                 {},
                 bc.Recording(
@@ -244,7 +246,7 @@ class WorkflowTests(unittest.TestCase):
                 json=lambda body=body: {"status": True, "result": body},
             )
             with self.assertRaises(bc.BlackboardError):
-                client.list_recordings("origin", "scid", {}, "c", "Course")
+                client.list_recordings(ZOOM, "scid", {}, "c", "Course")
 
     def test_valid_empty_recording_list_is_allowed(self):
         client = self.client()
@@ -255,7 +257,34 @@ class WorkflowTests(unittest.TestCase):
                 "result": {"list": [], "total": 0, "pageSize": 20},
             },
         )
-        self.assertEqual(client.list_recordings("origin", "scid", {}, "c", "Course"), [])
+        self.assertEqual(client.list_recordings(ZOOM, "scid", {}, "c", "Course"), [])
+
+    def test_the_keys_of_the_session_do_not_leave_zoom(self):
+        empty = {"status": True, "result": {"list": [], "total": 0, "pageSize": 20}}
+        for jump, allowed in (
+            ("https://us02web.zoom.us/api/v1/lti", True),
+            ("https://otro.example.invalid/entrar", False),
+            ("http://applications.zoom.us/api/v1/lti", False),
+        ):
+            client, asked = self.client(), []
+
+            def get(url, *, asked=asked, jump=jump, **options):
+                self.assertIs(options["allow_redirects"], False)
+                asked.append(url)
+                moved = len(asked) == 1
+                headers = {"Location": jump} if moved else {}
+                return Mock(status_code=302 if moved else 200, headers=headers, json=lambda: empty)
+
+            client.session.get.side_effect = get
+            with self.subTest(jump=jump):
+                if allowed:
+                    self.assertEqual(client.list_recordings(ZOOM, "s", {}, "c", "Course"), [])
+                    self.assertEqual(asked[1], jump)
+                else:
+                    with self.assertRaisesRegex(bc.BlackboardError, "no reconocido"):
+                        client.list_recordings(ZOOM, "s", {}, "c", "Course")
+                    self.assertEqual(len(asked), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

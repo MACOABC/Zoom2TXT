@@ -89,6 +89,10 @@ ATTACH_HANDLERS = (
 )
 
 
+def _is_zoom_host(host: str) -> bool:
+    return any(host == zoom or host.endswith("." + zoom) for zoom in ("zoom.us", "zoom.com"))
+
+
 def _safe_segment(name: str) -> str:
     """Nombre de archivo/carpeta válido en Windows y Linux."""
     return safe_name(name, 80)
@@ -825,12 +829,22 @@ class BlackboardClient:
         origin = f"{urlparse(r2.url).scheme}://{urlparse(r2.url).netloc}"
         return origin, scid, headers
 
+    def _zoom_get(self, url: str, **options):
+        """Una consulta al portal de Zoom. Lleva las claves de la sesión en sus cabeceras, así
+        que cada salto se revisa antes de seguirlo."""
+        for _ in range(6):
+            self._validate_lti_url(url)
+            response = self.session.get(url, allow_redirects=False, **options)
+            if response.status_code not in (301, 302, 303, 307, 308):
+                return response
+            url = urljoin(url, response.headers.get("Location", ""))
+            options.pop("params", None)
+        raise BlackboardError("Zoom devolvió demasiadas redirecciones. Vuelve a buscar.")
+
     def _validate_lti_url(self, url):
         parsed = urlparse(url)
         host = (parsed.hostname or "").lower()
-        allowed = host == urlparse(self.base).hostname or any(
-            host == domain or host.endswith("." + domain) for domain in ("zoom.us", "zoom.com")
-        )
+        allowed = host == urlparse(self.base).hostname or _is_zoom_host(host)
         if parsed.scheme != "https" or not allowed or parsed.username or parsed.password:
             raise BlackboardError(
                 "El módulo de Zoom apunta a un servidor no reconocido. Revisa la integración de tu institución."
@@ -845,7 +859,7 @@ class BlackboardClient:
         page = 1
         seen = set()
         while True:
-            r = self.session.get(
+            r = self._zoom_get(
                 f"{origin}/api/v1/lti/rich/recording/COURSE",
                 params={
                     "startTime": "",
@@ -930,7 +944,7 @@ class BlackboardClient:
 
     def recording_detail(self, origin: str, scid: str, headers: dict, rec: Recording) -> Recording:
         """Elige el video más grande y distingue «sin permiso» de «sin video»."""
-        r = self.session.get(
+        r = self._zoom_get(
             f"{origin}/api/v1/lti/rich/recording/file",
             params={"meetingId": rec.meeting_id, "lti_scid": scid},
             headers=headers,
@@ -1332,40 +1346,24 @@ class BlackboardClient:
             return written
 
     def export_cookies(self, path: Path) -> None:
-        """Vuelca las cookies de la sesión a formato Netscape para que
-        yt-dlp acceda a la grabación protegida."""
-        from http.cookiejar import Cookie, MozillaCookieJar
+        """Guarda cifrado el permiso de Zoom de esta sesión, en el formato que entiende yt-dlp.
 
-        jar = MozillaCookieJar()
-        for c in self.session.cookies:
-            jar.set_cookie(
-                Cookie(
-                    version=0,
-                    name=c.name,
-                    value=c.value,
-                    port=None,
-                    port_specified=False,
-                    domain=c.domain,
-                    domain_specified=True,
-                    domain_initial_dot=str(c.domain).startswith("."),
-                    path=c.path or "/",
-                    path_specified=True,
-                    secure=bool(c.secure),
-                    expires=c.expires,
-                    discard=False,
-                    comment=None,
-                    comment_url=None,
-                    rest={},
-                )
+        Las cookies del campus se quedan aquí: para bajar una grabación no hacen falta."""
+        lines = ["# Netscape HTTP Cookie File"]
+        for cookie in self.session.cookies:
+            if cookie.is_expired() or not _is_zoom_host(cookie.domain.lstrip(".")):
+                continue
+            fields = (
+                cookie.domain,
+                str(cookie.domain.startswith(".")).upper(),
+                cookie.path or "/",
+                str(bool(cookie.secure)).upper(),
+                str(int(cookie.expires or 0) or ""),
+                cookie.name,
+                cookie.value or "",
             )
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd, temporary = tempfile.mkstemp(prefix=".cookies-", dir=path.parent)
-        os.close(fd)
-        try:
-            jar.save(temporary, ignore_discard=True, ignore_expires=False)
-            write_private_json(path, {"netscape": Path(temporary).read_text(encoding="utf-8")})
-        finally:
-            Path(temporary).unlink(missing_ok=True)
+            lines.append("\t".join(fields))
+        write_private_json(path, {"netscape": "\n".join(lines) + "\n"})
 
     def _dump(self, name: str, content: str) -> None:
         try:
