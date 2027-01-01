@@ -9,6 +9,7 @@ from unittest.mock import patch
 import test_hardening as base
 from PySide6.QtWidgets import QCheckBox, QDialog, QLabel, QMessageBox
 
+import main as entrypoint
 from zoom2txt import config
 from zoom2txt.gui import blackboard_login, settings_dialog, setup_wizard
 from zoom2txt.gui.blackboard_login import AccountForm
@@ -126,7 +127,7 @@ class SettingsDialogTests(SettingsTestCase):
             "Google lo elimina a las 48 horas",
             "Gemini 3.5 Transcribe",
             "Zoom2TXT nunca lee sus cookies",
-            "No incluye videos, transcripciones, contraseñas ni claves",
+            "No incluye los textos, los videos, tus ajustes, contraseñas ni claves",
         ):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, text)
@@ -148,6 +149,15 @@ class SettingsDialogTests(SettingsTestCase):
                 self.assertTrue(self.asked)
                 self.assertEqual(self.s.zoom_user, user)
                 self.assertEqual(self.cookies.exists(), kept)
+
+    def test_a_key_that_fails_does_not_lose_the_new_account(self):
+        dialog = self.dialog()
+        dialog.account.user_edit.setText("luis")
+        with patch.object(dialog.key, "save", return_value=False):
+            self.save(dialog)
+        self.assertEqual(self.s.zoom_user, "test")
+        self.save(dialog)  # corregida la clave, se guarda todo
+        self.assertEqual(self.s.zoom_user, "luis")
 
     def test_the_account_is_locked_while_work_is_running(self):
         dialog = self.dialog(account_locked=True)
@@ -261,6 +271,36 @@ class SetupWizardTests(SettingsTestCase):
         saved = json.loads(config.SETTINGS_FILE.read_text(encoding="utf-8"))
         self.assertEqual(Path(saved["videos_dir"]), self.root / "Videos nuevos")
         self.assertTrue(saved["wizard_done"])
+
+    def test_going_on_keeps_the_session_just_started(self):
+        """«Siguiente» la borraba y había que entrar otra vez al buscar clases."""
+        page = self.page(setup_wizard.AccountPage)
+        page.account.url_edit.setText("https://campus.example.invalid")
+        page.account.user_edit.setText("ana")
+
+        def sign_in(*_):
+            self.cookies.write_text("{}", encoding="utf-8")
+            return True
+
+        with patch.object(setup_wizard, "connect_blackboard", side_effect=sign_in):
+            page.connect_btn.click()
+        self.assertTrue(page.validatePage())
+        self.assertTrue(self.cookies.exists())
+        page.account.user_edit.setText("luis")
+        self.assertTrue(page.validatePage())
+        self.assertFalse(self.cookies.exists())  # esa sesión era de otra persona
+
+    def test_what_was_filled_in_before_closing_it_is_kept(self):
+        page = self.page(setup_wizard.AccountPage)
+        page.account.url_edit.setText("https://campus.example.invalid")
+        page.account.user_edit.setText("ana")
+        page.validatePage()  # «Siguiente» y, en la página de la clave, «Ahora no»
+        with (
+            patch.object(setup_wizard, "SetupWizard", return_value=self.wizard),
+            patch.object(self.wizard, "exec", side_effect=self.wizard.reject),
+        ):
+            entrypoint.run_wizard(self.s)
+        self.assertEqual(config.Settings.load().zoom_user, "ana")
 
     def test_closing_it_saves_nothing(self):
         self.page(setup_wizard.FoldersPage).videos.edit.setText(str(self.root / "otra"))

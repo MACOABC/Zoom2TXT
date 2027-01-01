@@ -104,6 +104,7 @@ class BlackboardLoginDialog(QDialog):
         self._user = user
         self._password = credentials.get_blackboard_password(self._base_url, user) or ""
         self._checks = 0
+        self._attempt = 1
         self._sent = self._entered = False
         self.setWindowTitle("Entrar a Blackboard")
         widgets.fit_screen(self, 980, 740)
@@ -243,10 +244,14 @@ class BlackboardLoginDialog(QDialog):
         else:
             self._fill()
 
+    def _is_campus(self, url: QUrl) -> bool:
+        campus = QUrl(self._base_url)
+        place = url.scheme(), url.host(), url.port(443)
+        return place == ("https", campus.host(), campus.port(443))
+
     def _on_url(self, url: QUrl) -> None:
         self.place.setText(url.host())
-        campus = url.scheme() == "https" and url.host() == QUrl(self._base_url).host()
-        if self._entered or not campus or not url.path().startswith("/ultra"):
+        if self._entered or not self._is_campus(url) or not url.path().startswith("/ultra"):
             return
         self._entered = True  # Blackboard Ultra siempre abre ahí después de entrar
         self._say("Listo, ya entraste.", "success")
@@ -259,7 +264,11 @@ class BlackboardLoginDialog(QDialog):
             self._timer.stop()
             return
         self._checks += 1
-        script = native_login_script(self._base_url, self._user, self._password)
+        place = self.browser.url()
+        if not self._is_campus(place):  # la contraseña ni siquiera llega a esa página
+            self._on_filled("external" if place.scheme().startswith("http") else "missing")
+            return
+        script = native_login_script(self._base_url, self._user, self._password, self._attempt)
         self.browser.run(script, self._on_filled)
 
     def _on_filled(self, result: str) -> None:
@@ -302,6 +311,7 @@ class BlackboardLoginDialog(QDialog):
         self.card.hide()
         self._password = password
         self._checks = 0
+        self._attempt += 1
         self._sent = False
         self._start()
         self._fill()

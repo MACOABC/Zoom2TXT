@@ -5,12 +5,14 @@ import json
 from urllib.parse import urlparse
 
 
-def native_login_script(base_url, user, password):
+def native_login_script(base_url, user, password, attempt=1):
     origin = urlparse(base_url)
     if origin.scheme != "https" or not origin.netloc or origin.username or origin.password:
         raise ValueError("Se requiere el origen HTTPS de Blackboard.")
     campus = f"{origin.scheme}://{origin.netloc}"
-    values = json.dumps({"origin": campus, "user": user, "password": password})
+    values = json.dumps(
+        {"origin": campus, "user": user, "password": password, "attempt": attempt}
+    )
     return """(() => {
         const saved = VALUES;
         if (location.protocol === 'about:') return 'missing';  // todavía no carga
@@ -22,8 +24,8 @@ def native_login_script(base_url, user, password):
         if (new URL(form.action || location.href, location.href).origin !== saved.origin)
             return 'external';
         if (form.method.toLowerCase() !== 'post') return 'external';
-        if (window.__zoom2txtSubmitted) return 'submitted';
-        window.__zoom2txtSubmitted = true;
+        if (window.__zoom2txtAttempt === saved.attempt) return 'submitted';
+        window.__zoom2txtAttempt = saved.attempt;
         for (const [input, value] of [[user, saved.user], [pass, saved.password]]) {
             input.value = value;
             input.dispatchEvent(new Event('input', {bubbles:true}));

@@ -140,6 +140,30 @@ class LoginDialogTests(unittest.TestCase):
         dialog.browser.loadFinished.emit(True)
         self.assertIn("no envía tu contraseña", dialog.banner.text())
 
+    def test_the_password_never_reaches_a_page_outside_the_campus(self):
+        dialog = self.dialog(self.SECRET)
+        dialog.browser.answer = "submitted"
+        for place in ("https://acceso.example.invalid/saml", "http://campus.example.invalid/",
+                      "https://campus.example.invalid:8443/", "about:blank"):  # fmt: skip
+            with self.subTest(place=place):
+                dialog.browser.loaded.append(place)
+                dialog.browser.loadFinished.emit(True)
+                self.assertEqual(dialog.browser.scripts, [])
+                self.assertIn("no envía tu contraseña", dialog.banner.text())
+        dialog.browser.loaded.append(self.CAMPUS + "/webapps/login/")
+        dialog.browser.loadFinished.emit(True)
+        self.assertIn("Contraseña enviada", dialog.banner.text())
+
+    def test_a_corrected_password_is_a_new_attempt(self):
+        """Algunos campus avisan del error sin recargar la página."""
+        dialog = self.dialog(self.SECRET)
+        dialog.browser.answer = "submitted"
+        dialog.browser.loadFinished.emit(True)
+        dialog._save("otra-sintetica")
+        first, second = dialog.browser.scripts
+        self.assertIn('"attempt": 1', first)
+        self.assertIn('"attempt": 2', second)
+
     def test_without_a_password_you_sign_in_and_may_save_it(self):
         dialog = self.dialog()
         self.assertIn("Inicia sesión", dialog.banner.text())

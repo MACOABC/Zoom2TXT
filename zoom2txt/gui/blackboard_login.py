@@ -44,7 +44,6 @@ class AccountForm(QWidget):
 
     def __init__(self, settings: Settings, parent=None):
         super().__init__(parent)
-        self._current = clean_blackboard_url(settings.blackboard_url), settings.zoom_user
         form = widgets.Form(self)
         self.url_edit = QLineEdit(settings.blackboard_url)
         self.url_edit.setPlaceholderText("https://campus.example.edu")
@@ -80,19 +79,17 @@ class AccountForm(QWidget):
             return message
         return "" if user else "Escribe tu usuario del campus."
 
-    def differs(self) -> bool:
-        """¿Es otra cuenta? Con otra cuenta cambia también el historial."""
-        return self.values() != self._current
+    def differs(self, settings: Settings) -> bool:
+        """¿Es otra cuenta que la de ``settings``? Con otra cuenta cambia también el historial."""
+        return self.values() != (clean_blackboard_url(settings.blackboard_url), settings.zoom_user)
 
     def save(self, settings: Settings) -> bool:
         """Pasa los datos a ``settings`` (sin escribirlos en disco) y guarda la contraseña."""
-        if self.differs():
-            settings.blackboard_url, settings.zoom_user = self.values()
-        if self.password_edit.text() and settings.zoom_user:
+        another = self.differs(settings)
+        address, user = self.values() if another else (settings.blackboard_url, settings.zoom_user)
+        if self.password_edit.text() and user:
             try:
-                set_blackboard_password(
-                    settings.blackboard_url, settings.zoom_user, self.password_edit.text()
-                )
+                set_blackboard_password(address, user, self.password_edit.text())
             except Exception:  # noqa: BLE001 — cada llavero falla a su manera
                 QMessageBox.warning(
                     self,
@@ -102,6 +99,7 @@ class AccountForm(QWidget):
                     "página de tu campus.",
                 )
                 return False
-        if self.differs():
+        if another:
+            settings.blackboard_url, settings.zoom_user = address, user
             BB_COOKIES_FILE.unlink(missing_ok=True)
         return True

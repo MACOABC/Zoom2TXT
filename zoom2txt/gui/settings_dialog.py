@@ -245,9 +245,9 @@ class SettingsDialog(widgets.WaitForWorkers, QDialog):
         self.scan_chk.toggled.connect(self.auto_start_chk.setEnabled)
         self.longest_chk = _option(
             search,
-            "Marcar solo la grabación más larga de cada día",
+            "Mostrar solo la grabación más larga de cada día",
             settings.longest_per_day,
-            "Evita repetir cuando un profesor publica varias partes. Las demás siguen en la lista.",
+            "Evita repetir una clase publicada varias veces. Desmárcala si vienen en partes distintas.",
         )
         self.batch = QSpinBox()
         self.batch.setRange(1, MAX_BATCH)
@@ -374,8 +374,8 @@ class SettingsDialog(widgets.WaitForWorkers, QDialog):
         _form(look).add("Tema", self.theme_combo)
         backup = page.card(
             "Respaldo del historial",
-            "Para llevar tu historial y tus preferencias a otra PC. No incluye videos, "
-            "transcripciones, contraseñas ni claves.",
+            "Para llevar a otra PC la lista de lo que ya transcribiste. No incluye los textos, los "
+            "videos, tus ajustes, contraseñas ni claves.",
         )
         row = QHBoxLayout()
         row.setSpacing(8)
@@ -507,7 +507,7 @@ class SettingsDialog(widgets.WaitForWorkers, QDialog):
             self._open(problem[0])
             QMessageBox.warning(self, "Revisa los ajustes", problem[1])
             return
-        if self.settings.zoom_user and self.account.differs():
+        if self.settings.zoom_user and self.account.differs(self.settings):
             answer = QMessageBox.question(
                 self,
                 "Cambiar de cuenta",
