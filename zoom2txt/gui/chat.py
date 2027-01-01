@@ -86,12 +86,19 @@ class ChatInputEdit(QPlainTextEdit):
         self.setObjectName("composer")
         self.setPlaceholderText("Pregunta sobre tus clases o materiales…")
         self.textChanged.connect(self._fit)
+        self.set_lines(2)
+
+    def set_lines(self, least: int) -> None:
+        """Cuántas líneas ocupa vacío: en una pantalla baja, una sola."""
+        self._least = least
         self._fit()
 
     def _fit(self) -> None:
         # En QPlainTextEdit la «altura» del documento es su número de líneas visuales.
-        visual = max(2, min(6, int(self.document().size().height())))
-        self.setFixedHeight(self.fontMetrics().lineSpacing() * visual + 14)
+        visual = max(self._least, min(6, int(self.document().size().height())))
+        # 8 de margen del documento, 8 del estilo y 1 que Qt se reserva: con menos sale una barra
+        # de desplazamiento aunque todo quepa.
+        self.setFixedHeight(self.fontMetrics().lineSpacing() * visual + 17)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)

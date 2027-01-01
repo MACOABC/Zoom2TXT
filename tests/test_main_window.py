@@ -130,6 +130,24 @@ class NavigationTests(unittest.TestCase):
             SourcePeekDialog([{"n": 1, **citation}, {"n": 2, **citation}], 1, window)
         self.assertEqual(stray.seen, [])
 
+    def test_a_short_window_leaves_room_to_read(self):
+        """Una laptop Full HD de 14 pulgadas, con el texto al 150 %, deja unos 640 de alto."""
+        with window_for(self.s) as window:
+            window.navigate(PAGE_ASSISTANT)
+            window.resize(1240, 632)
+            window.show()
+            base.APP.processEvents()
+            view = window.assistant
+            self.assertGreaterEqual(view.chat_view.height(), 250)
+            self.assertTrue(view.saved_btn.icon().isNull())  # así caben en una sola fila
+            for lines in range(1, 7):
+                view.composer.set_text("\n".join("línea" for _ in range(lines)))
+                base.APP.processEvents()
+                self.assertEqual(view.composer.input.verticalScrollBar().maximum(), 0, lines)
+            window.resize(1800, 900)
+            base.APP.processEvents()
+            self.assertFalse(view.saved_btn.icon().isNull())
+
     def test_every_page_opens_with_its_title(self):
         with window_for(self.s) as window:
             self.assertEqual(len(NAV_ORDER), len(PAGES))

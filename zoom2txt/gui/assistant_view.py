@@ -88,6 +88,43 @@ class _Question:
     text: str = ""  # lo que lleva escrito la respuesta
 
 
+class _ToolRow(QWidget):
+    """Los botones de estudio. Si no caben en una fila pierden el ícono: una segunda fila le
+    quitaría alto a la conversación."""
+
+    ICON, GAP = 24, 4  # lo que ocupa un ícono dentro del botón y lo que separa dos botones
+
+    def __init__(self):
+        super().__init__()
+        self._icons: dict[QPushButton, str] = {}
+        self._with_icons = True
+        self._flow = widgets.FlowLayout(self, self.GAP)
+
+    def add(self, text: str, icon: str, tooltip: str) -> QPushButton:
+        chip = QPushButton(text)
+        chip.setProperty("variant", "chip")
+        chip.setCursor(Qt.CursorShape.PointingHandCursor)
+        chip.setToolTip(tooltip)
+        widgets.set_icon(chip, icon, "MUTED", 14)
+        self._icons[chip] = icon
+        self._flow.addWidget(chip)
+        return chip
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        needed = sum(chip.sizeHint().width() + self.GAP for chip in self._icons) - self.GAP
+        if not self._with_icons:
+            needed += self.ICON * len(self._icons)
+        if self._with_icons == (needed <= self.width()):
+            return
+        self._with_icons = not self._with_icons
+        for chip, icon in self._icons.items():
+            if self._with_icons:
+                widgets.set_icon(chip, icon, "MUTED", 14)
+            else:
+                widgets.clear_icon(chip)
+
+
 class AssistantView(QWidget):
     """Fuentes a la izquierda, conversación a la derecha y herramientas de estudio."""
 
@@ -248,36 +285,25 @@ class AssistantView(QWidget):
         return card
 
     def _build_tools(self) -> QWidget:
-        host = QWidget()
-        flow = widgets.FlowLayout(host, 4)
+        row = _ToolRow()
         self.tool_btns: dict[str, QPushButton] = {}
         for key in TOOL_ORDER:
             tool = study.TOOLS[key]
             # Con una palabra caben todas en una fila y la conversación gana alto.
-            self.tool_btns[key] = self._tool_chip(
+            self.tool_btns[key] = row.add(
                 tool.label.split()[0],
                 tool.icon,
                 f"{tool.label}. {tool.hint}\n"
                 "Si antes escribes un tema en el cuadro, se centra en él.",
             )
             self.tool_btns[key].clicked.connect(partial(self.run_tool, key))
-            flow.addWidget(self.tool_btns[key])
-        self.saved_btn = self._tool_chip(
+        self.saved_btn = row.add(
             "Guardados",
             "bookmark",
             "Tarjetas y simulacros que ya generaste; repetirlos no gasta cuota.",
         )
         self.saved_btn.clicked.connect(self._show_saved_menu)
-        flow.addWidget(self.saved_btn)
-        return host
-
-    @staticmethod
-    def _tool_chip(text: str, icon: str, tooltip: str) -> QPushButton:
-        chip = QPushButton(text)
-        chip.setProperty("variant", "chip")
-        chip.setCursor(Qt.CursorShape.PointingHandCursor)
-        chip.setToolTip(tooltip)
-        return widgets.set_icon(chip, icon, "MUTED", 14)
+        return row
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)

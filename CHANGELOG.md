@@ -20,7 +20,7 @@
 
 - Rehecha por páginas: Inicio, Clases, Manual, Material, Biblioteca, Asistente, Semanas y Estado, con la cola siempre a la vista. Ctrl+K busca en todas las clases.
 - Los textos de varias líneas ya no salen cortados, y las ventanas angostas conservan lo importante.
-- En una laptop con el texto ampliado, «Guardar cambios» y otros botones quedaban detrás de la barra de tareas. Ahora cada ventana se ajusta a la pantalla.
+- En una laptop con el texto ampliado, «Guardar cambios» y otros botones quedaban detrás de la barra de tareas. Ahora cada ventana se ajusta a la pantalla y el asistente deja más espacio para leer.
 - Al abrir la app ya no aparece por un instante una ventanita suelta, y la barra de título sigue el tema claro u oscuro.
 - Cerrar mientras trabaja pregunta si sigue en segundo plano.
 

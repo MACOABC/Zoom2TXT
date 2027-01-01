@@ -19,7 +19,7 @@ from PySide6.QtCore import (
     QTimer,
     Signal,
 )
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractButton,
     QFormLayout,
@@ -83,6 +83,11 @@ def set_icon(widget, name: str, token: str = "MUTED", size: int = 16):
     _themed[widget] = (name, token, size)
     _apply_icon(widget, name, token, size)
     return widget
+
+
+def clear_icon(button: QAbstractButton) -> None:
+    _themed.pop(button, None)
+    button.setIcon(QIcon())
 
 
 def icon_label(name: str, token: str = "MUTED", size: int = 16) -> QLabel:

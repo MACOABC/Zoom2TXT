@@ -87,6 +87,7 @@ NAV_GROUPS = (
 NAV_ORDER = tuple(page for _, pages in NAV_GROUPS for page in pages)
 WORK_PAGES = (PAGE_CLASSES, PAGE_MANUAL, PAGE_MATERIAL)  # con la barra de avance siempre a la vista
 COMPACT_WIDTH = 1120
+SHORT_HEIGHT = 700  # una laptop Full HD de 14 pulgadas, con el texto al 150 %, deja unos 640
 COPY_RETRY_MINUTES = (5, 15, 30, 60)  # el último valor se repite
 CLOSE_SECONDS = 25  # lo que se espera al cerrar a que cada hilo suelte sus archivos
 
@@ -100,7 +101,7 @@ class MainWindow(QMainWindow):
         self._closing = False
         self._close_deadline = 0.0
         self._reconnected_at = -math.inf  # el reloj cuenta desde que se encendió el equipo
-        self._compact: bool | None = None
+        self._shape: tuple[bool, bool] | None = None  # si es angosta y si es baja
         self._notes: dict[str, str] = {}
         self._palette: CommandPalette | None = None
         self._maintenance: MaintenanceWorker | None = None
@@ -334,15 +335,19 @@ class MainWindow(QMainWindow):
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        compact = self.width() < COMPACT_WIDTH
-        if compact == self._compact:
+        shape = (self.width() < COMPACT_WIDTH, self.height() < SHORT_HEIGHT)
+        if shape == self._shape:
             return
-        self._compact = compact
+        self._shape = shape
+        compact, short = shape
         side = 16 if compact else 32
-        self._page_layout.setContentsMargins(side, 12 if compact else 18, side, 16)
-        self._topbar_layout.setContentsMargins(side, 14, side, 12)
+        top, bottom = (12 if compact else 18, 16) if not short else (10, 10)
+        self._page_layout.setContentsMargins(side, top, side, bottom)
+        self._topbar_layout.setContentsMargins(side, 9 if short else 14, side, 9 if short else 12)
+        self.page_subtitle.setVisible(not short)
         self.palette_btn.setMinimumWidth(120 if compact else 190)
         self.classes.set_compact(compact)
+        self.assistant.composer.input.set_lines(1 if short else 2)
 
     # ── Navegación ────────────────────────────────────────────────
     def navigate(self, page: int) -> None:
