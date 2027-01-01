@@ -26,7 +26,7 @@ from zoom2txt.gui.workers import CardsWorker
 from zoom2txt.knowledge import belongs_to_another, class_source, source_text, source_title
 from zoom2txt.library import TXT_SUFFIX, friendly_title
 from zoom2txt.security import redact
-from zoom2txt.storage import StateStore, digest_cached
+from zoom2txt.storage import StateStore, file_ok
 from zoom2txt.transcription.timing import spoken_words
 
 READING_WPM = 200
@@ -35,10 +35,10 @@ WITH_CARD = PANEL_WIDTH + 560  # el ancho desde el que caben la ficha y el texto
 
 
 def load_text(path: Path, store: StateStore | None = None, source_id: int | None = None) -> str:
-    """El texto de un archivo. Un PDF o unas diapositivas que el asistente ya leyó no se vuelven
-    a abrir: se usa lo que guardó."""
+    """El texto de un archivo. Si es un PDF o unas diapositivas que el asistente ya leyó, o si el
+    archivo ya no está, se usa lo que guardó."""
     saved = ""
-    if source_id is not None and path.suffix.lower() not in (".txt", ".md"):
+    if source_id is not None and not (path.suffix.lower() in (".txt", ".md") and path.is_file()):
         saved = source_text(store, source_id)
     if saved or not path.is_file():
         return saved
@@ -269,7 +269,8 @@ class ReaderDialog(widgets.WaitForWorkers, QDialog):
     def _show_card(self) -> None:
         card = class_cards.find(self._ai.store, self.path)
         if card:
-            self.card.show_card(card, outdated=card["text_hash"] != digest_cached(self.path))
+            changed = self.path.is_file() and not file_ok(self.path, card["text_hash"], cached=True)
+            self.card.show_card(card, outdated=changed)
         else:
             self.card.show_missing(self._ai.ready())
 

@@ -25,7 +25,14 @@ from zoom2txt import class_cards
 from zoom2txt.ai_gateway import AIAuthError
 from zoom2txt.blackboard.registry import Registry
 from zoom2txt.core import pipeline
-from zoom2txt.gui import activity_dock, backlog_view, class_card, classes_view, material_view
+from zoom2txt.gui import (
+    activity_dock,
+    backlog_view,
+    class_card,
+    classes_view,
+    files,
+    material_view,
+)
 from zoom2txt.gui.activity_dock import ActivityDock
 from zoom2txt.gui.backlog_view import BacklogView
 from zoom2txt.gui.class_card import AgendaRow
@@ -187,9 +194,8 @@ class HomeTests(ViewTestCase):
         self.assertEqual(chips, ["hoy", "mañana", "en 2 días", "en 3 días"])
         read = observe(home.read_requested)
         shown[1].clicked.emit()
-        self.assertEqual(
-            read, [(str(path.resolve()), {"quote": "Lo que se dijo."})]
-        )
+        expected = {"quote": "Lo que se dijo.", "source_id": number}
+        self.assertEqual(read, [(str(path.resolve()), expected)])
         with patch.object(class_card.QDesktopServices, "openUrl") as opened:
             next(b for b in shown[0].findChildren(QPushButton) if "Calendar" in b.toolTip()).click()
         self.assertIn("calendar.google.com", opened.call_args.args[0].toString())
@@ -461,6 +467,18 @@ class ClassesTests(ViewTestCase):
         view.clear_weeks_btn.click()
         self.assertEqual(view.table.rowCount(), 1)
 
+    def test_another_account_starts_from_all_its_courses(self):
+        view = self.classes([class_item(1), class_item(2, "otro", "Otro curso")])
+        view.course_combo.setCurrentIndex(view.course_combo.findData("otro"))
+        view.table.item(0, NAME).setText("Nombre de la otra cuenta")
+        view._on_scanned(["Otro curso: no se pudo revisar."])
+        self.s.zoom_user = "otra@example.com"
+        save_inventory(self.s, [class_item(2, "otro", "Otro curso"), class_item(3)])
+        view.settings_changed()
+        self.assertEqual(view.course_combo.currentText(), "Todos los cursos")
+        self.assertEqual(self.cells(view.table, NAME), ["Clase de prueba 2", "Clase de prueba 3"])
+        self.assertTrue(view.banner.isHidden())
+
     def test_a_course_that_disappears_is_kept_with_its_warning(self):
         view = self.classes([class_item(1), class_item(2, "otro", "Otro curso")])
         view.course_combo.setCurrentIndex(view.course_combo.findData("otro"))
@@ -721,7 +739,43 @@ class LibraryTests(ViewTestCase):
         self.assertEqual(asked, [(str(txt),)])
         view._copy()
         self.assertEqual(base.APP.clipboard().text(), "uno dos tres")
+        txt.unlink()
+        view._copy()
+        self.assertIn("No se pudo copiar", view.hint.text())
 
+    def test_each_account_only_sees_its_own_classes(self):
+        for account in ("ana@example.com", "luis@example.com"):
+            self.s.zoom_user = account
+            folder = StateStore(self.s).namespace
+            for parent, name in (
+                (self.s.transcripts_dir, f"{account[:3]}_Semana01_Para_NotebookLM.txt"),
+                (self.s.videos_dir, "clase.mp4"),
+            ):
+                (parent / folder).mkdir(parents=True)
+                (parent / folder / name).write_text("uno dos tres " * 100, encoding="utf-8")
+        view = self.library()
+        self.assertEqual(self.cells(view.table, 1), ["lui"])
+        self.assertEqual(view.card_videos.value_label.text(), "1")
+        view._show_without_card(class_cards.missing(StateStore(self.s)))
+        self.assertFalse(view.cards_banner.isHidden())
+
+        self.s.zoom_user = "ana@example.com"
+        view.settings_changed()
+        self.assertEqual(view.table.rowCount(), 0)  # desde ya, sin esperar a que se lea la carpeta
+        self.assertTrue(view.cards_banner.isHidden())
+        view.refresh()
+        self.assertTrue(wait_until(lambda: view.table.rowCount()))
+        self.assertEqual(self.cells(view.table, 1), ["ana"])
+
+    def test_a_folder_that_cannot_be_opened_is_explained(self):
+        with (
+            patch.object(Path, "mkdir", side_effect=OSError("disco desconectado")),
+            patch.object(files.QMessageBox, "warning") as warned,
+            patch.object(files.QDesktopServices, "openUrl") as opened,
+        ):
+            files.open_folder(self.s.transcripts_dir)
+        self.assertIn(str(self.s.transcripts_dir), warned.call_args.args[2])
+        opened.assert_not_called()
 
     def test_it_prepares_the_cards_that_are_missing(self):
         for number in (1, 2):

@@ -39,6 +39,8 @@
 - Librerías al día: pypdf 7.4.2 corrige una falla con archivos preparados para agotar la memoria (GHSA-vxwm-8m4v-3m2w).
 - `constraints.txt` fija también las versiones de lo que traen las librerías.
 - El permiso de Zoom de cada clase se guarda cifrado, sin las cookies del campus, y se borra al terminar la descarga.
+- Si dos personas usan la app en la misma PC, la Biblioteca muestra a cada una solo sus clases.
+- Lo que borras de tu carpeta de transcripciones o de material también sale del asistente y de la agenda.
 - Los enlaces de una respuesta muestran a qué sitio llevan, y el modelo recibe los documentos como material para leer, no como órdenes.
 - Restaurar un respaldo suma a lo que hay: nunca hace retroceder una clase terminada.
 

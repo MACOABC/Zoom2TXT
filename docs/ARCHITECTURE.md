@@ -109,8 +109,8 @@ La agenda de Inicio se arma con los avisos de todas las fichas.
 ## Los datos
 
 - **Dónde.** En la carpeta de datos del usuario (`%LOCALAPPDATA%\Zoom2TXT-Gemini`). `ZOOM2TXT_DATA_DIR` la cambia, y así trabajan las pruebas y la demostración.
-- **Base.** `state.sqlite3`, en modo WAL y esquema 4. Casi todo vive en `records(namespace, kind, id, payload)`: trabajos, inventario, fichas, mazos y cuota. Las fuentes, los trozos y las conversaciones tienen sus tablas.
-- **Cuentas separadas.** `namespace` sale del campus y del usuario. Cada lectura, cambio o borrado lo comprueba.
+- **Base.** `state.sqlite3`, en modo WAL y esquema 5. Casi todo vive en `records(namespace, kind, id, payload)`: trabajos, inventario, fichas, mazos y cuota. Las fuentes, los trozos y las conversaciones tienen sus tablas.
+- **Cuentas separadas.** `namespace` sale del campus y del usuario. Cada lectura, cambio o borrado lo comprueba, y nadie recorre la carpeta de otra cuenta (`library.own_files`). Un archivo compartido, como un libro, puede ser fuente de varias.
 - **Migraciones.** Atómicas, con una copia previa de la base.
 - **Archivos.** `atomic_write` nunca deja un archivo a medias y espera si OneDrive, Drive o el antivirus lo tienen abierto.
 - **Secretos.** La contraseña va al Administrador de credenciales. La clave de Gemini, la sesión y los enlaces de las grabaciones se cifran con DPAPI. Si no se puede cifrar, no se guarda.

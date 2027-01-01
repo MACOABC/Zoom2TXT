@@ -156,6 +156,9 @@ class StartupTests(unittest.TestCase):
         new = self.s.transcripts_dir / "Semana 1" / old.name
         new.parent.mkdir()
         old.rename(new)
+        foreign = self.s.transcripts_dir / ("0" * 20) / old.name  # la carpeta de otra cuenta
+        foreign.parent.mkdir()
+        foreign.write_bytes(new.read_bytes())
         entrypoint.prepare_data(self.s, None)
         self.assertEqual(StateStore(self.s).get("job", "a" * 24)["txt"], str(new))
 

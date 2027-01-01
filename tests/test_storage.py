@@ -5,12 +5,15 @@ from __future__ import annotations
 import sqlite3
 import unittest
 from contextlib import closing
+from dataclasses import replace
 from unittest.mock import patch
 
 import test_hardening as base
 
 from zoom2txt import config, logs
 from zoom2txt.blackboard.registry import Registry, recording_key
+from zoom2txt.knowledge import ingest_file, source_text
+from zoom2txt.search import find_text
 from zoom2txt.storage import SCHEMA_VERSION, StateStore, atomic_write, digest_cached, file_ok
 from zoom2txt.workflow import WorkLedger
 
@@ -120,6 +123,40 @@ class StorageTests(unittest.TestCase):
             columns = {r[1] for r in db.execute("PRAGMA table_info(knowledge_sources)")}
         self.assertIn("index_version", columns)
         self.assertTrue(store.path.with_name(f"state-backup-v3-antes-de-v{SCHEMA_VERSION}.sqlite3").exists())
+
+    def test_a_version_4_database_keeps_its_sources_and_their_numbers(self):
+        """Las citas de las conversaciones apuntan al número de la fuente."""
+        store = StateStore(self.s)
+        file = self.root / "libro.txt"
+        file.write_text("La mediana resiste valores extremos.", encoding="utf-8")
+        with closing(sqlite3.connect(store.path)) as db, db:
+            sql = db.execute("SELECT sql FROM sqlite_master WHERE name = 'knowledge_sources'")
+            old = sql.fetchone()[0].replace("file_path TEXT NOT NULL", "file_path TEXT UNIQUE NOT NULL")
+            old = old.replace(",\n                UNIQUE (namespace, file_path)", "")
+            db.execute("DROP TABLE knowledge_sources")
+            db.execute(old)  # como era hasta la versión 4
+            db.execute("PRAGMA user_version=4")
+        with patch("zoom2txt.storage.SCHEMA_VERSION", 4):
+            first = ingest_file(self.s, file, "c1", "Curso")
+            last = ingest_file(self.s, self.transcript("otra"), "c1", "Curso")
+            store.delete_knowledge_source(last)
+
+        upgraded = StateStore(self.s)
+        (source,) = upgraded.list_knowledge_sources("c1")
+        self.assertEqual((source["id"], source["file_path"]), (first, str(file.resolve())))
+        self.assertEqual(source_text(upgraded, first), file.read_text(encoding="utf-8"))
+        self.assertTrue(find_text(upgraded, "mediana"))
+        other = replace(self.s, zoom_user="otra@example.com")
+        self.assertGreater(ingest_file(other, file, "c2", "Otro"), last)  # no repite uno borrado
+        upgraded.delete_knowledge_source(first)
+        with upgraded.connect() as db:
+            chunks = db.execute("SELECT COUNT(DISTINCT source_id) FROM knowledge_chunks").fetchone()
+        self.assertEqual(chunks, (1,))
+
+    def transcript(self, name):
+        path = self.s.transcripts_dir / f"{name}.txt"
+        path.write_text(f"Texto de {name}.", encoding="utf-8")
+        return path
 
     def test_activity_log_is_redacted_and_rotates(self):
         with patch.object(config, "DEBUG_DIR", self.root / "debug"):

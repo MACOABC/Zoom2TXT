@@ -94,7 +94,7 @@ class LibraryView(QWidget):
         self._loader: LibraryLoader | None = None
         self._cards_worker: CardsWorker | None = None
         self._without_card: list[dict] = []
-        self._store: StateStore | None = None
+        self._store = StateStore(settings)
         self._hits: list[dict] = []
         self._count = ""  # lo que se dice cuando no hay una clase elegida
         lay = QVBoxLayout(self)
@@ -226,11 +226,12 @@ class LibraryView(QWidget):
             self._cards_worker.cancel()
 
     def settings_changed(self) -> None:
-        self._store = None  # puede ser otra cuenta, con otras fuentes
-
-    def _saved(self) -> StateStore:
-        self._store = self._store or StateStore(self._settings)
-        return self._store
+        previous, self._store = self._store, StateStore(self._settings)
+        if self._store.namespace != previous.namespace:  # nada de la otra cuenta queda a la vista
+            self._show_without_card([])
+            self._loaded(library.LibraryStats())
+        if self.isVisible():
+            self.refresh()
 
     # ── Datos ─────────────────────────────────────────────────────
     def refresh(self) -> None:
@@ -310,7 +311,7 @@ class LibraryView(QWidget):
             self._cards_worker.cancel()
             self.cards_banner.setText("Deteniendo…")
             return
-        ai = self._make_assistant(self._settings, StateStore(self._settings))
+        ai = self._make_assistant(self._settings, self._store)
         self._cards_worker = CardsWorker(ai, self._without_card, self)
         self._cards_worker.progress.connect(self._show_cards_progress)
         self._cards_worker.done.connect(self._on_cards_done)
@@ -323,7 +324,7 @@ class LibraryView(QWidget):
 
     def _on_cards_done(self, made: int, problem: str) -> None:
         self._cards_worker.wait()
-        self._show_without_card(class_cards.missing(StateStore(self._settings)))
+        self._show_without_card(class_cards.missing(self._store))
         if problem:
             ready = widgets.plural(made, "ficha lista", "fichas listas")
             self.cards_banner.show_message(f"{ready}. Las demás quedan pendientes: {problem}", "warning")
@@ -359,7 +360,7 @@ class LibraryView(QWidget):
         self._hits = []
         self.hits_list.clear()
         if len(query) >= MIN_CONTENT_QUERY:
-            self._hits = find_text(self._saved(), query, limit=20)
+            self._hits = find_text(self._store, query, limit=20)
         for hit in self._hits:
             item = QListWidgetItem(self.hits_list)
             row = _HitRow(hit)
@@ -378,7 +379,7 @@ class LibraryView(QWidget):
         path = self._selected_path()
         for button in self.action_buttons:
             button.setVisible(bool(path))
-        card = class_cards.find(self._saved(), path) if path else {}
+        card = class_cards.find(self._store, path) if path else {}
         self.hint.setText(card.get("summary", "") or self._count)
 
     def _read(self) -> None:
@@ -388,7 +389,11 @@ class LibraryView(QWidget):
         self.ask_requested.emit(self._selected_path())
 
     def _copy(self) -> None:
-        text = Path(self._selected_path()).read_text(encoding="utf-8", errors="replace")
+        try:
+            text = Path(self._selected_path()).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            self.hint.setText("No se pudo copiar: el archivo ya no está ahí o lo usa otro programa.")
+            return
         QApplication.clipboard().setText(text)
 
     def _reveal(self) -> None:

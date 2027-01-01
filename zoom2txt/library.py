@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections import Counter, defaultdict
+from collections.abc import Iterator
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path, PureWindowsPath
@@ -21,7 +23,28 @@ _CLASS_NAME = re.compile(
 )
 _HASH_SUFFIX = re.compile(r"_[0-9a-f]{8}$")
 _WEEK = re.compile(r"(?:\bs|semana)\s*0*(\d+)")
+_ACCOUNT_FOLDER = re.compile(r"[0-9a-f]{20}")
 _word_counts: dict[tuple[str, int, int], int] = {}
+
+
+# ── Archivos de esta cuenta ───────────────────────────────────────
+def of_another_account(folder: Path, path: Path, namespace: str) -> bool:
+    """¿Está en la carpeta de otra cuenta? Cada una guarda lo suyo en una con su código."""
+    folder, path = folder.resolve(), path.resolve()
+    top, *rest = path.relative_to(folder).parts if path.is_relative_to(folder) else ("",)
+    return bool(rest) and top != namespace and _ACCOUNT_FOLDER.fullmatch(top) is not None
+
+
+def own_files(folder: Path, namespace: str) -> Iterator[Path]:
+    """Los archivos de una carpeta, sin temporales ni los de otra cuenta."""
+    for entry in sorted(folder.iterdir()) if folder.is_dir() else ():
+        if not entry.is_dir():
+            inside = [entry]
+        elif of_another_account(folder, entry / "x", namespace):
+            inside = []
+        else:
+            inside = sorted(entry.rglob("*"))
+        yield from (path for path in inside if not path.name.startswith((".", "~$")))
 
 
 # ── Nombres ───────────────────────────────────────────────────────
@@ -190,7 +213,7 @@ def relink_transcripts(settings: Settings, store: StateStore | None = None) -> i
     if not lost:
         return 0
     here: dict[str, list[Path]] = {}
-    for path in settings.transcripts_dir.rglob(f"*{TXT_SUFFIX}"):
+    for path in own_files(settings.transcripts_dir, store.namespace):
         here.setdefault(path.name, []).append(path)
     fixed = 0
     for kind, key, name, old, checksum in lost:
@@ -205,10 +228,13 @@ def relink_transcripts(settings: Settings, store: StateStore | None = None) -> i
 def scan_library(settings: Settings, cancelled=lambda: False) -> LibraryStats:
     """Lee la carpeta de transcripciones; lo que no se pueda abrir se salta."""
     stats = LibraryStats()
-    resolver = CourseResolver(StateStore(settings))
-    for path in sorted(settings.transcripts_dir.rglob(f"*{TXT_SUFFIX}")):
+    store = StateStore(settings)
+    resolver = CourseResolver(store)
+    for path in own_files(settings.transcripts_dir, store.namespace):
         if cancelled():
             return stats
+        if not path.name.endswith(TXT_SUFFIX):
+            continue
         name = path.name[: -len(TXT_SUFFIX)]
         week = re.search(r"_Semana(\d+)", name)
         try:
@@ -221,6 +247,9 @@ def scan_library(settings: Settings, cancelled=lambda: False) -> LibraryStats:
             stats.items.append(
                 Transcript(path, name, course, int(week[1]) if week else 0, words, modified)
             )
-    sizes = [video.stat().st_size for video in settings.videos_dir.rglob("*.mp4")]
-    stats.videos, stats.videos_size = len(sizes), sum(sizes)
+    for video in own_files(settings.videos_dir, store.namespace):
+        with suppress(OSError):  # la cola puede borrarlo mientras se cuenta
+            if video.suffix.lower() == ".mp4":
+                stats.videos_size += video.stat().st_size
+                stats.videos += 1
     return stats

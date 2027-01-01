@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 import unittest
 from contextlib import contextmanager
 from dataclasses import replace
@@ -169,6 +170,37 @@ class FolderTests(KnowledgeTestCase):
         self.assertEqual(knowledge.sync_materials(self.s), 1)
         self.assertEqual([r["file_path"] for r in self.sources().values()], [str(good.resolve())])
 
+    def test_what_the_student_deletes_stops_being_cited(self):
+        deleted = self.transcript("Redes_Semana02", "El modelo OSI tiene siete capas.")
+        moved = self.transcript("Redes_Semana03", "TCP controla la congestión.")
+        edited = self.transcript("Redes_Semana04", "UDP no confirma nada.")
+        elsewhere = self.root / "Descargas" / "libro.txt"
+        elsewhere.parent.mkdir()
+        atomic_write(elsewhere, "Capítulo uno.")
+        gone, same, old, book = (self.ingest(path) for path in (deleted, moved, edited, elsewhere))
+        self.ingest(self.material("guia.txt", "Guía de subredes."))
+
+        deleted.unlink()
+        elsewhere.unlink()  # quizá en una memoria USB que ya no está conectada
+        folder = self.s.transcripts_dir / "Ciclo pasado"
+        folder.mkdir()
+        moved.rename(folder / moved.name)
+        edited.unlink()
+        self.transcript("Ciclo pasado/Redes_Semana04", "UDP no confirma nada. Corregido.")
+        knowledge.sync_transcripts(self.s, cancelled=lambda: True)
+        self.assertEqual(len(self.sources()), 5)  # a medias no se decide nada
+        knowledge.sync_transcripts(self.s)
+        left = self.sources()
+        self.assertFalse({gone, old} & set(left))
+        self.assertLessEqual({same, book}, set(left))
+        self.assertEqual(len(left), 4)  # la corregida, una sola vez; y el material
+
+    def test_a_folder_that_is_not_connected_loses_nothing(self):
+        self.ingest(self.transcript("Redes_Semana02", "El modelo OSI tiene siete capas."))
+        shutil.rmtree(self.s.transcripts_dir)
+        self.assertEqual(knowledge.sync_transcripts(self.s), 0)
+        self.assertEqual(len(self.sources()), 1)
+
     def test_what_the_student_removes_does_not_come_back_by_itself(self):
         path = self.transcript("Redes_Semana02", "El modelo OSI tiene siete capas.")
         source = self.ingest(path, "redes", "Redes")
@@ -231,6 +263,21 @@ class ProfileTests(KnowledgeTestCase):
         found = {row["file_path"] for row in self.sources().values()}
         self.assertEqual(found, {str(own.resolve()), str(shared.resolve())})
         self.assert_untouched()
+
+    def test_a_shared_file_can_belong_to_both_accounts(self):
+        book = self.root / "Documentos" / "libro.txt"
+        book.parent.mkdir()
+        atomic_write(book, "Capítulo uno.")
+        mine = self.ingest(book, "c1", "Mi curso")
+        theirs = ingest_file(self.other, book, "c9", "Su curso")
+        self.assertNotIn(theirs, (None, mine))
+        self.store.set_sources_active({mine: False})
+        seen = next(r for r in self.other_store.list_knowledge_sources("c9") if r["id"] == theirs)
+        self.assertEqual((seen["course_name"], seen["is_active"]), ("Su curso", True))
+        atomic_write(book, "Capítulo uno. Segunda edición.")
+        self.assertEqual(self.ingest(book), mine)
+        self.assertIn("Segunda edición", source_text(self.store, mine))
+        self.assertNotIn("Segunda edición", source_text(self.other_store, theirs))
 
     def test_the_reader_does_not_open_a_file_of_another_account(self):
         with observe_opened(self.folder) as opened:

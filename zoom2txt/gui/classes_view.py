@@ -70,6 +70,7 @@ class ClassesView(QWidget):
         self._items: dict[str, dict] = {}
         self._rows: dict[str, QTableWidgetItem] = {}  # clave → su casilla en la tabla
         self._names: dict[str, str] = {}  # nombres que el estudiante cambió
+        self._account = settings.blackboard_url, settings.zoom_user
         self._sort = (DATE, Qt.SortOrder.AscendingOrder)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -214,6 +215,12 @@ class ClassesView(QWidget):
 
     # ── Filtros ───────────────────────────────────────────────────
     def settings_changed(self) -> None:
+        account = self._settings.blackboard_url, self._settings.zoom_user
+        if account != self._account:  # lo elegido y lo avisado era de la otra cuenta
+            self._account = account
+            self._names.clear()
+            self.banner.hide()
+            self.course_combo.setCurrentIndex(0)
         self._set_courses(WorkLedger(self._settings).course_choices())
         self._refresh_weeks()
         self.reload()

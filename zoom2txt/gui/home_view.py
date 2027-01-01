@@ -241,7 +241,8 @@ class HomeView(QWidget):
         )
 
     def _open_notice(self, item: class_cards.Upcoming) -> None:
-        self.read_requested.emit(item.source["file_path"], {"quote": item.notice["quote"]})
+        options = {"quote": item.notice["quote"], "source_id": item.source["id"]}
+        self.read_requested.emit(item.source["file_path"], options)
 
     def _finish_notice(self, item: class_cards.Upcoming) -> None:
         class_cards.set_done(StateStore(self._settings), item)

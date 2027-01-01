@@ -95,7 +95,7 @@ def file_ok(path, checksum: str = "", cached: bool = False) -> bool:
         return False
 
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 # Una sola migración a la vez dentro del proceso; BEGIN IMMEDIATE cubre a otros procesos.
 _MIGRATION_LOCK = threading.Lock()
 
@@ -141,6 +141,8 @@ class StateStore:
             if has_data:
                 # Copia de seguridad única antes de cambiar el esquema.
                 self._backup_before_upgrade(db, version)
+            # Si no, rehacer una tabla borraría lo que cuelga de ella.
+            db.execute("PRAGMA foreign_keys=OFF")
             db.execute("BEGIN IMMEDIATE")
             if int(db.execute("PRAGMA user_version").fetchone()[0]) < SCHEMA_VERSION:
                 db.execute(
@@ -152,8 +154,10 @@ class StateStore:
                 self._migrate_rag_schema(db)
                 self._migrate_v3(db)
                 self._migrate_v4(db)
+                self._migrate_v5(db)
                 db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             db.execute("COMMIT")
+            db.execute("PRAGMA foreign_keys=ON")
 
     @staticmethod
     def _run_script(db: sqlite3.Connection, script: str) -> None:
@@ -295,6 +299,46 @@ class StateStore:
             db.execute(
                 "ALTER TABLE knowledge_sources ADD COLUMN index_version INTEGER NOT NULL DEFAULT 1"
             )
+
+    @classmethod
+    def _migrate_v5(cls, db: sqlite3.Connection) -> None:
+        """v5: un archivo puede ser fuente de dos cuentas de la misma PC, cada una con su curso.
+
+        SQLite no permite cambiar una restricción, así que la tabla se copia a otra. Conserva sus
+        números y el último que se usó: las citas de las conversaciones apuntan a ellos."""
+        columns = (
+            "id, namespace, course_id, course_name, source_type, title, file_path, file_hash, "
+            "is_active, created_at, word_count, index_version"
+        )
+        cls._run_script(
+            db,
+            f"""
+            CREATE TABLE knowledge_sources_v5 (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                namespace TEXT NOT NULL DEFAULT '',
+                course_id TEXT NOT NULL,
+                course_name TEXT NOT NULL,
+                source_type TEXT NOT NULL,
+                title TEXT NOT NULL,
+                file_path TEXT NOT NULL,
+                file_hash TEXT NOT NULL,
+                is_active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                word_count INTEGER NOT NULL DEFAULT 0,
+                index_version INTEGER NOT NULL DEFAULT 1,
+                UNIQUE (namespace, file_path)
+            );
+            INSERT INTO knowledge_sources_v5 ({columns}) SELECT {columns} FROM knowledge_sources;
+            DELETE FROM sqlite_sequence WHERE name = 'knowledge_sources_v5';
+            INSERT INTO sqlite_sequence (name, seq)
+                SELECT 'knowledge_sources_v5', seq FROM sqlite_sequence
+                WHERE name = 'knowledge_sources';
+            DROP TABLE knowledge_sources;
+            ALTER TABLE knowledge_sources_v5 RENAME TO knowledge_sources;
+            CREATE INDEX idx_knowledge_sources_course_id ON knowledge_sources(course_id);
+            CREATE INDEX idx_knowledge_sources_ns_course ON knowledge_sources(namespace, course_id);
+            """,  # noqa: S608
+        )
 
     @staticmethod
     def _enable_wal(db: sqlite3.Connection) -> None:

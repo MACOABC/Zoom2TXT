@@ -16,11 +16,13 @@ from PySide6.QtWidgets import QLabel
 from ui_fixtures import observe, wait_until, window_for
 
 from zoom2txt.assistant import Assistant
+from zoom2txt.class_cards import save
 from zoom2txt.gui.class_card import CardRow
 from zoom2txt.gui.command_palette import CommandPalette, match_score
 from zoom2txt.gui.highlight import ScreenText
 from zoom2txt.gui.markdown import render_markdown_to_html
 from zoom2txt.gui.reader_dialog import ReaderDialog
+from zoom2txt.knowledge import class_source
 from zoom2txt.library import friendly_title
 from zoom2txt.storage import StateStore, atomic_write
 
@@ -146,6 +148,17 @@ class ReaderTests(AssistantTestCase):
         path.unlink()
         reader = self.reader(path, store=StateStore(self.s), source_id=source)
         self.assertIn("Guía de subredes.", reader.view.toPlainText())
+
+    def test_a_deleted_class_opens_with_what_the_assistant_kept(self):
+        path = self.write("Datos_Semana02_2026-09-01", f"[0:00] {RISK}")
+        ai = Assistant(self.s)
+        source = class_source(self.s, ai.store, path)
+        save(ai.store, source, {"summary": "Riesgos.", "topics": [], "notices": []}, "modelo")
+        path.unlink()
+        reader = self.reader(path, ai=ai, store=ai.store, source_id=source["id"])
+        self.assertIn(RISK, reader.view.toPlainText())
+        self.assertFalse(reader.open_file.isEnabled())
+        self.assertTrue(reader.card.note.isHidden())  # no dice que el texto cambió
 
 
 class ScreenTextTests(unittest.TestCase):

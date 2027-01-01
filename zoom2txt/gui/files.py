@@ -8,10 +8,20 @@ from pathlib import Path
 
 from PySide6.QtCore import QUrl
 from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 
 def open_folder(folder: Path) -> None:
-    folder.mkdir(parents=True, exist_ok=True)
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        QMessageBox.warning(
+            QApplication.activeWindow(),
+            "No se pudo abrir la carpeta",
+            f"{folder}\n\nSi está en otro disco o en la nube, conéctalo y vuelve a intentarlo. "
+            "También puedes elegir otra carpeta en Ajustes → Carpetas.",
+        )
+        return
     QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
 
 

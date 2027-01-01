@@ -6,7 +6,6 @@ quitas del asistente, no regresa hasta que lo añadas otra vez."""
 from __future__ import annotations
 
 import json
-import re
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -21,44 +20,20 @@ from zoom2txt.documents import (
     chunk_sections,
     extract_sections_from_file,
 )
-from zoom2txt.library import NO_COURSE, TXT_SUFFIX, CourseResolver, course_prefix
+from zoom2txt.library import (
+    NO_COURSE,
+    TXT_SUFFIX,
+    CourseResolver,
+    course_prefix,
+    of_another_account,
+    own_files,
+)
 from zoom2txt.search import load, without_repeats
 from zoom2txt.storage import StateStore, digest_cached, file_ok
 from zoom2txt.transcription.timing import spoken_words
 
 REMOVED = "removed_source"  # lo que el estudiante quitó del asistente
-_PROFILE_FOLDER = re.compile(r"[0-9a-f]{20}")
 _FIELDS = ("id", "namespace", "course_id", "course_name", "file_path", "file_hash", "index_version")
-
-
-# ── Archivos de esta cuenta ───────────────────────────────────────
-def _of_another_profile(settings: Settings, store: StateStore, path: Path) -> bool:
-    """¿Está en la carpeta de otra cuenta? Cada una guarda lo suyo en una con su código."""
-    for folder in (settings.transcripts_dir, settings.materials_dir):
-        folder = folder.resolve()
-        if path.is_relative_to(folder):
-            top, *rest = path.relative_to(folder).parts or ("",)
-            if rest and top != store.namespace and _PROFILE_FOLDER.fullmatch(top):
-                return True
-    return False
-
-
-def _files(settings: Settings, store: StateStore, folder: Path, suffixes) -> list[Path]:
-    """Archivos legibles de una carpeta, sin temporales ni los de otra cuenta."""
-    if not folder.is_dir():
-        return []
-    found = []
-    for entry in sorted(folder.iterdir()):
-        if entry.is_dir():
-            foreign = _of_another_profile(settings, store, entry.resolve() / "x")
-            found.extend([] if foreign else sorted(entry.rglob("*")))
-        else:
-            found.append(entry)
-    return [
-        path
-        for path in found
-        if path.suffix.lower() in suffixes and not path.name.startswith((".", "~$"))
-    ]
 
 
 def source_title(path: Path) -> str:
@@ -88,13 +63,11 @@ class Reader:
         if not file_ok(file):
             return None
         path = Path(file).resolve()
-        if _of_another_profile(self.settings, self.store, path):
-            return None
-        saved = next(self._saved("file_path = ?", str(path)), None)
-        if saved and saved["namespace"] not in ("", self.store.namespace):
-            return None
+        for folder in (self.settings.transcripts_dir, self.settings.materials_dir):
+            if of_another_account(folder, path, self.store.namespace):
+                return None
         checksum = digest_cached(path)
-        saved = saved or self._moved(checksum)
+        saved = next(self._saved("file_path = ?", str(path)), None) or self._moved(checksum)
         course = self._course(path, course_id, course_name, saved)
         if saved and saved["file_hash"] == checksum:
             self._relocate(saved, path, course, title)
@@ -108,22 +81,24 @@ class Reader:
         if not chunks:
             return None
         words = sum(spoken_words(section.text) for section in sections)
-        return self._save(path, checksum, course, kind, title or source_title(path), words, chunks)
+        number = saved["id"] if saved else None
+        title = title or source_title(path)
+        return self._save(number, path, checksum, course, kind, title, words, chunks)
 
     def _saved(self, condition: str, value: str) -> Iterable[dict]:
+        """Las fuentes de esta cuenta y, al final, las que una versión antigua dejó sin dueño."""
         with self.store.connect() as db:
             rows = db.execute(
-                f"SELECT {', '.join(_FIELDS)} FROM knowledge_sources WHERE {condition}",  # noqa: S608
-                (value,),
+                f"SELECT {', '.join(_FIELDS)} FROM knowledge_sources "  # noqa: S608
+                f"WHERE namespace IN (?, '') AND {condition} ORDER BY namespace DESC",
+                (self.store.namespace, value),
             ).fetchall()
         return (dict(zip(_FIELDS, row, strict=True)) for row in rows)
 
     def _moved(self, checksum: str) -> dict | None:
         """La misma fuente, si solo cambió de carpeta o de nombre."""
-        for row in self._saved("file_hash = ?", checksum):
-            if row["namespace"] == self.store.namespace and not Path(row["file_path"]).exists():
-                return row
-        return None
+        found = self._saved("file_hash = ?", checksum)
+        return next((row for row in found if _deleted(row["file_path"])), None)
 
     def _course(
         self, path: Path, course_id: str, course_name: str, saved: dict | None
@@ -174,6 +149,7 @@ class Reader:
 
     def _save(
         self,
+        number: int | None,
         path: Path,
         checksum: str,
         course: tuple[str, str],
@@ -181,32 +157,29 @@ class Reader:
         title: str,
         words: int,
         chunks: list,
-    ) -> int | None:
+    ) -> int:
         namespace = self.store.namespace
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
                 """
                 INSERT INTO knowledge_sources
-                    (namespace, course_id, course_name, source_type, title, file_path, file_hash,
-                     created_at, word_count, index_version)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(file_path) DO UPDATE SET
+                    (id, namespace, course_id, course_name, source_type, title, file_path,
+                     file_hash, created_at, word_count, index_version)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT DO UPDATE SET
                     namespace = excluded.namespace, course_id = excluded.course_id,
                     course_name = excluded.course_name, source_type = excluded.source_type,
                     title = excluded.title, file_hash = excluded.file_hash,
                     created_at = excluded.created_at, word_count = excluded.word_count,
                     index_version = excluded.index_version
-                WHERE knowledge_sources.namespace IN ('', excluded.namespace)
                 RETURNING id
                 """,
                 (
-                    namespace, *course, kind, title, str(path), checksum,
+                    number, namespace, *course, kind, title, str(path), checksum,
                     datetime.now(UTC).isoformat(), words, INDEX_VERSION,
                 ),
             ).fetchone()  # fmt: skip
-            if row is None:  # entretanto lo registró otra cuenta
-                return None
             db.execute("DELETE FROM knowledge_chunks WHERE source_id = ?", row)
             db.executemany(
                 "INSERT INTO knowledge_chunks (source_id, course_id, chunk_index, content, metadata_json)"
@@ -257,6 +230,28 @@ class _Found(NamedTuple):
 Progress = Callable[[int, int, str], None]
 
 
+def _readable(folder: Path, store: StateStore, suffixes) -> Iterable[Path]:
+    return (path for path in own_files(folder, store.namespace) if path.suffix.lower() in suffixes)
+
+
+def _deleted(path: str) -> bool:
+    try:
+        return not Path(path).exists()
+    except OSError:  # sin permiso o con el disco ocupado: no quiere decir que no esté
+        return False
+
+
+def _forget_deleted(store: StateStore, folder: Path) -> None:
+    """Lo que el estudiante borró de su carpeta deja de consultarse y de citarse. Lo añadido desde
+    otro lugar se conserva: puede estar en un disco que ahora no está conectado."""
+    if not folder.is_dir():
+        return
+    folder = folder.resolve()
+    for source in store.list_knowledge_sources(all_courses=True):
+        if Path(source["file_path"]).is_relative_to(folder) and _deleted(source["file_path"]):
+            store.delete_knowledge_source(source["id"])
+
+
 def sync_transcripts(
     settings: Settings,
     progress: Progress | None = None,
@@ -280,8 +275,8 @@ def sync_transcripts(
         for job in store.list("job")
         if job.get("txt")
     ]
-    found += [_Found(path) for path in _files(settings, store, settings.transcripts_dir, {".txt"})]
-    return _read_all(reader, found, "transcript", progress, cancelled)
+    found += [_Found(path) for path in _readable(settings.transcripts_dir, store, {".txt"})]
+    return _read_all(reader, found, settings.transcripts_dir, "transcript", progress, cancelled)
 
 
 def sync_materials(
@@ -314,14 +309,15 @@ def sync_materials(
             found.append(_Found(Path(row["path"]), course_id, courses.get(course_id, "")))
     found += [
         _Found(path, *course_of(path))
-        for path in _files(settings, store, settings.materials_dir, SUPPORTED_EXTENSIONS)
+        for path in _readable(settings.materials_dir, store, SUPPORTED_EXTENSIONS)
     ]
-    return _read_all(reader, found, "", progress, cancelled)
+    return _read_all(reader, found, settings.materials_dir, "", progress, cancelled)
 
 
 def _read_all(
     reader: Reader,
     found: list[_Found],
+    folder: Path,
     kind: str,
     progress: Progress | None,
     cancelled: Callable[[], bool],
@@ -347,6 +343,8 @@ def _read_all(
             break
         except Exception as exc:  # noqa: BLE001 — dañado o en uso: se reintenta la próxima vez
             logs.write(f"[i] El asistente no pudo leer {item.path.name}: {exc}")
+    if not cancelled():  # al final: lo que solo cambió de lugar ya se reconoció
+        _forget_deleted(reader.store, folder)
     return ready
 
 
