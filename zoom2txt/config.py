@@ -28,7 +28,6 @@ SETTINGS_FILE = DATA_DIR / "settings.json"
 # Sesión de Blackboard (cookies) y registro de grabaciones ya procesadas
 BB_COOKIES_FILE = DATA_DIR / "bb_cookies.json"
 REGISTRY_FILE = DATA_DIR / "processed.json"
-WEBENGINE_DIR = DATA_DIR / "webengine"
 DEBUG_DIR = DATA_DIR / "debug"
 
 DEFAULT_VIDEOS_DIR = Path.home() / APP_NAME / "Videos clase"

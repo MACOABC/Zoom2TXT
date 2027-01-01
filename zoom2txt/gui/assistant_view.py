@@ -151,7 +151,7 @@ class AssistantView(QWidget):
         splitter.addWidget(self._build_chat())
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
-        splitter.setSizes([290, 700])
+        splitter.setSizes([264, 700])
         outer.addWidget(splitter, 1)
 
     def _build_scope(self) -> QWidget:
@@ -249,12 +249,17 @@ class AssistantView(QWidget):
 
     def _build_tools(self) -> QWidget:
         host = QWidget()
-        flow = widgets.FlowLayout(host, 6)
+        flow = widgets.FlowLayout(host, 4)
         self.tool_btns: dict[str, QPushButton] = {}
         for key in TOOL_ORDER:
             tool = study.TOOLS[key]
-            hint = "\nSi antes escribes un tema en el cuadro, se centra en él."
-            self.tool_btns[key] = self._tool_chip(tool.label, tool.icon, tool.hint + hint)
+            # Con una palabra caben todas en una fila y la conversación gana alto.
+            self.tool_btns[key] = self._tool_chip(
+                tool.label.split()[0],
+                tool.icon,
+                f"{tool.label}. {tool.hint}\n"
+                "Si antes escribes un tema en el cuadro, se centra en él.",
+            )
             self.tool_btns[key].clicked.connect(partial(self.run_tool, key))
             flow.addWidget(self.tool_btns[key])
         self.saved_btn = self._tool_chip(

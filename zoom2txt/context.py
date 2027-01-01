@@ -21,7 +21,7 @@ from zoom2txt.storage import StateStore
 
 # En palabras (~1,6 tokens cada una): por debajo de los 250 000 tokens por minuto gratuitos.
 FULL_WORDS = {"chat": 60_000, "deep": 120_000}
-SAMPLE_WORDS = 40_000
+SAMPLE_WORDS = {"chat": 40_000, "deep": 100_000}
 SEARCH_CHUNKS = {"chat": 24, "deep": 60}
 WIDENED = 8  # los mejores trozos llevan también lo de antes y lo de después
 MAX_TITLES = 80
@@ -60,6 +60,9 @@ class Context:
     note: str = ""  # aclaración para el modelo
     titles: list[str] = field(default_factory=list)  # todo lo que hay, si no se leyó entero
 
+    def words(self) -> int:
+        return sum(len(passage.text.split()) for passage in self.passages)
+
     def block(self) -> str:
         """Los pasajes numerados, tal como los recibe el modelo."""
         lines = ["<fuentes>"]
@@ -93,7 +96,7 @@ def choose(
     """Elige qué leer de esas fuentes para responder.
 
     ``overview`` dice si hace falta un panorama (None: lo decide la pregunta), ``terms`` son
-    palabras fijas que buscar y ``whole=False`` evita leer fuentes enteras."""
+    palabras fijas que buscar y ``whole=False`` lee solo partes, y pocas."""
     if not sources:
         return Context()
     size = "deep" if deep else "chat"
@@ -127,7 +130,8 @@ def choose(
             f"{note} Ningún fragmento contiene las palabras de la pregunta: esto es solo una "
             "muestra de las fuentes. Si no la responde, dilo."
         ).strip()
-    context.mode, context.passages = "sample", _sample(store, sources)
+    context.mode = "sample"
+    context.passages = _sample(store, sources, SAMPLE_WORDS[size if whole else "chat"])
     return context
 
 
@@ -200,13 +204,13 @@ def _found(store: StateStore, sources: list[dict], best: list[Chunk]) -> list[Pa
     return _number([by_id[key] for key in chunks], in_order)
 
 
-def _sample(store: StateStore, sources: list[dict]) -> list[Passage]:
+def _sample(store: StateStore, sources: list[dict], words: int) -> list[Passage]:
     """Partes repartidas a lo largo de cada fuente, tantas en una como en otra. Si hay más
     fuentes que lugares, primero las clases."""
     ordered = sorted(sources, key=study_order)
     classes = [source for source in ordered if source["source_type"] == "transcript"]
     materials = [source for source in ordered if source["source_type"] != "transcript"]
-    places = SAMPLE_WORDS // TARGET_WORDS
+    places = words // TARGET_WORDS
     chosen = spread(classes, places)
     chosen += spread(materials, places - len(chosen))
     chunks = load(store, [source["id"] for source in chosen])

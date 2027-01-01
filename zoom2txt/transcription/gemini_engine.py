@@ -13,6 +13,7 @@ diaria nunca obligan a repetir lo ya transcrito."""
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import shutil
@@ -284,10 +285,20 @@ def write_transcript(transcripts_dir: Path, output_name: str, text: str) -> Path
     return target
 
 
-def finish_class(assembled: AssembledClass, output_name: str, transcripts_dir: Path) -> Path:
-    """Escribe el TXT final; nunca uno vacío."""
+def finish_class(
+    assembled: AssembledClass,
+    output_name: str,
+    transcripts_dir: Path,
+    subtitles: Path | None = None,
+) -> Path:
+    """Escribe el TXT final, nunca uno vacío, y los subtítulos si se pidieron y hay tiempos."""
     if assembled.words:
-        return write_transcript(transcripts_dir, output_name, assembled.text)
+        target = write_transcript(transcripts_dir, output_name, assembled.text)
+        if subtitles and assembled.stats["exact_times"]:
+            words = [word for segment in assembled.segments for word in segment.words or []]
+            with contextlib.suppress(OSError):  # son un extra: el TXT ya está guardado
+                atomic_write(subtitles, timing.to_srt(words))
+        return target
     if assembled.no_speech:
         raise RuntimeError(
             "No se detectó voz en esta grabación (¿micrófono apagado o clase sin audio?). "
@@ -767,8 +778,10 @@ def transcribir_con_gemini(
     use_fallback: bool = True,
     time_marks: bool = False,
     cleanup: bool = True,
+    subtitles: Path | None = None,
 ) -> tuple[Path | None, dict]:
-    """Transcribe ``media`` y guarda ``<nombre>_Para_NotebookLM.txt``.
+    """Transcribe ``media`` y guarda ``<nombre>_Para_NotebookLM.txt`` y, si se indica dónde,
+    sus subtítulos.
 
     Con ``store`` recuerda entre clases qué modelo agotó su cuota diaria.
     Devuelve (ruta, estadísticas). Ruta None si se pausó."""
@@ -790,7 +803,7 @@ def transcribir_con_gemini(
     )
     if job.run() is None or job.assembled is None:
         return None, job.stats
-    target = finish_class(job.assembled, output_name, transcripts_dir)
+    target = finish_class(job.assembled, output_name, transcripts_dir, subtitles)
     models = " + ".join(f"{model_name(m)} ×{n}" for m, n in sorted(job.stats["models"].items()))
     parts = [
         f"{job.assembled.words} palabras",

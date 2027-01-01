@@ -1,228 +1,72 @@
-"""Ventana de login de Blackboard con navegador integrado.
+"""Entrar a Blackboard: la página del campus en un navegador propio de la app.
 
-Restaura cookies cifradas y usa credenciales del campus si se guardaron
-explícitamente. El acceso SSO o MFA se completa en la página institucional.
-"""
+La contraseña guardada se escribe solo en el formulario del campus, nunca en un proveedor de
+acceso externo, y de ese navegador la app conserva únicamente las cookies del campus."""
 
 from __future__ import annotations
 
-from PySide6.QtCore import QTimer, QUrl
+from PySide6.QtCore import QDateTime, QTimer, QUrl
 from PySide6.QtNetwork import QNetworkCookie
 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile
 from PySide6.QtWebEngineWidgets import QWebEngineView
-from PySide6.QtWidgets import (
-    QDialog,
-    QFormLayout,
-    QHBoxLayout,
-    QLabel,
-    QLineEdit,
-    QPushButton,
-    QVBoxLayout,
-    QWidget,
-)
+from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QLineEdit, QProgressBar, QVBoxLayout
 
-from zoom2txt.config import BB_COOKIES_FILE, WEBENGINE_DIR
+from zoom2txt.auth import credentials
+from zoom2txt.blackboard.browser_login import native_login_script
+from zoom2txt.config import BB_COOKIES_FILE
+from zoom2txt.gui import widgets
+from zoom2txt.security import read_private_json
+
+CHECK_MS, MAX_CHECKS = 750, 30  # cuánto esperar a que aparezca el formulario del campus
+SETTLE_MS = 1200  # al entrar, margen para que lleguen las últimas cookies de la sesión
+ASKS_PASSWORD = "!!document.querySelector('input[name=\"password\"]')"
 
 
-class BlackboardLoginDialog(QDialog):
-    """exec() → Accepted deja las cookies en self.cookies."""
+class CampusBrowser(QWebEngineView):
+    """Navegador que no deja nada en el disco y junta las cookies del campus."""
 
-    def __init__(self, base_url: str, parent=None, user="", password=None):
+    def __init__(self, base_url: str, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Iniciar sesión en Blackboard")
-        self.resize(980, 720)
-        self._base_url = base_url.rstrip("/")
         self.cookies: list[dict] = []
-        self._done = False
-        self._user = user
-        from zoom2txt.auth.credentials import get_blackboard_password
+        self._base = QUrl(base_url)
+        profile = QWebEngineProfile(self)
+        store = profile.cookieStore()
+        store.cookieAdded.connect(self._keep)
+        for entry in self._saved(base_url):
+            store.setCookie(_to_cookie(entry), self._base)
+        page = QWebEnginePage(profile, self)
+        page.newWindowRequested.connect(lambda request: request.openIn(page))
+        self.setPage(page)
 
-        self._password = (
-            password if password is not None else get_blackboard_password(base_url, user)
-        )
-        self._submitted = False
-        self._checks = 0
+    def run(self, script: str, callback) -> None:
+        self.page().runJavaScript(script, callback)
 
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        hint = QLabel(self._initial_hint())
-        hint.setObjectName("muted")
-        hint.setWordWrap(True)
-        hint.setContentsMargins(24, 12, 24, 12)
-        hint.setMinimumHeight(56)
-        lay.addWidget(hint)
-        self._hint = hint
-        self._credentials_panel = QWidget(self)
-        panel_layout = QVBoxLayout(self._credentials_panel)
-        panel_layout.setContentsMargins(24, 4, 24, 12)
-        form = QFormLayout()
-        self._user_edit = QLineEdit(user)
-        self._pass_edit = QLineEdit()
-        self._pass_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self._pass_edit.setPlaceholderText(
-            "Contraseña de Blackboard · se guarda en el almacén seguro"
-        )
-        form.addRow("Usuario del campus", self._user_edit)
-        form.addRow("Contraseña", self._pass_edit)
-        panel_layout.addLayout(form)
-        buttons = QHBoxLayout()
-        self._save_login_btn = QPushButton("Guardar y conectar automáticamente")
-        self._save_login_btn.clicked.connect(self._save_and_connect)
-        buttons.addWidget(self._save_login_btn)
-        from zoom2txt.auth.credentials import get_zoom_password
+    def close_page(self) -> None:
+        """La página se borra antes que su perfil: al revés, el navegador puede caerse."""
+        self.stop()
+        page = self.page()
+        profile = page.profile()
+        page.deleteLater()
+        profile.deleteLater()
 
-        self._legacy_btn = QPushButton("Usar la contraseña guardada en la versión anterior")
-        self._legacy_btn.clicked.connect(self._use_legacy_password)
-        self._legacy_btn.setVisible(bool(get_zoom_password(user)))
-        buttons.addWidget(self._legacy_btn)
-        panel_layout.addLayout(buttons)
-        lay.addWidget(self._credentials_panel)
-        self._credentials_panel.setVisible(not bool(self._password))
+    def _from_campus(self, domain: str) -> bool:
+        host, domain = self._base.host().lower(), domain.lstrip(".").lower()
+        return bool(domain) and (host == domain or host.endswith("." + domain))
 
-        WEBENGINE_DIR.mkdir(parents=True, exist_ok=True)
-        self._profile = QWebEngineProfile(self)
-        self._profile.setPersistentCookiesPolicy(
-            QWebEngineProfile.PersistentCookiesPolicy.NoPersistentCookies
-        )
-        self._profile.cookieStore().cookieAdded.connect(self._on_cookie)
-
-        self._view = QWebEngineView(self)
-        self._page = QWebEnginePage(self._profile, self._view)
-        self._view.setPage(self._page)
-        self._view.urlChanged.connect(self._on_url_changed)
-        self._view.loadFinished.connect(lambda _: self._try_login())
-        lay.addWidget(self._view, 1)
-
-        self._restore_cookies()
-        self._login_timer = QTimer(self)
-        self._login_timer.setInterval(750)
-        self._login_timer.timeout.connect(self._try_login)
-        if self._password:
-            self._login_timer.start()
-
-        self._view.load(QUrl(self._base_url))
-
-    def _initial_hint(self):
-        if not self._password:
-            return (
-                "Todavía no hay una contraseña guardada para este Blackboard. "
-                "Si la ingresaste en la versión anterior, pulsa «Usar la contraseña guardada» "
-                "para reutilizarla si es la misma que usas en el campus. También puedes guardarla aquí una sola vez."
-            )
-        return (
-            "Reconectando automáticamente con tu sesión y contraseña guardadas de Blackboard. "
-            "Si la universidad exige una verificación adicional, complétala en su página."
-        )
-
-    def _use_legacy_password(self):
-        from zoom2txt.auth.credentials import get_zoom_password
-
-        previous = get_zoom_password(self._user)
-        if not previous:
-            self._hint.setText(
-                "No se encontró la credencial anterior. Guarda tu acceso al campus una sola vez."
-            )
-            return
-        self._store_and_connect(self._user, previous)
-
-    def _save_and_connect(self):
-        user = self._user_edit.text().strip()
-        password = self._pass_edit.text()
-        if not user or not password:
-            self._hint.setText(
-                "Completa tu usuario y contraseña de Blackboard para guardarlos y conectar."
-            )
-            return
-        if user != self._user:
-            self._hint.setText(
-                "Para cambiar de cuenta institucional, usa Ajustes → Cuentas. Así se mantiene separado el historial de cada cuenta."
-            )
-            return
-        self._store_and_connect(user, password)
-
-    def _store_and_connect(self, user, password):
-        from zoom2txt.auth.credentials import set_blackboard_password
-
-        try:
-            set_blackboard_password(self._base_url, user, password)
-        except Exception:
-            self._hint.setText(
-                "No se pudo guardar el acceso en el almacén seguro. Puedes entrar en la página del campus; no se guardará la contraseña en texto plano."
-            )
-            return
-        self._user = user
-        self._password = password
-        self._submitted = False
-        self._checks = 0
-        self._pass_edit.clear()
-        self._credentials_panel.hide()
-        self._hint.setText("Acceso de Blackboard guardado. Conectando automáticamente…")
-        self._login_timer.start()
-        self._try_login()
-
-    def _restore_cookies(self):
-        from zoom2txt.security import read_private_json
-
+    def _saved(self, base_url: str) -> list[dict]:
+        """La sesión anterior, si es de este campus: quizá todavía sirva."""
         try:
             saved = read_private_json(BB_COOKIES_FILE)
-            if not isinstance(saved, dict) or saved.get("base") != self._base_url:
-                return
-            from PySide6.QtCore import QDateTime
-
-            for entry in saved.get("cookies", []):
-                host = QUrl(self._base_url).host().lower()
-                domain = entry.get("domain", "").lstrip(".").lower()
-                if not domain or not (host == domain or host.endswith("." + domain)):
-                    continue
-                cookie = QNetworkCookie(entry["name"].encode(), entry["value"].encode())
-                cookie.setDomain(entry["domain"])
-                cookie.setPath(entry.get("path", "/"))
-                cookie.setSecure(entry.get("secure", True))
-                cookie.setHttpOnly(entry.get("httponly", True))
-                if entry.get("expires"):
-                    cookie.setExpirationDate(QDateTime.fromSecsSinceEpoch(entry["expires"]))
-                self._profile.cookieStore().setCookie(cookie, QUrl(self._base_url))
+            if not isinstance(saved, dict) or saved.get("base") != base_url:
+                return []
+            return [
+                entry for entry in saved.get("cookies", []) if self._from_campus(entry["domain"])
+            ]
         except (OSError, ValueError, KeyError, TypeError, RuntimeError):
-            return
+            return []
 
-    def _try_login(self):
-        if self._done or self._submitted or not self._password or self._checks >= 30:
-            self._login_timer.stop()
-            return
-        self._checks += 1
-        from zoom2txt.blackboard.browser_login import native_login_script
-
-        self._page.runJavaScript(
-            native_login_script(self._base_url, self._user, self._password), self._login_result
-        )
-
-    def _login_result(self, result):
-        if result == "submitted":
-            self._submitted = True
-            self._password = None
-            self._login_timer.stop()
-            self._hint.setText(
-                "Acceso automático enviado. Si el campus solicita otra comprobación, complétala aquí. No se repetirán intentos con una contraseña rechazada."
-            )
-        elif result == "external":
-            self._hint.setText(
-                "Tu universidad usa un proveedor de acceso externo. Inicia sesión o completa su verificación aquí; la contraseña del campus no se enviará automáticamente a otro sitio."
-            )
-        elif result == "missing" and self._checks >= 30:
-            self._hint.setText(
-                "El formulario no está disponible para completar el acceso automático. Puedes iniciar sesión en la página; se conservará la sesión para las próximas búsquedas."
-            )
-
-    def done(self, result):
-        self._login_timer.stop()
-        self._password = None
-        self._view.stop()
-        super().done(result)
-
-    def _on_cookie(self, cookie) -> None:
-        host = QUrl(self._base_url).host().lower()
-        domain = cookie.domain().lstrip(".").lower()
-        if not domain or not (host == domain or host.endswith("." + domain)):
+    def _keep(self, cookie: QNetworkCookie) -> None:
+        if not self._from_campus(cookie.domain()):
             return
         entry = {
             "name": bytes(cookie.name()).decode("utf-8", "replace"),
@@ -235,27 +79,235 @@ class BlackboardLoginDialog(QDialog):
             if cookie.isSessionCookie()
             else cookie.expirationDate().toSecsSinceEpoch(),
         }
-        # reemplaza si ya existía (mismo nombre+dominio)
-        self.cookies = [
-            c
-            for c in self.cookies
-            if not (
-                c["name"] == entry["name"]
-                and c["domain"] == entry["domain"]
-                and c["path"] == entry["path"]
-            )
-        ]
+        same = ("name", "domain", "path")
+        self.cookies = [c for c in self.cookies if any(c[key] != entry[key] for key in same)]
         self.cookies.append(entry)
 
-    def _on_url_changed(self, url: QUrl) -> None:
-        # Tras el login, Blackboard Ultra aterriza en /ultra/...
-        if (
-            self._done
-            or not url.path().startswith("/ultra")
-            or url.host() != QUrl(self._base_url).host()
-            or url.scheme() != "https"
-        ):
+
+def _to_cookie(entry: dict) -> QNetworkCookie:
+    cookie = QNetworkCookie(entry["name"].encode(), entry["value"].encode())
+    cookie.setDomain(entry["domain"])
+    cookie.setPath(entry.get("path", "/"))
+    cookie.setSecure(entry.get("secure", True))
+    cookie.setHttpOnly(entry.get("httponly", True))
+    if entry.get("expires"):
+        cookie.setExpirationDate(QDateTime.fromSecsSinceEpoch(entry["expires"]))
+    return cookie
+
+
+class BlackboardLoginDialog(QDialog):
+    """``exec()`` devuelve Accepted si se entró; la sesión queda en ``cookies``."""
+
+    def __init__(self, base_url: str, parent=None, user: str = "", browser=None):
+        super().__init__(parent)
+        self._base_url = base_url.rstrip("/")
+        self._user = user
+        self._password = credentials.get_blackboard_password(self._base_url, user) or ""
+        self._checks = 0
+        self._sent = self._entered = False
+        self.setWindowTitle("Entrar a Blackboard")
+        self.resize(980, 740)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 16, 18, 14)
+        lay.setSpacing(10)
+        self.banner = widgets.Banner()
+        self.banner.action.clicked.connect(self._on_action)
+        lay.addWidget(self.banner)
+        lay.addWidget(self._build_password_card())
+        self.progress = QProgressBar()
+        self.progress.setProperty("thin", "true")
+        self.progress.setTextVisible(False)
+        policy = self.progress.sizePolicy()
+        policy.setRetainSizeWhenHidden(True)
+        self.progress.setSizePolicy(policy)
+        lay.addWidget(self.progress)
+        self.browser = browser or CampusBrowser(self._base_url, self)
+        lay.addWidget(self.browser, 1)
+        lay.addLayout(self._build_footer())
+
+        self._timer = QTimer(self)
+        self._timer.setInterval(CHECK_MS)
+        self._timer.timeout.connect(self._fill)
+        self.browser.loadStarted.connect(self._on_started)
+        self.browser.loadProgress.connect(self.progress.setValue)
+        self.browser.loadFinished.connect(self._on_finished)
+        self.browser.urlChanged.connect(self._on_url)
+        self._start()
+        self.browser.load(QUrl(self._base_url))
+        self.browser.setFocus()
+
+    @property
+    def cookies(self) -> list[dict]:
+        return self.browser.cookies
+
+    def _build_password_card(self) -> widgets.Card:
+        self.card = widgets.Card(
+            "Entrar sin escribirla cada vez",
+            "Tu contraseña queda en el almacén seguro del sistema y la app solo la escribe en la "
+            "página de tu campus.",
+        )
+        self.password = QLineEdit()
+        self.password.setEchoMode(QLineEdit.EchoMode.Password)
+        self.password.setPlaceholderText("Tu contraseña de Blackboard")
+        self.password.returnPressed.connect(lambda: self._save(self.password.text()))
+        form = widgets.Form()
+        form.add("Usuario", QLabel(self._user))
+        form.add("Contraseña", self.password)
+        self.card.body.addLayout(form)
+        row = QHBoxLayout()
+        row.addStretch()
+        self.legacy_btn = widgets.button("Usar la de la versión anterior", None, "ghost")
+        self.legacy_btn.clicked.connect(
+            lambda: self._save(credentials.get_zoom_password(self._user) or "")
+        )
+        self.legacy_btn.setVisible(bool(credentials.get_zoom_password(self._user)))
+        row.addWidget(self.legacy_btn)
+        self.save_btn = widgets.button("Guardar y entrar", "log-in", "primary")
+        self.save_btn.clicked.connect(lambda: self._save(self.password.text()))
+        row.addWidget(self.save_btn)
+        self.card.body.addLayout(row)
+        self.card.hide()
+        return self.card
+
+    def _build_footer(self) -> QHBoxLayout:
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        row.addWidget(widgets.icon_label("globe", "MUTED", 15))
+        self.place = QLabel(QUrl(self._base_url).host())
+        self.place.setObjectName("muted")
+        self.place.setToolTip("La página que estás viendo")
+        row.addWidget(self.place, 1)
+        reload = widgets.button("Recargar", "refresh-cw", "ghost")
+        reload.clicked.connect(self._reload)
+        row.addWidget(reload)
+        cancel = widgets.button("Cancelar", None, "secondary")
+        cancel.clicked.connect(self.reject)
+        row.addWidget(cancel)
+        for button in (self.save_btn, self.legacy_btn, reload, cancel, self.banner.action):
+            button.setAutoDefault(False)  # Enter es de la página y de la contraseña
+        return row
+
+    # ── Mensajes ──────────────────────────────────────────────────
+    def _say(self, text: str, tone: str = "info", action: str = "") -> None:
+        self.banner.show_message(text, tone)
+        self.banner.action.setText(action)
+        self.banner.action.setVisible(bool(action))
+
+    def _offer(self) -> str:
+        """El botón para guardar la contraseña, si tiene sentido."""
+        return "Guardar mi contraseña" if self._user and self.card.isHidden() else ""
+
+    def _start(self) -> None:
+        if self._password:
+            self._say("Entrando con tu contraseña guardada…")
+            self._timer.start()
+        else:
+            self._ask_to_sign_in()
+
+    def _ask_to_sign_in(self) -> None:
+        self._say(
+            "Inicia sesión en la página de tu campus. Al entrar, esta ventana se cierra sola.",
+            action=self._offer(),
+        )
+
+    def _on_action(self) -> None:
+        if self.banner.tone() == "error":
+            self._reload()
+        else:
+            self.card.show()
+            self.password.setFocus()
+            self._ask_to_sign_in()
+
+    # ── La página ─────────────────────────────────────────────────
+    def _reload(self) -> None:
+        self.browser.load(self.browser.url() if self.browser.url().isValid() else QUrl(self._base_url))
+
+    def _on_started(self) -> None:
+        self.progress.setValue(0)
+        self.progress.show()
+        if self.banner.tone() == "error":
+            self._start()
+
+    def _on_finished(self, loaded: bool) -> None:
+        self.progress.hide()
+        if self._entered:
             return
-        self._done = True
-        # pequeño margen para que lleguen las últimas cookies de sesión
-        QTimer.singleShot(1200, self.accept)
+        if not loaded:
+            self._say(
+                "No se pudo abrir la página de tu campus. Revisa tu conexión a internet.",
+                "error",
+                "Reintentar",
+            )
+        elif self._sent:
+            self.browser.run(ASKS_PASSWORD, self._on_checked)
+        else:
+            self._fill()
+
+    def _on_url(self, url: QUrl) -> None:
+        self.place.setText(url.host())
+        campus = url.scheme() == "https" and url.host() == QUrl(self._base_url).host()
+        if self._entered or not campus or not url.path().startswith("/ultra"):
+            return
+        self._entered = True  # Blackboard Ultra siempre abre ahí después de entrar
+        self._say("Listo, ya entraste.", "success")
+        QTimer.singleShot(SETTLE_MS, self, self.accept)
+
+    # ── Contraseña guardada ───────────────────────────────────────
+    def _fill(self) -> None:
+        """Escribe la contraseña en el formulario del campus. Se envía una sola vez."""
+        if self._entered or self._sent or not self._password or self._checks >= MAX_CHECKS:
+            self._timer.stop()
+            return
+        self._checks += 1
+        script = native_login_script(self._base_url, self._user, self._password)
+        self.browser.run(script, self._on_filled)
+
+    def _on_filled(self, result: str) -> None:
+        if result == "submitted":
+            self._sent = True
+            self._password = ""
+            self._timer.stop()
+            self._say("Contraseña enviada. Si tu campus pide otra verificación, complétala aquí.")
+        elif result == "external":
+            self._say(
+                "Tu universidad usa otra página para entrar. Inicia sesión aquí: la app no envía "
+                "tu contraseña a ese sitio."
+            )
+        elif self._checks >= MAX_CHECKS:
+            self._ask_to_sign_in()
+
+    def _on_checked(self, asks_again: bool) -> None:
+        if asks_again and not self._entered:
+            self._say(
+                "Tu campus no aceptó la contraseña guardada. Escríbela en la página o guárdala de "
+                "nuevo.",
+                "warning",
+                self._offer(),
+            )
+
+    def _save(self, password: str) -> None:
+        if not password:
+            self.password.setFocus()
+            return
+        try:
+            credentials.set_blackboard_password(self._base_url, self._user, password)
+        except Exception:  # noqa: BLE001 — cada llavero falla a su manera
+            self._say(
+                "El almacén seguro del sistema no está disponible y la app no guarda contraseñas en "
+                "texto plano. Entra en la página de tu campus.",
+                "warning",
+            )
+            return
+        self.password.clear()
+        self.card.hide()
+        self._password = password
+        self._checks = 0
+        self._sent = False
+        self._start()
+        self._fill()
+
+    def done(self, result: int) -> None:
+        self._timer.stop()
+        self._password = ""
+        self.browser.close_page()
+        super().done(result)

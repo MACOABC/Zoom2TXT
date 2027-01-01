@@ -5,7 +5,6 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtWidgets import (
-    QFormLayout,
     QHBoxLayout,
     QLabel,
     QMessageBox,
@@ -143,13 +142,11 @@ class FoldersPage(_Page):
             "Puedes dejar estas y cambiarlas cuando quieras en Ajustes.",
         )
         self._settings = settings
-        form = QFormLayout()
-        form.setVerticalSpacing(12)
-        form.setHorizontalSpacing(16)
+        form = widgets.Form()
         self.transcripts = PathField(str(settings.transcripts_dir))
         self.videos = PathField(str(settings.videos_dir))
-        form.addRow("Transcripciones", self.transcripts)
-        form.addRow("Videos", self.videos)
+        form.add("Transcripciones", self.transcripts)
+        form.add("Videos", self.videos)
         self.lay.addLayout(form)
         self.lay.addStretch()
 
@@ -177,6 +174,9 @@ class SetupWizard(widgets.WaitForWorkers, QWizard):
             (QWizard.WizardButton.CancelButton, "Ahora no"),
         ):
             self.setButtonText(button, text)
+        for button in (QWizard.WizardButton.NextButton, QWizard.WizardButton.FinishButton):
+            self.button(button).setProperty("variant", "primary")
+            widgets.repolish(self.button(button))  # Qt ya lo había dibujado como uno cualquiera
         for page in (
             WelcomePage(), AccountPage(settings), KeyPage(settings), FoldersPage(settings)
         ):  # fmt: skip

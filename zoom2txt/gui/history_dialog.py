@@ -62,7 +62,7 @@ class HistoryDialog(QDialog):
         outer.addWidget(title)
 
         self.jobs = widgets.data_table(
-            (("Clase", 400), ("Estado", 180), ("Fecha", 116), ("Detalle", 0)), status=1, select=True
+            (("Clase", 0), ("Estado", 170), ("Fecha", 110), ("Detalle", 300)), status=1, select=True
         )
         self.omitted = widgets.data_table(
             (("Clase", 0), ("Motivo", 250), ("Fecha", 116)), select=True

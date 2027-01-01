@@ -9,13 +9,14 @@ import test_hardening as base
 from cache_fixtures import saved_class, without_network
 from PySide6.QtCore import QMimeData, QPointF, Qt, QUrl
 from PySide6.QtGui import QCloseEvent, QDropEvent
-from PySide6.QtWidgets import QMessageBox
+from PySide6.QtWidgets import QLabel, QMessageBox
 from ui_fixtures import class_item, observe, save_inventory, wait_until, window_for
 
 from zoom2txt import config
 from zoom2txt.blackboard.registry import Registry
 from zoom2txt.core import pipeline
 from zoom2txt.gui import main_window, style
+from zoom2txt.gui.classes_view import COURSE, NAME
 from zoom2txt.gui.main_window import (
     COPY_RETRY_MINUTES,
     NAV_ORDER,
@@ -110,6 +111,39 @@ class NavigationTests(unittest.TestCase):
                     base.APP.processEvents()
                     self.assertLessEqual(window.width(), 1000)
                     self.assertLessEqual(window.stack.page().minimumSizeHint().width(), 768)
+
+    def test_a_narrow_window_keeps_the_course_readable(self):
+        save_inventory(self.s, [class_item(1)])
+        with window_for(self.s) as window:
+            window.navigate(PAGE_CLASSES)
+            window.show()
+            table = window.classes.table
+            for width, hidden in ((1300, False), (900, True), (1300, False)):
+                with self.subTest(width=width):
+                    window.resize(width, 700)
+                    done = wait_until(lambda h=hidden: table.isColumnHidden(NAME) == h, 2)
+                    self.assertTrue(done)
+                    self.assertGreater(table.columnWidth(COURSE), 150)
+            self.assertEqual(window.classes.selected()[0]["name"], "Clase de prueba 1")
+
+    def test_no_text_is_cut(self):
+        """Qt calcula mal el alto de un texto de varias líneas si su etiqueta está alineada o si
+        algún contenedor no pregunta cuánto necesita con ese ancho."""
+
+        def cut(label):
+            need = label.heightForWidth(label.width()) if label.wordWrap() else 0
+            return label.isVisible() and label.text() and label.height() < need
+
+        with window_for(self.s) as window:
+            window.show()
+            for width, height in ((960, 640), (1240, 800)):
+                window.resize(width, height)
+                for page in NAV_ORDER:
+                    window.navigate(page)
+                    texts = window.findChildren(QLabel)
+                    settled = wait_until(lambda texts=texts: not any(map(cut, texts)), 2)
+                    with self.subTest(page=PAGES[page][1], width=width):
+                        self.assertTrue(settled, [label.text() for label in texts if cut(label)])
 
     def test_the_sidebar_counts_pending_classes(self):
         save_inventory(self.s, [class_item(1), class_item(2)])

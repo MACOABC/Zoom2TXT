@@ -283,6 +283,19 @@ class PipelineTests(unittest.TestCase):
         self.assertIsNone(result)
         self.assertTrue(StateStore(self.s).get("job", key)["paused"])
 
+    def test_subtitles_go_with_the_video_that_is_kept(self):
+        with self.normal() as tr:
+            self.run_pipe()
+            self.s.delete_local_video = True
+            self.run_pipe("b" * 24)
+        kept, dropped = (call.kwargs["subtitles"] for call in tr.call_args_list)
+        video = Path(StateStore(self.s).get("job", KEY)["video"])
+        self.assertEqual((kept, dropped), (video.with_suffix(".srt"), None))
+        # Si después se elige borrar los videos, sus subtítulos no quedan sueltos.
+        kept.write_text("1", encoding="utf-8")
+        self.run_pipe()
+        self.assertFalse(video.exists() or kept.exists())
+
     def test_auto_delete_requires_positive_quality_and_matching_video(self):
         self.s.delete_local_video = True
         store = StateStore(self.s)

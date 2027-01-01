@@ -7,6 +7,7 @@ import unittest
 from datetime import date
 from types import SimpleNamespace as NS
 from unittest.mock import patch
+from urllib.parse import parse_qsl, urlsplit
 
 from assistant_fixtures import AssistantTestCase
 
@@ -219,6 +220,21 @@ class AgendaTests(CardCase):
         self.assertEqual(self.agenda(), [])
         class_cards.set_done(self.store, item, done=False)
         self.assertEqual(self.agenda(), [("Informe", "2026-09-17")])
+
+    def test_a_date_can_go_to_your_calendar(self):
+        self.class_with(
+            "Curso_Semana03_2026-09-08",
+            [("entrega", "Informe & anexos", "2026-09-17", False), ("examen", "Parcial", "2026-10-12", True)],
+        )
+        urls = [urlsplit(class_cards.calendar_url(i)) for i in class_cards.agenda(self.store, self.TODAY)]
+        day, week = (dict(parse_qsl(url.query)) for url in urls)
+        self.assertEqual(urls[0].netloc, "calendar.google.com")
+        self.assertEqual((day["text"], day["dates"]), ("Entrega · Curso c1", "20260917/20260918"))
+        self.assertEqual(
+            day["details"],
+            "Informe & anexos\n\nLo dijo el profesor en: Semana 3 · 08/09/2026 (min 5)",
+        )
+        self.assertEqual(week["dates"], "20261012/20261019")
 
     def test_a_class_removed_from_the_assistant_leaves_the_agenda(self):
         source = self.class_with("Curso_Semana03_2026-09-08", [("entrega", "Informe", "2026-09-17", False)])

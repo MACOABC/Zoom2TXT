@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QApplication,
     QHBoxLayout,
@@ -17,7 +18,7 @@ from PySide6.QtWidgets import (
 
 from zoom2txt.ai_models import model_label
 from zoom2txt.blackboard.weeks import short_date
-from zoom2txt.class_cards import Upcoming, to_markdown
+from zoom2txt.class_cards import Upcoming, calendar_url, to_markdown
 from zoom2txt.gui import widgets
 from zoom2txt.library import friendly_title
 
@@ -96,6 +97,10 @@ class AgendaRow(CardRow):
         if item.day:
             chip.setToolTip(day_text(item.day, notice["whole_week"]))
         self.row.addWidget(chip, 0, Qt.AlignmentFlag.AlignTop)
+        if item.day:
+            save = widgets.icon_button("calendar-days", "Agregar a tu Google Calendar")
+            save.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(calendar_url(item))))
+            self.row.addWidget(save, 0, Qt.AlignmentFlag.AlignTop)
         finish = widgets.icon_button("check", "Listo: quitarlo de la agenda")
         finish.clicked.connect(self.done)
         self.row.addWidget(finish, 0, Qt.AlignmentFlag.AlignTop)

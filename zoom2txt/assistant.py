@@ -21,7 +21,7 @@ from zoom2txt.ai_gateway import (
 from zoom2txt.ai_models import ModelRouter
 from zoom2txt.citations import cite, cite_item, without_marks
 from zoom2txt.config import Settings, load_gemini_api_key
-from zoom2txt.context import Context, Hint, choose
+from zoom2txt.context import SAMPLE_WORDS, Context, Hint, choose
 from zoom2txt.storage import StateStore
 
 HISTORY_MESSAGES = 6
@@ -185,13 +185,13 @@ class Assistant:
     def _attempt[T](
         self, read: Callable[[bool], Context], answer: Callable[[Context], T]
     ) -> tuple[Context, T]:
-        """Lee y pregunta. Si el texto entero pasa del límite gratuito por minuto, prueba con
-        partes."""
+        """Lee y pregunta. Si tanto texto pasa del límite gratuito por minuto, prueba con menos."""
         context = read(True)
         try:
             return context, answer(context)
         except RateLimitExceededError as exc:
-            if context.mode != "full" or exc.daily:
+            lighter = context.mode == "full" or context.words() > SAMPLE_WORDS["chat"]
+            if exc.daily or not lighter:
                 raise
         context = read(False)
         return context, answer(context)

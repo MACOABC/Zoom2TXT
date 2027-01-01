@@ -22,6 +22,7 @@ from PySide6.QtCore import (
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractButton,
+    QFormLayout,
     QFrame,
     QGraphicsOpacityEffect,
     QHBoxLayout,
@@ -663,8 +664,8 @@ class EmptyState(QWidget):
         self.text.setObjectName("muted")
         self.text.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.text.setWordWrap(True)
-        self.text.setMaximumWidth(460)
-        lay.addWidget(self.text, 0, Qt.AlignmentFlag.AlignHCenter)
+        # Sin alineación propia: con ella Qt reserva un alto y luego lo dibuja más angosto.
+        lay.addWidget(self.text)
         self.button = QPushButton(action)
         self.button.setProperty("variant", "primary")
         self.button.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -695,7 +696,7 @@ class Banner(QFrame):
         lay.setSpacing(10)
         self.icon = QLabel()
         self.icon.setFixedSize(16, 16)
-        lay.addWidget(self.icon, 0, Qt.AlignmentFlag.AlignTop)
+        lay.addWidget(self.icon, 0, Qt.AlignmentFlag.AlignVCenter)
         self.label = QLabel(text)
         self.label.setWordWrap(True)
         self.label.setTextFormat(Qt.TextFormat.PlainText)
@@ -705,7 +706,7 @@ class Banner(QFrame):
         self.action.setProperty("variant", "secondary")
         self.action.setCursor(Qt.CursorShape.PointingHandCursor)
         self.action.setVisible(bool(action))
-        lay.addWidget(self.action, 0, Qt.AlignmentFlag.AlignTop)
+        lay.addWidget(self.action, 0, Qt.AlignmentFlag.AlignVCenter)
         self._tone = ""
         self.set_tone(tone)
 
@@ -772,9 +773,9 @@ class ElidedLabel(QLabel):
 
     def _elide(self) -> None:
         metrics = QFontMetrics(self.font())
-        super().setText(
-            metrics.elidedText(self._full, Qt.TextElideMode.ElideRight, max(10, self.width() - 2))
-        )
+        fits = metrics.elidedText(self._full, Qt.TextElideMode.ElideRight, max(10, self.width() - 2))
+        # Un «Si…» no dice nada: mejor el espacio en blanco.
+        super().setText(fits if fits == self._full or len(fits) > 7 else "")
 
 
 # ── Toasts ────────────────────────────────────────────────────────
@@ -934,6 +935,25 @@ class Card(QFrame):
     def set_subtitle(self, text: str) -> None:
         self.subtitle_label.setText(text)
         self.subtitle_label.setVisible(bool(text))
+
+
+class Form(QFormLayout):
+    """Campos uno debajo de otro, con su etiqueta a la misma altura."""
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setContentsMargins(0, 0, 0, 0)
+        self.setVerticalSpacing(10)
+        self.setHorizontalSpacing(16)
+        self.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        self.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+
+    def add(self, text: str, field: QWidget) -> None:
+        label = QLabel(text)
+        label.setBuddy(field)
+        # Qt le da a la etiqueta menos alto que al campo y queda unos píxeles por encima.
+        label.setMinimumHeight(field.sizeHint().height())
+        self.addRow(label, field)
 
 
 class WeekStrip(QWidget):

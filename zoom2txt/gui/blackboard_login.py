@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from PySide6.QtCore import Signal
-from PySide6.QtWidgets import QFormLayout, QLineEdit, QMessageBox, QWidget
+from PySide6.QtWidgets import QLineEdit, QMessageBox, QWidget
 
 from zoom2txt.auth.credentials import get_blackboard_password, set_blackboard_password
 from zoom2txt.blackboard.client import BlackboardClient
@@ -15,6 +15,7 @@ from zoom2txt.config import (
     clean_blackboard_url,
     validate_blackboard_url,
 )
+from zoom2txt.gui import widgets
 
 
 def connect_blackboard(parent: QWidget, settings: Settings, log: Callable[[str], None]) -> bool:
@@ -22,7 +23,9 @@ def connect_blackboard(parent: QWidget, settings: Settings, log: Callable[[str],
     from zoom2txt.gui.login_webview import BlackboardLoginDialog
 
     dialog = BlackboardLoginDialog(settings.blackboard_url, parent, user=settings.zoom_user)
-    if dialog.exec() != dialog.DialogCode.Accepted:
+    entered = dialog.exec() == dialog.DialogCode.Accepted
+    dialog.deleteLater()  # con ella se va todo un navegador
+    if not entered:
         return False
     client = BlackboardClient(settings.blackboard_url, log)
     try:
@@ -42,10 +45,7 @@ class AccountForm(QWidget):
     def __init__(self, settings: Settings, parent=None):
         super().__init__(parent)
         self._current = clean_blackboard_url(settings.blackboard_url), settings.zoom_user
-        form = QFormLayout(self)
-        form.setContentsMargins(0, 0, 0, 0)
-        form.setVerticalSpacing(12)
-        form.setHorizontalSpacing(16)
+        form = widgets.Form(self)
         self.url_edit = QLineEdit(settings.blackboard_url)
         self.url_edit.setPlaceholderText("https://campus.example.edu")
         self.user_edit = QLineEdit(settings.zoom_user)
@@ -60,9 +60,9 @@ class AccountForm(QWidget):
             if saved
             else "Opcional: la app iniciará sesión sola"
         )
-        form.addRow("Dirección de Blackboard", self.url_edit)
-        form.addRow("Usuario", self.user_edit)
-        form.addRow("Contraseña", self.password_edit)
+        form.add("Dirección de Blackboard", self.url_edit)
+        form.add("Usuario", self.user_edit)
+        form.add("Contraseña", self.password_edit)
         for edit in (self.url_edit, self.user_edit, self.password_edit):
             edit.textChanged.connect(self.changed)
 

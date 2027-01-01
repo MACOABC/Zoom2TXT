@@ -219,6 +219,15 @@ class FailureTests(AssistantCase):
         self.assertLess(len(self.sent()), len(self.sent(0)) + 200)
         self.assertEqual(len(answer.citations), 1)
 
+    def test_a_guide_of_a_long_course_is_retried_with_less(self):
+        self.source("Otra_Semana02_2026-04-08", long_text("otra"))
+        chain = patch.object(self.ai.router, "chain", return_value=["gemini-a", "gemini-b"])
+        small = patch.dict(context.SAMPLE_WORDS, {"chat": 650, "deep": 1300})
+        self.replies(RuntimeError(PER_MINUTE), RuntimeError(PER_MINUTE), "Una guía.")
+        with chain, small, patch.dict(context.FULL_WORDS, {"deep": 500}):
+            self.ask("", tool=study.TOOLS["guia"])
+        self.assertEqual([self.sent(i).count("### Clase:") for i in (0, -1)], [2, 1])
+
     def test_a_limit_that_does_not_depend_on_the_size_is_reported(self):
         for message, daily in ((PER_MINUTE, False), (PER_DAY, True)):
             self.requests.clear()

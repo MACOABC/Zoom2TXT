@@ -9,10 +9,12 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from datetime import date, timedelta
 from pathlib import Path
+from urllib.parse import urlencode
 
 from zoom2txt.blackboard import weeks
 from zoom2txt.citations import locate
 from zoom2txt.context import Context, Passage, spread, study_order
+from zoom2txt.library import friendly_title
 from zoom2txt.question_scope import source_date
 from zoom2txt.storage import StateStore
 
@@ -225,6 +227,23 @@ def set_done(store: StateStore, item: Upcoming, done: bool = True) -> None:
     if item.index < len(card.get("notices", [])):
         card["notices"][item.index]["done"] = done
         store.put(CARD, card["id"], notices=card["notices"])
+
+
+def calendar_url(item: Upcoming) -> str:
+    """Google Calendar con el aviso ya escrito, de día completo; se guarda solo si el estudiante
+    lo confirma ahí."""
+    notice, source = item.notice, item.source
+    end = _last_day(item.day, notice["whole_week"]) + timedelta(days=1)
+    told = f"Lo dijo el profesor en: {friendly_title(source['title'], with_course=False)}"
+    if notice["locator"]:
+        told += f" ({notice['locator']})"
+    event = {
+        "action": "TEMPLATE",
+        "text": f"{notice['kind'].capitalize()} · {source['course_name']}",
+        "dates": f"{item.day:%Y%m%d}/{end:%Y%m%d}",
+        "details": f"{notice['text']}\n\n{told}",
+    }
+    return "https://calendar.google.com/calendar/render?" + urlencode(event)
 
 
 # ── Para el asistente ─────────────────────────────────────────────

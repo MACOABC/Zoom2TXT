@@ -28,7 +28,7 @@ from zoom2txt.storage import atomic_write
 
 MARKER = "importado_de_zoom2txt.json"
 FILES = ("bb_cookies.json", "processed.json")
-FOLDERS = ("jobs", "sessions", "cache", "webengine")
+FOLDERS = ("jobs", "sessions", "cache")
 # Estados que solo existen por YouTube; en esta edición la clase se transcribe
 # desde el video local.
 YOUTUBE_STATES = {"uploading", "uploaded", "upload_unknown", "waiting_captions", "cleanup_pending"}
@@ -90,6 +90,9 @@ def _copy_database(source: Path, target: Path) -> int:
                 changed = False
                 if data.get("cleanup_pending"):
                     data["cleanup_pending"] = False
+                    changed = True
+                if data.get("error"):
+                    data["error"] = ""  # de un intento con la otra edición: aquí confunde
                     changed = True
                 if data.get("status") in YOUTUBE_STATES and not data.get("txt"):
                     data["status"] = "downloaded" if data.get("video") else "pending"

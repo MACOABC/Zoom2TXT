@@ -97,9 +97,13 @@ class LargeCourseTests(ContextTestCase):
         with self.limit(500):
             found = self.choose("resume todo el curso")
         self.assertEqual((found.mode, len(self.titles(found))), ("sample", 8))
-        with self.limit(500), patch.object(context, "SAMPLE_WORDS", 650 * 4):
+        with self.limit(500), patch.dict(context.SAMPLE_WORDS, {"chat": 650 * 4}):
             fewer = self.choose("resume todo el curso")
+            guide = self.choose("resume todo el curso", deep=True)
+            lighter = self.choose("resume todo el curso", deep=True, whole=False)
         self.assertEqual(self.weeks(fewer), ["Semana02", "Semana04", "Semana06", "Semana08"])
+        self.assertEqual(len(self.weeks(guide)), 8)  # una guía lee más que una pregunta…
+        self.assertEqual(self.weeks(lighter), self.weeks(fewer))  # …salvo que no quepa
 
     def test_a_fact_is_searched(self):
         with self.limit(500):

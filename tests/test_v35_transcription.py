@@ -306,6 +306,10 @@ class CoverageTests(unittest.TestCase):
         self.assertRegex(text, r"\[0:08\] b\d+")  # cada parte conserva su minuto real
         self.assertTrue(job.stats["exact_times"])
         self.assertTrue(any("hay voz sin texto" in line for line in log))
+        subtitles = self.root / "clase.srt"
+        ge.finish_class(job.assembled, "Clase", self.s.transcripts_dir, subtitles)
+        cues = subtitles.read_text(encoding="utf-8")
+        self.assertIn("00:08:19,900 --> 00:08:24,800\nb0 b1 b2", cues)
 
     def test_noise_without_words_does_not_become_a_warning_or_endless_requests(self):
         speech = [w for k in range(8) for w in talk(k * 150, k * 150 + 60, f"s{k}_")]
@@ -339,6 +343,9 @@ class CoverageTests(unittest.TestCase):
         )
         self.assertIn("[~0:08] b0", text)
         self.assertFalse(job.stats["exact_times"])
+        subtitles = self.root / "clase.srt"
+        ge.finish_class(job.assembled, "Clase", self.s.transcripts_dir, subtitles)
+        self.assertFalse(subtitles.exists())  # sin tiempos no hay subtítulos
 
     def test_times_survive_a_restart_between_pieces(self):
         first = ScriptedTranscriber(timed(talk(0, 1200, "a")), quota.GeminiDailyQuota("cuota"))

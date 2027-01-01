@@ -16,7 +16,6 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QFileDialog,
-    QFormLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -59,15 +58,14 @@ class StudySetupDialog(QDialog):
         info.setObjectName("muted")
         info.setWordWrap(True)
         lay.addWidget(info)
-        form = QFormLayout()
-        form.setSpacing(10)
+        form = widgets.Form()
         self.count = QSpinBox()
         self.count.setRange(5, 30)
         self.count.setValue(tool.default_count)
-        form.addRow("Cantidad" if tool.kind == "flashcards" else "Preguntas", self.count)
+        form.add("Cantidad" if tool.kind == "flashcards" else "Preguntas", self.count)
         self.focus = QLineEdit(focus)
         self.focus.setPlaceholderText("Opcional · p. ej. «regresión logística» o «unidad 2»")
-        form.addRow("Enfocar en", self.focus)
+        form.add("Enfocar en", self.focus)
         lay.addLayout(form)
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel

@@ -56,7 +56,8 @@ class _PendingRow(QWidget):
         label.setObjectName("faint")
         text.addWidget(label)
         lay.addLayout(text, 1)
-        lay.addWidget(widgets.chip(status, tone), 0, Qt.AlignmentFlag.AlignVCenter)
+        if tone != "neutral":  # todas están por transcribir: solo se dice lo que es distinto
+            lay.addWidget(widgets.chip(status, tone), 0, Qt.AlignmentFlag.AlignVCenter)
 
 
 class HomeView(QWidget):

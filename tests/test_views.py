@@ -11,14 +11,21 @@ from unittest.mock import Mock, patch
 import test_hardening as base
 from cache_fixtures import write_cache
 from PySide6.QtCore import QObject, Qt, QThread, Signal
-from PySide6.QtWidgets import QLabel, QMessageBox, QScrollArea, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QLabel,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QVBoxLayout,
+    QWidget,
+)
 from ui_fixtures import FakeQueueWorker, class_item, observe, save_inventory, wait_until
 
 from zoom2txt import class_cards
 from zoom2txt.ai_gateway import AIAuthError
 from zoom2txt.blackboard.registry import Registry
 from zoom2txt.core import pipeline
-from zoom2txt.gui import activity_dock, backlog_view, classes_view, material_view
+from zoom2txt.gui import activity_dock, backlog_view, class_card, classes_view, material_view
 from zoom2txt.gui.activity_dock import ActivityDock
 from zoom2txt.gui.backlog_view import BacklogView
 from zoom2txt.gui.class_card import AgendaRow
@@ -183,6 +190,9 @@ class HomeTests(ViewTestCase):
         self.assertEqual(
             read, [(str(path.resolve()), f"Curso · Semana 4 · {today:%d/%m/%Y}", {"quote": "Lo que se dijo."})]
         )
+        with patch.object(class_card.QDesktopServices, "openUrl") as opened:
+            next(b for b in shown[0].findChildren(QPushButton) if "Calendar" in b.toolTip()).click()
+        self.assertIn("calendar.google.com", opened.call_args.args[0].toString())
         shown[0].done.emit()
         home.agenda_btn.click()
         rows = [row for row in home.agenda_card.findChildren(AgendaRow) if not row.isHidden()]

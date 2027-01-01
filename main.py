@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import sys
 import tempfile
 import traceback
@@ -21,6 +22,7 @@ def install_exception_handler(app):
     """Un error dentro de un botón no llega al ``try`` que rodea a ``app.exec()``."""
     from PySide6.QtWidgets import QMessageBox
 
+    from zoom2txt import logs
     from zoom2txt.config import DEBUG_DIR
     from zoom2txt.security import redact
     from zoom2txt.storage import atomic_write
@@ -35,6 +37,7 @@ def install_exception_handler(app):
                 atomic_write(DEBUG_DIR / "interface-error.txt", redact(diagnostic))
             except OSError:
                 pass
+            logs.write(f"[!] Error inesperado: {exc_type.__name__}: {value}")
             QMessageBox.critical(
                 app.activeWindow(),
                 "No se pudo completar esta acción",
@@ -53,6 +56,7 @@ def install_exception_handler(app):
 def run(app) -> int:
     from PySide6.QtWidgets import QMessageBox
 
+    from zoom2txt import __version__, logs
     from zoom2txt.config import DATA_DIR, Settings, credentials_status
     from zoom2txt.edition_import import import_classic_data
     from zoom2txt.gui.icon import make_app_icon
@@ -78,6 +82,7 @@ def run(app) -> int:
     except Exception:  # noqa: BLE001 — sin importación se configura desde cero
         imported = None
     settings = Settings.load()
+    logs.write(f"── Zoom2TXT Gemini {__version__} en {platform.platform()}")
     prepare_data(settings, imported)
     apply_theme(app, settings.theme)
     if not settings.wizard_done and credentials_status(settings):
@@ -127,6 +132,17 @@ def prepare_data(settings, imported: dict | None) -> None:
         clean_old_transcripts(settings)
     Registry(settings)  # el historial antiguo queda asociado a esta cuenta antes de cambiarla
     relink_transcripts(settings)
+    forget_classic_errors(settings)
+
+
+def forget_classic_errors(settings) -> None:
+    """Un fallo de YouTube importado de la edición clásica no impide transcribir la clase aquí."""
+    from zoom2txt.storage import StateStore
+
+    store = StateStore(settings)
+    for job in store.list("job"):
+        if "youtube" in str(job.get("error")).lower():
+            store.put("job", job["id"], error="")
 
 
 def clean_old_transcripts(settings) -> None:

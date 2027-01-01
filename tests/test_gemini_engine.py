@@ -651,7 +651,7 @@ class ImportTests(unittest.TestCase):
         db = sqlite3.connect(classic / "state.sqlite3")
         db.execute("CREATE TABLE records(namespace TEXT, kind TEXT, id TEXT, payload TEXT, updated REAL)")
         rows = [
-            ("ns", "job", "waiting", {"status": "waiting_captions", "video": "v.mp4", "cleanup_pending": True}),
+            ("ns", "job", "waiting", {"status": "waiting_captions", "video": "v.mp4", "cleanup_pending": True, "error": "OAuth"}),
             ("ns", "job", "done", {"status": "done", "txt": "a.txt"}),
             ("ns", "daily_admissions", "2026-11-17", {"jobs": ["x"]}),
         ]
@@ -674,7 +674,7 @@ class ImportTests(unittest.TestCase):
         kinds = [r[0] for r in copy.execute("SELECT kind FROM records")]
         copy.close()
         self.assertEqual(jobs["waiting"]["status"], "downloaded")
-        self.assertFalse(jobs["waiting"]["cleanup_pending"])
+        self.assertFalse(jobs["waiting"]["cleanup_pending"] or jobs["waiting"]["error"])
         self.assertEqual(jobs["done"]["status"], "done")
         self.assertNotIn("daily_admissions", kinds)
         # Solo una vez.

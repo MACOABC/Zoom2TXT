@@ -564,7 +564,7 @@ QToolTip {{
     border-radius: 7px;
     font-size: 12.5px;
 }}
-QMessageBox, QWizard QFrame {{ background-color: {g["SURFACE"]}; }}
+QMessageBox, QWizard QWizardPage, QWizard > QWidget > QFrame {{ background-color: {g["SURFACE"]}; }}
 QMessageBox QLabel {{ font-size: 13.5px; }}
 QCheckBox, QRadioButton {{ spacing: 9px; background: transparent; }}
 QCheckBox:disabled, QRadioButton:disabled {{ color: {g["MUTED"]}; }}

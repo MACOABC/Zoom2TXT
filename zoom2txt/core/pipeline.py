@@ -244,7 +244,7 @@ def _finished_text(job: _Class) -> Path | None:
     )
     if assembled is None or job.cancel.is_set():
         return None
-    txt = finish_class(assembled, job.name, job.transcripts)
+    txt = finish_class(assembled, job.name, job.transcripts, _subtitles(job))
     _confirm_transcript(job, txt, assembled.stats)
     job.log(
         "[+] Se completó la clase con los tramos ya guardados: sin descargar ni pedir a Gemini."
@@ -349,6 +349,15 @@ def _video(job: _Class, source: _ZoomSource) -> Path:
     return video
 
 
+def _subtitles(job: _Class) -> Path | None:
+    """Dónde van los subtítulos: con el nombre del video que se conserva, para que el
+    reproductor los muestre solo. En las carpetas del estudiante no se escribe nada."""
+    row = job.row()
+    if job.settings.delete_local_video or row.get("source") == "local" or not file_ok(row.get("video")):
+        return None
+    return Path(row["video"]).with_suffix(".srt")
+
+
 def _link_file(job: _Class) -> Path:
     """Archivo cifrado con el enlace de la grabación, para retomarla otro día."""
     return DATA_DIR / "jobs" / job.store.namespace / (job.key + ".json")
@@ -418,6 +427,7 @@ def _transcribe(job: _Class, source: _ZoomSource) -> Path | None:
         vocabulary=vocabulary,
         time_marks=bool(job.settings.txt_time_marks),
         cleanup=False,
+        subtitles=_subtitles(job),
     )
     if txt is not None:
         _confirm_transcript(job, txt, stats)
@@ -618,6 +628,7 @@ def _drop_video(video: Path, settings: Settings, log: Log, keep: bool, checksum:
         )
     else:
         try:
+            video.with_suffix(".srt").unlink(missing_ok=True)
             video.unlink()
         except OSError:
             log(

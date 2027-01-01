@@ -15,7 +15,7 @@ from PySide6.QtWidgets import QMessageBox
 from ui_fixtures import class_item, observe, save_inventory, wait_until, without_tray
 
 import main as entrypoint
-from zoom2txt import config
+from zoom2txt import config, logs
 from zoom2txt.blackboard.registry import Registry
 from zoom2txt.gui import setup_wizard, single_instance
 from zoom2txt.gui.health_view import HealthView
@@ -159,6 +159,14 @@ class StartupTests(unittest.TestCase):
         entrypoint.prepare_data(self.s, None)
         self.assertEqual(StateStore(self.s).get("job", "a" * 24)["txt"], str(new))
 
+    def test_old_youtube_failures_do_not_mark_classes_as_failed(self):
+        store = StateStore(self.s)
+        store.put("job", "a" * 24, status="downloaded", error="YouTube no permite consultar el video.")
+        store.put("job", "b" * 24, status="downloaded", error="No hay espacio en el disco.")
+        entrypoint.prepare_data(self.s, None)
+        errors = [store.get("job", key * 24)["error"] for key in "ab"]
+        self.assertEqual(errors, ["", "No hay espacio en el disco."])
+
     def test_a_failure_while_opening_is_explained_without_secrets(self):
         with (
             patch.object(config, "DEBUG_DIR", self.root),
@@ -181,11 +189,15 @@ class StartupTests(unittest.TestCase):
                 report = entrypoint.install_exception_handler(app)
         finally:
             sys.excepthook = previous
-        with patch.object(QMessageBox, "critical") as critical:
+        with (
+            patch.object(QMessageBox, "critical") as critical,
+            patch.object(config, "DEBUG_DIR", self.root),
+        ):
             try:
                 raise ValueError("fallo sintético")
             except ValueError as exc:
                 report(ValueError, exc, exc.__traceback__)
+            self.assertIn("ValueError: fallo sintético", logs.tail(1))
         self.assertIn("fallo sintético", critical.call_args.args[2])
         self.assertTrue((self.root / "interface-error.txt").is_file())
 

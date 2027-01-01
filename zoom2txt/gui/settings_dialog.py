@@ -13,7 +13,6 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QFileDialog,
-    QFormLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -80,12 +79,8 @@ class _Page(QScrollArea):
         return card
 
 
-def _form(card: widgets.Card) -> QFormLayout:
-    form = QFormLayout()
-    form.setVerticalSpacing(10)
-    form.setHorizontalSpacing(16)
-    form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
-    form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+def _form(card: widgets.Card) -> widgets.Form:
+    form = widgets.Form()
     card.body.addLayout(form)
     return form
 
@@ -208,9 +203,9 @@ class SettingsDialog(widgets.WaitForWorkers, QDialog):
         self.transcripts = PathField(str(self.settings.transcripts_dir))
         self.videos = PathField(str(self.settings.videos_dir))
         self.materials = PathField(str(self.settings.materials_dir))
-        form.addRow("Transcripciones", self.transcripts)
-        form.addRow("Videos", self.videos)
-        form.addRow("Material de cursos", self.materials)
+        form.add("Transcripciones", self.transcripts)
+        form.add("Videos", self.videos)
+        form.add("Material de cursos", self.materials)
         self.delete_video_chk = _option(
             local,
             "Borrar el video cuando su transcripción esté lista",
@@ -223,7 +218,7 @@ class SettingsDialog(widgets.WaitForWorkers, QDialog):
             "OneDrive, ese programa se encarga de subirla.",
         )
         self.drive = PathField(self.settings.drive_dir, "Opcional")
-        _form(cloud).addRow("Carpeta", self.drive)
+        _form(cloud).add("Carpeta", self.drive)
         find = widgets.button(
             "Usar mi Google Drive", "hard-drive", "ghost",
             "Busca Google Drive para escritorio y prepara una carpeta para tus transcripciones.",
@@ -258,7 +253,7 @@ class SettingsDialog(widgets.WaitForWorkers, QDialog):
         self.batch.setRange(1, MAX_BATCH)
         self.batch.setMaximumWidth(110)
         self.batch.setValue(settings.batch_size)
-        _form(search).addRow("Clases que quedan marcadas al buscar", self.batch)
+        _form(search).add("Clases que quedan marcadas al buscar", self.batch)
 
         text = page.card("Texto")
         self.time_marks_chk = _option(
@@ -302,7 +297,7 @@ class SettingsDialog(widgets.WaitForWorkers, QDialog):
             },
             settings.gemini_model,
         )
-        form.addRow("Modelo", self.model_combo)
+        form.add("Modelo", self.model_combo)
         self.grounding_combo = _choice(
             {
                 "strict": "Solo con mis fuentes (recomendado)",
@@ -310,7 +305,7 @@ class SettingsDialog(widgets.WaitForWorkers, QDialog):
             },
             settings.ai_grounding,
         )
-        form.addRow("Responder", self.grounding_combo)
+        form.add("Responder", self.grounding_combo)
         card.body.addWidget(
             _note(
                 "Automático usa un modelo rápido para conversar y uno más capaz para guías y "
@@ -353,8 +348,8 @@ class SettingsDialog(widgets.WaitForWorkers, QDialog):
         form = _form(upload)
         self.nlm_cli = PathField(settings.notebooklm_cli, "Detección automática", file=True)
         self.nlm_home = PathField(settings.notebooklm_home, "Detección automática")
-        form.addRow("Programa notebooklm-py", self.nlm_cli)
-        form.addRow("Carpeta de su sesión", self.nlm_home)
+        form.add("Programa notebooklm-py", self.nlm_cli)
+        form.add("Carpeta de su sesión", self.nlm_home)
         self.nlm_test_btn = widgets.button("Probar conexión", "zap", "secondary")
         self.nlm_test_btn.clicked.connect(self._test_notebooklm)
         row = QHBoxLayout()
@@ -376,7 +371,7 @@ class SettingsDialog(widgets.WaitForWorkers, QDialog):
     def _build_general(self, page: _Page) -> None:
         look = page.card("Apariencia")
         self.theme_combo = _choice({"dark": "Oscuro", "light": "Claro"}, self.settings.theme)
-        _form(look).addRow("Tema", self.theme_combo)
+        _form(look).add("Tema", self.theme_combo)
         backup = page.card(
             "Respaldo del historial",
             "Para llevar tu historial y tus preferencias a otra PC. No incluye videos, "

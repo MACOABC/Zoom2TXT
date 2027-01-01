@@ -1,4 +1,5 @@
-"""Fill only the native campus login form, never an external SSO provider."""
+"""Escribe usuario y contraseña solo en el formulario del propio campus, nunca en un proveedor de
+acceso externo."""
 
 import json
 from urllib.parse import urlparse
@@ -12,6 +13,7 @@ def native_login_script(base_url, user, password):
     values = json.dumps({"origin": campus, "user": user, "password": password})
     return """(() => {
         const saved = VALUES;
+        if (location.protocol === 'about:') return 'missing';  // todavía no carga
         if (location.origin !== saved.origin) return 'external';
         const user = document.querySelector('input#user_id, input[name="user_id"]');
         const pass = document.querySelector('input#password, input[name="password"]');
@@ -27,7 +29,7 @@ def native_login_script(base_url, user, password):
             input.dispatchEvent(new Event('input', {bubbles:true}));
             input.dispatchEvent(new Event('change', {bubbles:true}));
         }
-        // Clicking the native button preserves its name/value and campus handlers.
+        // Pulsar su propio botón conserva lo que el campus haga con él.
         const submit = form.querySelector('input[type="submit"], button[type="submit"]');
         if (submit) submit.click();
         else form.requestSubmit();

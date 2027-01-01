@@ -36,6 +36,7 @@ from zoom2txt.work_items import job_status, pending_items
 from zoom2txt.workflow import LOCAL_ZONE, WorkLedger
 
 CHECK, COURSE, NAME, WEEK, DATE, STATUS = range(6)
+BOTH_NAMES_WIDTH = 760  # con menos ancho no se lee ni el curso ni el nombre del archivo
 _FORBIDDEN = re.compile(r'[<>:"/\\|?*]')
 
 
@@ -195,6 +196,11 @@ class ClassesView(QWidget):
         row.addWidget(self.skip_btn)
         row.addWidget(self.start_btn)
         return row
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        # Si no caben los dos, queda el curso: el nombre del archivo lo repite.
+        self.table.setColumnHidden(NAME, self.width() < BOTH_NAMES_WIDTH)
 
     def set_compact(self, compact: bool) -> None:
         """Ajusta la vista al ancho de la ventana."""

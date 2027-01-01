@@ -82,6 +82,7 @@ class HealthView(QWidget):
             (("Qué se revisa", 190), ("Estado", 150), ("Resultado", 0)), status=1, rows=len(CHECKS)
         )
         # Un detalle largo ocupa las líneas que necesite en lugar de cortarse.
+        self.table.setWordWrap(True)
         self.table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         self.table.setAccessibleName("Comprobaciones de la app")
         layout.addWidget(self.table, 1)
@@ -125,7 +126,9 @@ class HealthView(QWidget):
             self.table.setItem(row, 0, QTableWidgetItem(result.title))
             self.table.setItem(row, 1, widgets.status_item(*LABELS[result.status]))
             text = " — ".join(filter(None, (result.summary, result.detail)))
-            self.table.setItem(row, 2, QTableWidgetItem(text))
+            detail = QTableWidgetItem(text)
+            detail.setToolTip(text)  # una ruta larga no tiene dónde partirse
+            self.table.setItem(row, 2, detail)
         errors = sum(result.status == "error" for result in results)
         if errors:
             self.headline.setText(
