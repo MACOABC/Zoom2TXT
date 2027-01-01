@@ -101,7 +101,7 @@ class FlashcardsDialog(QDialog):
         self._known: set[int] = set()
         self._missed: set[int] = set()
         self.setWindowTitle(f"Tarjetas · {result.title}")
-        self.resize(720, 540)
+        widgets.fit_screen(self, 720, 540)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(24, 20, 24, 18)
@@ -309,7 +309,7 @@ class QuizDialog(QDialog):
         self._index = 0
         self._answers: dict[int, int] = {}
         self.setWindowTitle(f"Simulacro · {result.title}")
-        self.resize(760, 600)
+        widgets.fit_screen(self, 760, 600)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(24, 20, 24, 18)

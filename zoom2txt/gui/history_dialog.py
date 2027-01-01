@@ -52,7 +52,7 @@ class HistoryDialog(QDialog):
         self._registry = Registry(settings)
         self._store = StateStore(settings)
         self.setWindowTitle("Historial")
-        self.resize(1080, 660)
+        widgets.fit_screen(self, 1080, 660)
         outer = QVBoxLayout(self)
         outer.setContentsMargins(24, 20, 24, 20)
         outer.setSpacing(14)

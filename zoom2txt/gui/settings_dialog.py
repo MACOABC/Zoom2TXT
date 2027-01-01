@@ -129,8 +129,8 @@ class SettingsDialog(widgets.WaitForWorkers, QDialog):
         super().__init__(parent)
         self.settings = settings
         self.setWindowTitle("Ajustes")
-        self.resize(820, 700)
         self.setMinimumSize(600, 440)
+        widgets.fit_screen(self, 820, 700)
         outer = QVBoxLayout(self)
         outer.setContentsMargins(24, 20, 24, 20)
         outer.setSpacing(12)

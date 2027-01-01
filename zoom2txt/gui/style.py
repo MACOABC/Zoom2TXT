@@ -641,6 +641,7 @@ def _prepare(app) -> None:
 
 
 def apply_theme(app, mode: str = "dark") -> None:
+    from PySide6.QtCore import Qt
     from PySide6.QtGui import QColor, QPalette
 
     global current_mode
@@ -649,6 +650,9 @@ def apply_theme(app, mode: str = "dark") -> None:
     for name, file in ICON_FILES.items():
         globals()[name] = (ASSETS / "ui" / f"{file}-{current_mode}.svg").as_posix()
     _prepare(app)
+    # Sin esto, Windows deja una barra de título blanca encima de la app oscura.
+    dark, light = Qt.ColorScheme.Dark, Qt.ColorScheme.Light
+    app.styleHints().setColorScheme(dark if current_mode == "dark" else light)
     palette = QPalette()
     for role, key in (
         (QPalette.ColorRole.Window, "BG"),

@@ -137,7 +137,7 @@ class ZoomPlayerTests(unittest.TestCase):
         return path, lines, events
 
     def test_recognizes_zoom_hosts_and_the_new_player_page(self):
-        self.assertTrue(zd.is_zoom_url("https://ulima-edu-pe.zoom.us/rec/play/x"))
+        self.assertTrue(zd.is_zoom_url("https://universidad-edu.zoom.us/rec/play/x"))
         self.assertTrue(zd.is_zoom_url("https://zoom.us/rec/share/x"))
         for bad in (
             "http://campus.zoom.us/rec/play/x",

@@ -301,11 +301,3 @@ class ModelRouter:
             for model, row in sorted(usage.items(), key=lambda item: -int(item[1].get("requests", 0)))
         ]
         return "Hoy: " + " · ".join(parts[:4])
-
-    def exhausted_today(self) -> list[str]:
-        now = self.clock()
-        return [
-            model
-            for model, state in self.store.get_many("ai_model_state").items()
-            if float(state.get("exhausted_until", 0)) > now
-        ]

@@ -224,7 +224,7 @@ class RequestTests(AssistantTestCase):
         with self.assertRaises(gateway.RateLimitExceededError) as ctx:
             client.generate(system="s", contents="c")
         self.assertTrue(ctx.exception.daily)
-        self.assertGreaterEqual(len(client.router.exhausted_today()), 3)
+        self.assertFalse(any(map(client.router.is_usable, client.router.chain())))
 
     def test_missing_key_is_an_auth_error(self):
         with self.assertRaises(gateway.AIAuthError):

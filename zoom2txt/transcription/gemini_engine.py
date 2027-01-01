@@ -414,10 +414,6 @@ class ClassTranscription:
         self.workspace.mkdir(parents=True, exist_ok=True)
         atomic_write(self.manifest_path, json.dumps(self._manifest, ensure_ascii=False))
 
-    def has_progress(self) -> bool:
-        data = self._load()
-        return bool(data.get("done") or data.get("spans") or data.get("pending"))
-
     # Respuestas a medio revisar ------------------------------------
     def _pending(self, key: str) -> tuple[ChunkResult, str] | None:
         entry = self._manifest["pending"].get(key)

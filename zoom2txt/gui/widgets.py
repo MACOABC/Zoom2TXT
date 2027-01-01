@@ -37,6 +37,20 @@ from PySide6.QtWidgets import (
 
 from zoom2txt.gui import lucide, style
 
+TITLE_BAR = 40  # lo que Windows agrega encima de cada ventana, con algo de holgura
+
+
+def fit_screen(window: QWidget, width: int, height: int = 0) -> None:
+    """Abre la ventana a ese tamaño o, si no entra, al de la pantalla. Con el texto al 150 %, una
+    laptop común deja unos 640 de alto: una ventana de 700 escondía sus botones detrás de la barra
+    de tareas. Sin ``height``, usa el alto que necesite su contenido."""
+    if not height:
+        window.ensurePolished()  # con sus letras definitivas ya se puede medir
+        height = window.layout().totalHeightForWidth(width)
+    screen = (window.parentWidget() or window).screen().availableGeometry()
+    window.resize(min(width, screen.width()), min(height, screen.height() - TITLE_BAR))
+
+
 # ── Iconos temáticos ──────────────────────────────────────────────
 ICON_GAP = 3  # a cada lado del icono de un botón con texto
 _themed: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
@@ -170,8 +184,9 @@ class NavButton(QAbstractButton):
         self.setText(label)
         self.setCheckable(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setFixedHeight(38)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setMinimumHeight(32)  # en una pantalla baja se aprietan un poco
+        self.setMaximumHeight(38)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.setAccessibleName(label)
         self.setProperty("variant", "nav")
@@ -604,6 +619,7 @@ class KpiCard(Clickable):
         column.addWidget(self.value_label)
         column.addWidget(self.name_label)
         column.addWidget(self.note_label)
+        column.addStretch()  # si otra tarjeta es más alta, el texto de esta sigue junto
         outer.addLayout(column, 1)
         self.setMinimumHeight(96)
 
@@ -645,9 +661,9 @@ def icon_badge(icon_name: str, tone: str = "LINK", size: int = 38) -> QWidget:
 
 
 class EmptyState(QWidget):
-    """Estado vacío con icono, título, explicación y acción opcional."""
+    """Estado vacío con icono, título y explicación."""
 
-    def __init__(self, icon_name: str, title: str, text: str = "", action: str = "", parent=None):
+    def __init__(self, icon_name: str, title: str, text: str = "", parent=None):
         super().__init__(parent)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(24, 28, 24, 28)
@@ -666,12 +682,6 @@ class EmptyState(QWidget):
         self.text.setWordWrap(True)
         # Sin alineación propia: con ella Qt reserva un alto y luego lo dibuja más angosto.
         lay.addWidget(self.text)
-        self.button = QPushButton(action)
-        self.button.setProperty("variant", "primary")
-        self.button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.button.setVisible(bool(action))
-        lay.addSpacing(6)
-        lay.addWidget(self.button, 0, Qt.AlignmentFlag.AlignHCenter)
         lay.addStretch()
 
     def set_content(self, title: str, text: str = "", icon_name: str | None = None) -> None:
@@ -705,8 +715,8 @@ class Banner(QFrame):
         self.action = QPushButton(action)
         self.action.setProperty("variant", "secondary")
         self.action.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.action.setVisible(bool(action))
         lay.addWidget(self.action, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.action.setVisible(bool(action))  # antes de tener lugar, parpadearía como una ventana
         self._tone = ""
         self.set_tone(tone)
 
@@ -920,7 +930,7 @@ class Card(QFrame):
         self.title_label = QLabel(title)
         self.title_label.setObjectName("h2")
         titles.addWidget(self.title_label)
-        self.subtitle_label = QLabel(subtitle)
+        self.subtitle_label = QLabel(subtitle, self)
         self.subtitle_label.setObjectName("muted")
         self.subtitle_label.setWordWrap(True)
         self.subtitle_label.setVisible(bool(subtitle))

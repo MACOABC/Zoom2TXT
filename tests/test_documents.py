@@ -13,16 +13,21 @@ from zoom2txt import library
 from zoom2txt.documents import (
     SectionData,
     chunk_sections,
-    chunk_text,
     extract_sections_from_file,
     locator,
     minute_at,
+    transcript_sections,
 )
 from zoom2txt.search import Chunk, without_repeats
 
 
 def words(tag: str, count: int) -> str:
     return " ".join(f"{tag}{i}" for i in range(count))
+
+
+def chunk_class(text: str, **options) -> list:
+    """Los trozos de una transcripción, como quedan en el índice."""
+    return chunk_sections(transcript_sections(text), **options)
 
 
 def rebuilt(chunks) -> str:
@@ -59,7 +64,7 @@ class LosslessChunkTests(unittest.TestCase):
 
     def test_long_paragraphs_break_at_sentences_and_advance_the_minute(self):
         sentences = " ".join(f"{words(f's{i}_', 19)} fin{i}." for i in range(150))  # 3000 palabras
-        chunks = chunk_text(f"[~0:10] {sentences}", is_transcript=True)
+        chunks = chunk_class(f"[~0:10] {sentences}")
         self.assertTrue(all(c.content.endswith(".") for c in chunks))
         minutes = [c.metadata["approx_minute"] for c in chunks]
         self.assertEqual(minutes[0], 10)
@@ -73,7 +78,7 @@ class LosslessChunkTests(unittest.TestCase):
 
 
     def test_each_chunk_repeats_the_end_of_the_previous_one(self):
-        chunks = chunk_text("\n\n".join(varied(f"p{p}_", 180) for p in range(12)), is_transcript=True)
+        chunks = chunk_class("\n\n".join(varied(f"p{p}_", 180) for p in range(12)))
         self.assertGreaterEqual(len(chunks), 3)
         for before, after in zip(chunks, chunks[1:], strict=False):
             self.assertEqual(before.content.split()[-100:], after.content.split()[:100])
@@ -180,7 +185,7 @@ class TranscriptMinuteTests(unittest.TestCase):
         sections = extract_sections_from_file(path, source_type="transcript")
         self.assertEqual([s.text for s in sections], paragraphs)
         self.assertEqual([s.metadata["approx_minute"] for s in sections], expected)
-        chunks = chunk_text(text, is_transcript=True, **options)
+        chunks = chunk_class(text, **options)
         self.assertEqual([c.metadata["approx_minute"] for c in chunks], expected)
         for para, chunk in zip(paragraphs, chunks, strict=True):
             self.assertIn(para, chunk.content)
@@ -203,9 +208,7 @@ class TranscriptMinuteTests(unittest.TestCase):
 
     def test_next_paragraph_replaces_metadata_after_giant_paragraph(self):
         text = f"[~0:02] {varied('larga', 30)}\n\n[~1:05] {varied('fin', 11)}"
-        chunks = chunk_text(
-            text, is_transcript=True, target_words=10, max_words=20, overlap_words=0
-        )
+        chunks = chunk_class(text, target_words=10, max_words=20, overlap_words=0)
         self.assertTrue(all(c.metadata["approx_minute"] == 2 for c in chunks[:-1]))
         self.assertIn("[~1:05]", chunks[-1].content)
         self.assertEqual(chunks[-1].metadata["approx_minute"], 65)
@@ -226,7 +229,7 @@ class TranscriptMinuteTests(unittest.TestCase):
                 varied("sigue", 700),
             ]
         )
-        chunks = chunk_text(text, is_transcript=True, overlap_words=0)
+        chunks = chunk_class(text, overlap_words=0)
         labels = [locator(c.metadata, "transcript") for c in chunks]
         self.assertEqual(labels, ["min 0", "min ~35", "1 h 05 min", "~1 h 10 min"])
 

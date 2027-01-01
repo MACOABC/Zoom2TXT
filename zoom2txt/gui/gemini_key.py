@@ -49,7 +49,6 @@ class KeyGuideDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Cómo obtener tu clave de Gemini")
-        self.setMinimumWidth(520)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(24, 22, 24, 20)
         lay.setSpacing(14)
@@ -75,6 +74,7 @@ class KeyGuideDialog(QDialog):
         row.addWidget(close)
         row.addWidget(go)
         lay.addLayout(row)
+        widgets.fit_screen(self, 560)
 
 
 class GeminiKeyField(QWidget):
@@ -95,7 +95,7 @@ class GeminiKeyField(QWidget):
         self.edit.setPlaceholderText(
             "Se usará GEMINI_API_KEY de este equipo (no se copia a disco)"
             if not stored and self._environment_key()
-            else "Pega aquí tu clave (empieza con AIza…)"
+            else "Pega aquí tu clave"
         )
         self.edit.textChanged.connect(self.changed)
         self.test_btn = widgets.button("Probar", "zap", "secondary")

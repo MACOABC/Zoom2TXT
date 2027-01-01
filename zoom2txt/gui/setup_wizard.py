@@ -166,7 +166,8 @@ class SetupWizard(widgets.WaitForWorkers, QWizard):
         self.setWindowTitle("Configurar Zoom2TXT")
         self.setWizardStyle(QWizard.WizardStyle.ModernStyle)
         self.setOption(QWizard.WizardOption.NoBackButtonOnStartPage)
-        self.setMinimumSize(680, 560)
+        self.setMinimumSize(600, 460)
+        widgets.fit_screen(self, 680, 560)
         for button, text in (
             (QWizard.WizardButton.NextButton, "Siguiente"),
             (QWizard.WizardButton.BackButton, "Atrás"),

@@ -106,7 +106,7 @@ class BlackboardLoginDialog(QDialog):
         self._checks = 0
         self._sent = self._entered = False
         self.setWindowTitle("Entrar a Blackboard")
-        self.resize(980, 740)
+        widgets.fit_screen(self, 980, 740)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(18, 16, 18, 14)
         lay.setSpacing(10)

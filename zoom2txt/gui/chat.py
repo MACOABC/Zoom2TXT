@@ -259,10 +259,10 @@ class SourcePeekDialog(QDialog):
         steps.setSpacing(6)
         for widget in (self.previous, self.counter, self.following):
             steps.addWidget(widget)
-        self.previous.setVisible(len(citations) > 1)
-        self.following.setVisible(len(citations) > 1)
         head.addLayout(steps)
         lay.addLayout(head)
+        self.previous.setVisible(len(citations) > 1)
+        self.following.setVisible(len(citations) > 1)
         self.body = QTextBrowser()
         self.body.setObjectName("reader")
         lay.addWidget(self.body, 1)

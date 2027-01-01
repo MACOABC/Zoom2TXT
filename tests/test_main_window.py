@@ -7,16 +7,22 @@ from unittest.mock import Mock, patch
 
 import test_hardening as base
 from cache_fixtures import saved_class, without_network
-from PySide6.QtCore import QMimeData, QPointF, Qt, QUrl
-from PySide6.QtGui import QCloseEvent, QDropEvent
-from PySide6.QtWidgets import QLabel, QMessageBox
+from PySide6.QtCore import QEvent, QMimeData, QObject, QPointF, QRect, Qt, QUrl
+from PySide6.QtGui import QCloseEvent, QDropEvent, QScreen, QStyleHints
+from PySide6.QtWidgets import QDialog, QLabel, QMainWindow, QMenu, QMessageBox, QWidget
+from test_blackboard_login import FakeBrowser
+from test_study import cards, quiz
 from ui_fixtures import class_item, observe, save_inventory, wait_until, window_for
 
 from zoom2txt import config
 from zoom2txt.blackboard.registry import Registry
 from zoom2txt.core import pipeline
 from zoom2txt.gui import main_window, style
+from zoom2txt.gui.chat import SourcePeekDialog
 from zoom2txt.gui.classes_view import COURSE, NAME
+from zoom2txt.gui.gemini_key import KeyGuideDialog
+from zoom2txt.gui.history_dialog import HistoryDialog
+from zoom2txt.gui.login_webview import BlackboardLoginDialog
 from zoom2txt.gui.main_window import (
     COPY_RETRY_MINUTES,
     NAV_ORDER,
@@ -28,6 +34,9 @@ from zoom2txt.gui.main_window import (
     PAGES,
 )
 from zoom2txt.gui.queue_worker import QueueWorker
+from zoom2txt.gui.settings_dialog import SettingsDialog
+from zoom2txt.gui.setup_wizard import SetupWizard
+from zoom2txt.gui.study_dialogs import FlashcardsDialog, QuizDialog
 from zoom2txt.health import HealthResult
 from zoom2txt.storage import StateStore
 from zoom2txt.transcription import quota
@@ -87,9 +96,39 @@ class LocalCompletionTests(unittest.TestCase):
         self.assert_completed(local, folder)
 
 
+class StrayWindows(QObject):
+    """Anota cada pieza que se muestra como ventana sin ser la principal, un diálogo o un menú."""
+
+    def __init__(self):
+        super().__init__()
+        self.seen = []
+
+    def eventFilter(self, widget, event) -> bool:
+        if event.type() == QEvent.Type.Show and isinstance(widget, QWidget) and widget.isWindow():
+            if not isinstance(widget, (QMainWindow, QDialog, QMenu)):
+                self.seen.append(widget.metaObject().className())
+        return False
+
+
 class NavigationTests(unittest.TestCase):
     setUp = base.HardeningTests.setUp
     tearDown = base.HardeningTests.tearDown
+
+    def test_nothing_flashes_as_a_window_of_its_own(self):
+        """Lo que se muestra antes de tener su lugar aparece un instante como una ventana suelta."""
+        stray = StrayWindows()
+        base.APP.installEventFilter(stray)
+        self.addCleanup(base.APP.removeEventFilter, stray)
+        citation = {
+            "source_title": "Clase", "source_type": "transcript", "course_name": "Curso de prueba",
+            "locator": "min 3", "snippet": "Una frase.", "quote": "Una frase.",
+        }  # fmt: skip
+        with window_for(self.s) as window:
+            window.show()
+            for page in NAV_ORDER:
+                window.navigate(page)
+            SourcePeekDialog([{"n": 1, **citation}, {"n": 2, **citation}], 1, window)
+        self.assertEqual(stray.seen, [])
 
     def test_every_page_opens_with_its_title(self):
         with window_for(self.s) as window:
@@ -111,6 +150,22 @@ class NavigationTests(unittest.TestCase):
                     base.APP.processEvents()
                     self.assertLessEqual(window.width(), 1000)
                     self.assertLessEqual(window.stack.page().minimumSizeHint().width(), 768)
+
+    def test_every_window_leaves_its_buttons_on_the_screen(self):
+        """Una laptop Full HD de 14 pulgadas, con el texto al 150 %, deja libres 1280 × 672."""
+        free, title_bar = QRect(0, 0, 1280, 672), 31
+        small = patch.object(QScreen, "availableGeometry", return_value=free)
+        with window_for(self.s) as window, small:
+            window.open_where_it_was()
+            campus = BlackboardLoginDialog("https://campus.example.invalid", window, browser=FakeBrowser())
+            for opened in (
+                window, campus, SettingsDialog(self.s, window), HistoryDialog(self.s, window),
+                SetupWizard(self.s, window), KeyGuideDialog(window), FlashcardsDialog(cards(), window),
+                QuizDialog(quiz(), parent=window),
+            ):  # fmt: skip
+                with self.subTest(window=type(opened).__name__):
+                    self.assertLessEqual(opened.height(), free.height() - title_bar)
+                    self.assertLessEqual(opened.minimumHeight(), free.height() - title_bar)
 
     def test_a_narrow_window_keeps_the_course_readable(self):
         save_inventory(self.s, [class_item(1)])
@@ -182,12 +237,14 @@ class NavigationTests(unittest.TestCase):
             self.assertNotIn("Ir a Biblioteca", titles)
 
     def test_changing_the_theme_is_remembered(self):
-        with window_for(self.s) as window:
+        title_bar = patch.object(QStyleHints, "setColorScheme")
+        with window_for(self.s) as window, title_bar as follow:
             before = style.current_mode
             try:
                 window.toggle_theme()
                 self.assertNotEqual(style.current_mode, before)
                 self.assertEqual(config.Settings.load().theme, style.current_mode)
+                self.assertEqual(follow.call_args.args[0].name.lower(), style.current_mode)
             finally:
                 style.apply_theme(base.APP, before)
 

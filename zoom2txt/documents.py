@@ -275,33 +275,12 @@ def locator(metadata: dict, source_type: str) -> str:
     return " · ".join(parts)
 
 
-def transcript_sections(text: str, base_metadata: dict | None = None) -> list[SectionData]:
+def transcript_sections(text: str) -> list[SectionData]:
     paragraphs = split_paragraphs(text)
     return [
-        SectionData(text=paragraph, metadata={**(base_metadata or {}), **minute})
+        SectionData(text=paragraph, metadata=minute)
         for paragraph, minute in zip(paragraphs, transcript_minutes(paragraphs), strict=True)
     ]
-
-
-def chunk_text(
-    text: str,
-    base_metadata: dict | None = None,
-    target_words: int = TARGET_WORDS,
-    max_words: int = MAX_WORDS,
-    overlap_words: int = OVERLAP_WORDS,
-    is_transcript: bool = False,
-) -> list[ChunkData]:
-    """Trocea un texto plano o una transcripción."""
-    cleaned = (text or "").strip()
-    if not cleaned:
-        return []
-    if cleaned.startswith("WEBVTT"):
-        cleaned = vtt_a_texto(cleaned)
-    if is_transcript:
-        sections = transcript_sections(cleaned, base_metadata)
-    else:
-        sections = [SectionData(text=cleaned, metadata=dict(base_metadata or {}))]
-    return chunk_sections(sections, target_words, max_words, overlap_words)
 
 
 # ── Lectura por formato ───────────────────────────────────────────

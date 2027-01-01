@@ -423,7 +423,6 @@ class ClassTranscriptionTests(unittest.TestCase):
         job, _ = self.make_job(fake)
         with self.assertRaises(quota.GeminiDailyQuota):
             job.run()
-        self.assertTrue(job.has_progress())
         again = FakeTranscriber()
         job2 = ge.ClassTranscription(job.media, job.workspace, again, lambda _t: None, source_id="v1", chunk_seconds=900)
         text = job2.run()

@@ -52,7 +52,7 @@ class ModelRoutingTests(unittest.TestCase):
         self.assertEqual(set(chat), set(deep))
         router.note_error(deep[0], classify_error(RuntimeError("429 quota PerDay exhausted")))
         self.assertNotIn(deep[0], router.chain(AUTO_MODEL, "deep")[:-1])
-        self.assertIn(deep[0], router.exhausted_today())
+        self.assertFalse(router.is_usable(deep[0]))
         # Otra instancia (otro arranque) recuerda el agotamiento hasta medianoche del Pacífico.
         again = ModelRouter(StateStore(self.s), clock=lambda: self.clock[0])
         self.assertFalse(again.is_usable(deep[0]))
