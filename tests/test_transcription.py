@@ -79,6 +79,36 @@ class TimingTests(unittest.TestCase):
         self.assertEqual(timing.find_gaps(talk(30, 60), 0, 60, []), [(0, 30)])  # al inicio
         self.assertEqual(timing.find_gaps(talk(15, 60), 0, 60, []), [])
 
+    def test_a_word_without_its_time_goes_after_the_previous_one(self):
+        words = talk(0, 20)
+        part = timed_response(words).candidates[0].content.parts[0].audio_transcription
+        part.words[7].start_offset = part.words[7].end_offset = None
+        part.words[9].start_offset = part.words[9].end_offset = "nan"
+        read = timing.read_words([part])
+        self.assertEqual(read[7], Word(words[6].end, words[6].end, words[7].text))
+        self.assertEqual(read[9].start, words[8].end)
+        self.assertEqual(read[10:], words[10:])
+
+    def test_one_misplaced_word_does_not_move_the_others(self):
+        words = talk(0, 60)
+        for absurd in (5000.0, -40.0, 3.0):
+            with self.subTest(start=absurd):
+                moved = [*words[:50], Word(absurd, absurd + 0.4, words[50].text), *words[51:]]
+                tidied = timing.tidy(moved, 60)
+                self.assertEqual(tidied[50].start, words[49].end)
+                self.assertEqual(tidied[:50] + tidied[51:], words[:50] + words[51:])
+
+    def test_scrambled_times_are_not_trusted(self):
+        words = talk(0, 60)
+        mixed = [*words[60:], *words[:60]]
+        self.assertIsNone(timing.tidy(mixed, 60))
+        self.assertIsNone(timing.tidy(timing.shift(words, 100), 60))  # fuera del audio
+
+    def test_an_endless_word_does_not_hide_a_gap(self):
+        words = [*talk(0, 60)[:-1], Word(59.5, 1200.0, "fin.")]
+        tidied = timing.tidy(words, 1200)
+        self.assertEqual(timing.find_gaps(tidied, 0, 1200, []), [(69.5, 1200)])
+
     def test_words_over_absolute_silence_are_dropped(self):
         words = [*talk(1, 5, "eco"), *talk(12, 20)]
         kept = timing.drop_silent_words(words, [(0, 10)])
@@ -319,6 +349,40 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual(len(fake.calls), 1 + ge.MAX_EMPTY_REPAIRS)
         self.assertEqual(job.stats["warnings"], [])
         self.assertEqual(job.stats["words"], len(speech))
+
+    def test_an_absurd_time_does_not_ask_for_audio_that_does_not_exist(self):
+        words = talk(0, 1200, "a")
+        words[1000] = Word(9000.0, 9000.4, words[1000].text)
+        fake = ScriptedTranscriber(timed(words))
+        job, _ = make_job(self, fake, time_marks=True)
+        text = job.run()
+        self.assertEqual(len(fake.calls), 1)
+        self.assertEqual(job.stats["warnings"], [])
+        self.assertEqual(timing.MARK.sub("", text).split(), [w.text for w in words])
+
+    def test_scrambled_times_become_approximate_minutes(self):
+        words = talk(0, 1200, "a")
+        fake = ScriptedTranscriber(timed([*words[1200:], *words[:1200]]))
+        job, log = make_job(self, fake, time_marks=True)
+        self.assertIn("[~0:05]", job.run())
+        self.assertEqual(len(fake.calls), 1)
+        self.assertTrue(any("minutos serán aproximados" in line for line in log))
+
+    def test_a_cut_answer_leaves_a_warning_if_some_voice_has_no_text(self):
+        """Con el aviso se conserva el video: sin él, esos minutos se perdían al borrarlo."""
+        cut = [timed(talk(0, 120, tag), "MAX_TOKENS") for tag in "abc"]
+        job, _ = make_job(self, ScriptedTranscriber(*cut))
+        job.run()
+        self.assertEqual(
+            job.stats["warnings"], ["0:06:00–0:20:00: Google cortó su respuesta y quedó voz sin texto"]
+        )
+
+    def test_a_blocked_answer_is_not_taken_for_silence(self):
+        partial = timed([*talk(0, 500, "a"), *talk(900, 1200, "c")])
+        blocked = [timed([], "FinishReason.RECITATION") for _ in range(2)]
+        job, _ = make_job(self, ScriptedTranscriber(partial, *blocked))
+        job.run()
+        self.assertEqual(job.stats["warnings"], ["0:08:20–0:15:00: no llegó ningún texto"])
 
     def test_pause_during_a_repair_keeps_what_was_already_paid(self):
         partial = timed([*talk(0, 500, "a"), *talk(900, 1200, "c")])

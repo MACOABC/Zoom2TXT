@@ -107,6 +107,12 @@ def assess(text: str, speech: float, finish: str, sound: float = -1.0) -> str:
     return ""
 
 
+def ended_well(finish: str) -> bool:
+    """¿Google terminó de responder? Una respuesta cortada, bloqueada o en bucle puede traer
+    menos texto del que se dijo."""
+    return "STOP" in finish and LOOP_MARK not in finish
+
+
 def sparse_is_plausible(words: int, finish: str, voice: float | None, model: str) -> bool:
     """¿Un texto escaso se explica porque casi no hay voz clara? (Entonces no se repite.)"""
     if "transcribe" not in (model or "") or "STOP" not in str(finish):

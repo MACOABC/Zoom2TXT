@@ -14,7 +14,9 @@ marcas llevan «~». Todos los tiempos están en segundos desde el inicio de la 
 
 from __future__ import annotations
 
+import math
 import re
+from bisect import bisect_right
 from typing import NamedTuple
 
 # Un hueco se vuelve a pedir si dura esto y contiene al menos esta voz.
@@ -27,6 +29,8 @@ PAUSE_MIN_WORDS = 25
 # Una «palabra» dentro de un silencio casi absoluto así de largo no la dijo nadie.
 SILENT_SECONDS = 2.0
 SILENT_MARGIN = 0.4
+WORD_SECONDS = 10.0  # nadie tarda más en decir una: un final absurdo taparía un hueco
+MISPLACED_SHARE = 0.1  # con más palabras que esto fuera de lugar, los tiempos no sirven
 MARK = re.compile(r"\[~?\d+:\d{2}\]")
 MARK_SECONDS = 300.0  # cada cuánto se marca un texto cuyos tiempos se estiman
 
@@ -50,9 +54,10 @@ def _seconds(value) -> float | None:
     if hasattr(value, "total_seconds"):
         return float(value.total_seconds())
     try:
-        return float(str(value).strip().removesuffix("s"))
+        seconds = float(str(value).strip().removesuffix("s"))
     except ValueError:
         return None
+    return seconds if math.isfinite(seconds) else None
 
 
 def read_words(transcriptions: list) -> list[Word] | None:
@@ -65,11 +70,12 @@ def read_words(transcriptions: list) -> list[Word] | None:
             if text.strip():
                 return None
             continue
-        part_words = []
+        part_words: list[Word] = []
         for item in items:
             start, end = _seconds(item.start_offset), _seconds(item.end_offset)
-            if start is None:
-                start = words[-1].end if words else 0.0
+            if start is None:  # Google omite el cero, y a veces el tiempo de alguna palabra
+                previous = part_words or words
+                start = previous[-1].end if previous else 0.0
             token = " ".join(str(item.word or "").split())
             if token:
                 part_words.append(Word(start, max(start, end or start), token))
@@ -78,6 +84,45 @@ def read_words(transcriptions: list) -> list[Word] | None:
             return None
         words.extend(part_words)
     return words or None
+
+
+def _in_order(values: list[float]) -> set[int]:
+    """Posiciones de la serie creciente más larga. Las que quedan fuera están mal puestas."""
+    tops: list[float] = []  # en qué valor termina la mejor serie de cada largo
+    last: list[int] = []  # y en qué posición
+    before: list[int] = []
+    for position, value in enumerate(values):
+        length = bisect_right(tops, value)
+        before.append(last[length - 1] if length else -1)
+        tops[length : length + 1] = [value]
+        last[length : length + 1] = [position]
+    kept = set()
+    position = last[-1] if last else -1
+    while position >= 0:
+        kept.add(position)
+        position = before[position]
+    return kept
+
+
+def tidy(words: list[Word], duration: float) -> list[Word] | None:
+    """Los mismos tiempos, en orden y dentro del audio; None si vinieron demasiado revueltos.
+
+    Una palabra fuera de lugar se pone justo después de la anterior. Si se creyera su tiempo,
+    parecería que falta un rato de clase, o se perdería al juntar las partes."""
+    in_place = _in_order([word.start for word in words])
+    in_place = {i for i in in_place if -1.0 <= words[i].start <= duration + 1.0}
+    if len(words) - len(in_place) > MISPLACED_SHARE * len(words):
+        return None
+    latest = max(0.0, duration - 0.01)  # el final exacto ya es del tramo siguiente
+    tidied: list[Word] = []
+    for position, word in enumerate(words):
+        start, end = word.start, word.end
+        if position not in in_place:
+            start = end = tidied[-1].end if tidied else 0.0
+        earliest = tidied[-1].start if tidied else 0.0
+        start = min(max(start, earliest), latest)
+        tidied.append(Word(start, min(max(start, end), start + WORD_SECONDS, duration), word.text))
+    return tidied
 
 
 def plain_text(words: list[Word]) -> str:

@@ -28,6 +28,8 @@
 
 - Los errores pasajeros de Google se reintentan a los pocos segundos, y un modelo caído descansa diez minutos en lugar de frenar la clase.
 - Un texto repetido en bucle se recorta sin borrar lo que viene después.
+- Si Google corta su respuesta y queda un rato con voz sin texto, la clase lo avisa y conserva su video.
+- Un tiempo absurdo en la respuesta ya no detiene la clase ni repite minutos.
 - El enlace de una grabación que venció se renueva desde Blackboard.
 - Corregir un TXT lo vuelve la versión buena: es la que se copia y la que lee el asistente.
 

@@ -41,6 +41,7 @@ from zoom2txt.transcription.quality import (
     MIN_REAL_SOUND_SECONDS,
     PROBLEM_TEXT,
     assess,
+    ended_well,
     sparse_is_plausible,
 )
 from zoom2txt.transcription.quota import (
@@ -526,6 +527,10 @@ class ClassTranscription:
         self.stats["requests"] += result.attempts
         speech, sound = self._levels(start, duration)
         if result.words:
+            result.words = timing.tidy(result.words, duration)
+            if result.words is None:
+                self.log(f"[i] Tramo {label}: los tiempos no sirven; sus minutos serán aproximados.")
+        if result.words:
             words = timing.shift(result.words, start)  # contados desde el inicio de la clase
             result.words = timing.drop_silent_words(words, self._quiet or []) or None
             result.text = timing.plain_text(result.words or [])
@@ -535,8 +540,10 @@ class ClassTranscription:
             return result, problem if problem == "inventado" else ""
         if problem not in ("vacío", "escaso"):
             return result, problem
-        if level:
+        if level and ended_well(result.finish):
             return result, ""  # en un hueco, que no haya más texto es una respuesta válida
+        if level:
+            return result, problem
         count = len(result.text.split())
         voice = measure_voice_seconds(audio, self.cancel)
         measured = "voz sin medir" if voice is None else f"{voice:.0f} s de voz clara"
@@ -615,7 +622,7 @@ class ClassTranscription:
             return self._split(start, duration, label, depth, level, "calidad")
         self._span_models.append(result.model)
         segments = self._accept(result, problem, start, duration, level)
-        if result.words and segments and level < MAX_REPAIR_LEVEL:
+        if result.words and segments:
             segments = self._fill_gaps(segments[0], result, key, label, depth, level)
         if is_part:
             self._manifest["spans"][key] = {
@@ -650,15 +657,14 @@ class ClassTranscription:
         words = whole.words or []
         end = whole.start + whole.duration
         gaps = timing.find_gaps(words, whole.start, end, self._silences)
-        if not gaps:
-            return [whole]
-        self._save_pending(key, result, "huecos")
+        if gaps and level < MAX_REPAIR_LEVEL:
+            self._save_pending(key, result, "huecos")
         gaps.sort(key=lambda gap: -timing.speech_between(*gap, self._silences))
         found: dict[Span, list[Segment]] = {}
-        empty = 0
-        for number, (a, b) in enumerate(gaps, 1):
-            if empty >= MAX_EMPTY_REPAIRS:
-                break
+        number = empty = 0
+        while gaps and level < MAX_REPAIR_LEVEL and empty < MAX_EMPTY_REPAIRS:
+            a, b = gaps.pop(0)
+            number += 1
             self.log(
                 f"[i] Tramo {label}: hay voz sin texto entre {_fmt(a)} y {_fmt(b)}; "
                 "se pide solo esa parte."
@@ -673,6 +679,12 @@ class ClassTranscription:
             else:
                 empty += 1
                 self.log(f"[i] En {_fmt(a)} no hay voz reconocible; se sigue.")
+        if gaps and not ended_well(result.finish):
+            # Nadie volvió a pedir estos ratos y se sabe que a la respuesta le falta texto.
+            first, last = min(gaps)[0], max(gaps)[1]
+            self._warn(first, last - first, "Google cortó su respuesta y quedó voz sin texto")
+        if not found:
+            return [whole]
         segments: list[Segment] = []
         cursor = whole.start
         for (a, b), part in sorted(found.items(), key=lambda item: item[0]):
