@@ -1,4 +1,4 @@
-"""T10 · Cookies temporales, integridad de los parciales y barrido de restos."""
+"""Cookies temporales, integridad de los parciales y barrido de restos."""
 
 import os
 import tempfile

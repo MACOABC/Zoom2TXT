@@ -18,8 +18,6 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
-import sys
 import time
 from collections.abc import Callable
 from http.cookiejar import Cookie
@@ -30,7 +28,7 @@ import requests
 
 from zoom2txt.google_errors import is_network_error
 from zoom2txt.housekeeping import session_cookies
-from zoom2txt.processes import run_process
+from zoom2txt.processes import find_tool, run_process
 from zoom2txt.progress import STAGE_DOWNLOAD, human_bytes, human_eta, report
 from zoom2txt.security import read_private_json, redact
 from zoom2txt.storage import file_ok, safe_name
@@ -106,13 +104,7 @@ def parse_progress(line: str) -> tuple[float | None, str] | None:
 
 
 def yt_dlp_path() -> str | None:
-    """Localiza yt-dlp: junto al ejecutable empaquetado o en el PATH."""
-    exe = "yt-dlp.exe" if sys.platform == "win32" else "yt-dlp"
-    if getattr(sys, "frozen", False):
-        bundled = Path(sys.executable).parent / exe
-        if bundled.exists():
-            return str(bundled)
-    return shutil.which("yt-dlp")
+    return find_tool("yt-dlp")
 
 
 # ── Reproductor nuevo de Zoom ─────────────────────────────────────
@@ -583,7 +575,7 @@ def _download_with_ytdlp(
         return "falta yt-dlp junto al ejecutable de la app"
     # yt-dlp daría por bueno un MP4 a medias que ya tuviera este nombre.
     target.unlink(missing_ok=True)
-    command = [ytdlp, zoom_url, "-o", str(target)]
+    command = [ytdlp, zoom_url, "--ignore-config", "-o", str(target)]
     command += ["--newline", "--progress-template", "download:" + _PROGRESS_TEMPLATE]
     last_report = 0.0
 

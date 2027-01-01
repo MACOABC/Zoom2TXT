@@ -1,8 +1,9 @@
-"""Extract downloadable Blackboard files from Ultra document BBML.
+"""Los archivos que un profesor puso dentro de un documento de Blackboard Ultra.
 
-Ultra document bodies expose Content Collection links rather than the Original
-course attachments endpoint. URLs stay in memory; identity excludes signatures.
-See https://blackboard.github.io/rest-apis/learn/examples/curl-attachments-demo
+En Ultra, el cuerpo del documento (BBML) trae enlaces a la colección de contenido en vez de
+los adjuntos de la vista clásica. Las direcciones quedan solo en memoria, y un archivo se
+reconoce sin contar la firma de su enlace, que cambia en cada visita.
+Ver https://blackboard.github.io/rest-apis/learn/examples/curl-attachments-demo
 """
 
 import json
@@ -14,7 +15,7 @@ from urllib.parse import unquote, urljoin, urlparse
 
 
 def material_url(base: str, value: str) -> str:
-    """Accept only an institutional Content Collection URL discovered in BBML."""
+    """Solo acepta direcciones de la colección de contenido del propio campus."""
     url = urljoin(base + "/", value.strip())
     parsed, origin = urlparse(url), urlparse(base)
     path = unquote(parsed.path)

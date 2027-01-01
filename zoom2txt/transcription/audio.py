@@ -5,14 +5,13 @@ Todo ocurre en este equipo; aquí no hay red ni Gemini."""
 from __future__ import annotations
 
 import re
-import shutil
 import subprocess
-import sys
 import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from zoom2txt.processes import find_tool
 from zoom2txt.security import redact
 
 Span = tuple[float, float]
@@ -41,13 +40,7 @@ class AudioError(RuntimeError):
 
 # ── ffmpeg ────────────────────────────────────────────────────────
 def ffmpeg_path() -> str | None:
-    """ffmpeg junto al ejecutable empaquetado o en el PATH."""
-    exe = "ffmpeg.exe" if sys.platform == "win32" else "ffmpeg"
-    if getattr(sys, "frozen", False):
-        bundled = Path(sys.executable).parent / exe
-        if bundled.is_file():
-            return str(bundled)
-    return shutil.which("ffmpeg")
+    return find_tool("ffmpeg")
 
 
 def _run_ffmpeg(args: list[str], cancel=None, timeout: float = 1800) -> tuple[int, str]:

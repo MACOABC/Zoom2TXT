@@ -283,8 +283,8 @@ class ConversationTests(PageTestCase):
         self.assertFalse(peek.following.isEnabled())
         read = observe(view.read_requested)
         peek._open()
-        ((path, title, options),) = read
-        self.assertEqual((Path(path).name, title), ("Calculo_Semana01_Para_NotebookLM.txt", "Semana 1"))
+        ((path, options),) = read
+        self.assertEqual(Path(path).name, "Calculo_Semana01_Para_NotebookLM.txt")
         self.assertEqual(options["source_id"], source)
         self.assertIn("El examen parcial es el martes 5", options["quote"])
 

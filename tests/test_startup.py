@@ -201,6 +201,20 @@ class StartupTests(unittest.TestCase):
         self.assertIn("fallo sintético", critical.call_args.args[2])
         self.assertTrue((self.root / "interface-error.txt").is_file())
 
+    def test_the_self_test_finds_every_piece(self):
+        """Lo mismo que se le pide al ejecutable recién compilado."""
+        target = self.root / "resultado.json"
+        with (
+            patch.object(MainWindow, "_setup_tray", without_tray),
+            patch.object(entrypoint, "_login_browser_ready", return_value=True),
+        ):
+            entrypoint.self_test(target)
+        checks = json.loads(target.read_text(encoding="utf-8"))
+        depends_on_the_pc = {"passed", "ffmpeg", "encrypted_storage"}
+        missing = [name for name, ok in checks.items() if not ok and name not in depends_on_the_pc]
+        self.assertEqual(missing, [])
+        self.assertGreater(len(checks), 12)
+
     def test_the_self_test_refuses_to_touch_real_data(self):
         with (
             patch.object(entrypoint.sys, "argv", ["main.py", "--self-test", "salida.json"]),

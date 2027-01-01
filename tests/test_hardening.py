@@ -191,6 +191,7 @@ if not _is_guard_wrapper(requests.sessions.Session.request):
 from PySide6.QtCore import QEvent
 from PySide6.QtWidgets import QApplication, QMessageBox
 
+import main
 from zoom2txt import config, security
 from zoom2txt.blackboard import client as bc
 from zoom2txt.blackboard import registry as reg
@@ -202,6 +203,7 @@ from zoom2txt.storage import StateStore, atomic_write, safe_name
 from zoom2txt.work_items import item_from_job, pending_items
 
 APP = QApplication.instance() or QApplication([])
+main.speak_spanish(APP)
 VTT = b"WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nHola, clase de prueba.\n"
 
 

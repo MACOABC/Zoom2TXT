@@ -1,4 +1,4 @@
-"""Transactional history. Omissions and verified local files are distinct."""
+"""Qué grabaciones ya se resolvieron: las transcritas, con su TXT verificado, y las omitidas."""
 
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ class Registry:
             raw = json.loads(REGISTRY_FILE.read_text(encoding="utf-8"))
             if not isinstance(raw, dict):
                 return
-            # Legacy JSON has no account ID: import it into only one profile.
+            # El JSON antiguo no dice de qué cuenta es: se importa en un solo perfil.
             with self.store.connect() as db:
                 db.execute("BEGIN IMMEDIATE")
                 row = db.execute(

@@ -64,7 +64,7 @@ class ReaderTests(AssistantTestCase):
         reader._step(1)
         self.assertEqual(reader.count_label.text(), "0")
         self.assertIn("7 palabras", reader.meta_label.text())
-        self.assertEqual(reader.title_label.fullText(), "Lectura_Semana01")
+        self.assertEqual(reader.title_label.fullText(), "Lectura · Semana 1")
         asked = observe(reader.ask_requested)
         reader.ask_button.click()
         self.assertEqual(asked, [(str(path),)])
@@ -120,7 +120,7 @@ class ReaderTests(AssistantTestCase):
     def test_a_cited_sentence_is_highlighted_and_searches_start_there(self):
         filler = "\n\n".join(f"Párrafo {i} sobre la varianza." for i in range(60))
         path = self.write("Datos_Semana02", f"{filler}\n\nLa mediana resiste\nvalores extremos.\n\n{filler}")
-        reader = self.reader(path, title="Semana 2", quote="La MEDIANA resiste valores extremos.")
+        reader = self.reader(path, quote="La MEDIANA resiste valores extremos.")
         (selection,) = reader.view.extraSelections()
         marked = selection.cursor.selectedText()
         self.assertEqual(marked.replace("\u2029", " "), "La mediana resiste valores extremos.")
@@ -178,7 +178,7 @@ class PaletteTests(AssistantTestCase):
             library = {"icon": "search", "title": "Ir a Biblioteca", "hint": "", "run": lambda: None}
             palette = CommandPalette(window, [library], window._palette_search)
             hit = palette.entries_for("elasticidad")[-1]
-            self.assertEqual(hit["title"], "Economia_Semana03")
+            self.assertEqual(hit["title"], "Semana 3")
             self.assertIn("[[elasticidad]]", hit["snippet"])
             self.assertEqual([e["title"] for e in palette.entries_for("bibl")], ["Ir a Biblioteca"])
             palette.close()
@@ -205,6 +205,16 @@ class TextOnScreenTests(unittest.TestCase):
         self.assertEqual(render_markdown_to_html(""), "")
         legacy = render_markdown_to_html("Dato [Curso: Redes | Fuente: Clase 1].")
         self.assertIn("Curso: Redes | Fuente: Clase 1", legacy)
+
+    def test_a_link_says_where_it_goes(self):
+        """Su texto lo escribió el modelo, que pudo copiarlo de un PDF ajeno."""
+        html = render_markdown_to_html("Mira [tu campus](https://otro.example.invalid/entrar?x=1).")
+        self.assertIn('href="https://otro.example.invalid/entrar?x=1"', html)
+        self.assertIn(">tu campus (otro.example.invalid)</a>.", html)
+        plain = render_markdown_to_html("[docs.example.invalid](https://docs.example.invalid/a)")
+        self.assertIn(">docs.example.invalid</a>", plain)
+        broken = render_markdown_to_html('[a](https://x.example.invalid/"onclick="y)')
+        self.assertNotIn("<a ", broken)
 
     def test_friendly_titles(self):
         raw = "AprendizDeMaquina755_Semana05_2026-09-22_198c495c"

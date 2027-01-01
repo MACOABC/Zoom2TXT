@@ -1,5 +1,48 @@
 # Changelog
 
+## 3.5.0 — Minutos exactos, ficha de cada clase y un asistente que cita la frase
+
+### Lo que notarás
+
+- **Abre en unos 3 segundos; antes tardaba más de 20.** Ahora viene como carpeta y ya no se descomprime cada vez.
+- **Cada párrafo lleva su minuto real.** Gemini Transcribe 1 dice cuándo se pronunció cada palabra. Si conservas los videos, quedan además sus subtítulos.
+- **Nada se pierde sin avisar.** Con los tramos de 45 minutos de la 3.4.0 faltaban siempre los últimos siete. Ahora son de 20 y, si un rato con voz volvió sin texto, se pide solo ese rato.
+- **Una ficha por clase.** Resumen, temas y lo que el profesor pidió o anunció, cada cosa con su minuto.
+- **Una agenda en Inicio.** Las tareas y los exámenes que se mencionaron en clase. Cada fecha se puede llevar a Google Calendar.
+- **El asistente cita la frase exacta** y la muestra resaltada en su clase. Entiende «semanas 10 y 11» o «la última clase», se puede detener y acepta tus propios documentos.
+- **Encuentra mejor.** El texto correcto sale primero el 83 % de las veces (antes, 57 %).
+- **La cola se recupera sola** de un corte de Internet, de un Google saturado y de la cuota agotada.
+- **Transcribe tus propios archivos:** arrastra un audio o un video a Manual.
+- **Entrar a Blackboard es más simple.** La contraseña se envía una sola vez, solo al formulario de tu campus, y la app avisa si fue rechazada.
+- **Todo en español.** Los botones «Yes» y «No» y el menú del clic derecho seguían en inglés.
+
+### Ventana
+
+- Rehecha por páginas: Inicio, Clases, Manual, Material, Biblioteca, Asistente, Semanas y Estado, con la cola siempre a la vista. Ctrl+K busca en todas las clases.
+- Los textos de varias líneas ya no salen cortados, y las ventanas angostas conservan lo importante.
+- Cerrar mientras trabaja pregunta si sigue en segundo plano.
+
+### Motor
+
+- Los errores pasajeros de Google se reintentan a los pocos segundos, y un modelo caído descansa diez minutos en lugar de frenar la clase.
+- Un texto repetido en bucle se recorta sin borrar lo que viene después.
+- El enlace de una grabación que venció se renueva desde Blackboard.
+- Corregir un TXT lo vuelve la versión buena: es la que se copia y la que lee el asistente.
+
+### Privacidad y seguridad
+
+- Librerías al día: pypdf 7.4.2 corrige una falla con archivos preparados para agotar la memoria (GHSA-vxwm-8m4v-3m2w).
+- `constraints.txt` fija también las versiones de lo que traen las librerías.
+- Los enlaces de una respuesta muestran a qué sitio llevan, y el modelo recibe los documentos como material para leer, no como órdenes.
+- Restaurar un respaldo suma a lo que hay: nunca hace retroceder una clase terminada.
+
+### Por dentro
+
+- El motor de transcripción, el asistente y la ventana, antes en tres archivos enormes, están separados en piezas que se entienden y se prueban por su cuenta.
+- Ya no se usan embeddings ni numpy.
+- La suite corre en un minuto con `tests/run_parallel.py`, en Windows y en Ubuntu.
+- `scripts/preparar.ps1` deja lista una PC para trabajar y `scripts/compilar.ps1` arma y comprueba el paquete.
+
 ## 3.4.0 — Migración a Gemini Transcribe 1 (Edición Gemini)
 
 Actualización del motor de transcripción al modelo `gemini-transcribe-1` (lanzado el 10 de diciembre de 2026):
@@ -67,7 +110,7 @@ Versión centrada en no perder datos, cuota ni claves, cerrar fugas entre perfil
 ### Pruebas y verificación (H13)
 
 - **Guardia de red ampliada y ayudante `run_expected.py`:** la suite limpia `GEMINI_API_KEY`/`GOOGLE_API_KEY`, bloquea sockets, DNS (en cualquier familia) y `httpx` registrando intentos en `NETWORK_ATTEMPTS` y verificándolos en `tearDown` y al cierre de la suite.
-- **Ejecución integrada:** **497 pruebas** ejecutadas con `python -m unittest discover -s tests -q` (**26 omitidas**: 25 del flujo de YouTube no incluido en la Edición Gemini y 1 en `test_v33_guard` porque `httpx` no está instalado en el entorno), incluyendo **191 pruebas** en los 25 módulos de `python tests/run_expected.py --all` (**1 omitida** por ausencia de `httpx`) y **14 pruebas** adicionales de T23 en `tests/test_v33_notebooklm_upload.py`. Auditoría completa en [docs/AUDITORIA_3.3.0.md](docs/AUDITORIA_3.3.0.md).
+- **Ejecución integrada:** **497 pruebas** ejecutadas con `python -m unittest discover -s tests -q` (**26 omitidas**: 25 del flujo de YouTube no incluido en la Edición Gemini y 1 en `test_v33_guard` porque `httpx` no está instalado en el entorno), incluyendo **191 pruebas** en los 25 módulos de `python tests/run_expected.py --all` (**1 omitida** por ausencia de `httpx`) y **14 pruebas** adicionales de T23 en `tests/test_v33_notebooklm_upload.py`. Auditoría completa en [docs/historial/AUDITORIA_3.3.0.md](docs/historial/AUDITORIA_3.3.0.md).
 
 ## 3.2.0 — Tramos de 20 min y vocabulario del curso (Edición Gemini)
 

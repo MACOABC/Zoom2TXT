@@ -188,7 +188,7 @@ class HomeTests(ViewTestCase):
         read = observe(home.read_requested)
         shown[1].clicked.emit()
         self.assertEqual(
-            read, [(str(path.resolve()), f"Curso · Semana 4 · {today:%d/%m/%Y}", {"quote": "Lo que se dijo."})]
+            read, [(str(path.resolve()), {"quote": "Lo que se dijo."})]
         )
         with patch.object(class_card.QDesktopServices, "openUrl") as opened:
             next(b for b in shown[0].findChildren(QPushButton) if "Calendar" in b.toolTip()).click()
@@ -705,7 +705,7 @@ class LibraryTests(ViewTestCase):
         self.assertEqual(self.visible(view), [])
         read = observe(view.read_requested)
         view._open_hit(view.hits_list.item(0))
-        path, _, options = read[0]
+        path, options = read[0]
         self.assertEqual((Path(path), options["find"]), (txt, "fotosintesis"))
         self.assertIn("La fotosíntesis convierte", options["quote"])
 
@@ -717,7 +717,7 @@ class LibraryTests(ViewTestCase):
         view.table.selectRow(0)
         for button in view.action_buttons:
             button.click()
-        self.assertEqual(read, [(str(txt), "Curso · Semana 1 · 01/04/2026", {"find": ""})])
+        self.assertEqual(read, [(str(txt), {"find": ""})])
         self.assertEqual(asked, [(str(txt),)])
         view._copy()
         self.assertEqual(base.APP.clipboard().text(), "uno dos tres")

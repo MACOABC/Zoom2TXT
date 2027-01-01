@@ -81,7 +81,7 @@ class _HitRow(QWidget):
 
 class LibraryView(QWidget):
     ask_requested = Signal(str)
-    read_requested = Signal(str, str, object)  # (ruta, título, opciones del lector)
+    read_requested = Signal(str, object)  # (ruta, opciones del lector)
 
     def __init__(
         self,
@@ -382,10 +382,7 @@ class LibraryView(QWidget):
         self.hint.setText(card.get("summary", "") or self._count)
 
     def _read(self) -> None:
-        path = self._selected_path()
-        name = Path(path).name[: -len(library.TXT_SUFFIX)]
-        title = library.friendly_title(name, with_course=True)
-        self.read_requested.emit(path, title, {"find": self.search.text().strip()})
+        self.read_requested.emit(self._selected_path(), {"find": self.search.text().strip()})
 
     def _ask(self) -> None:
         self.ask_requested.emit(self._selected_path())
@@ -404,7 +401,7 @@ class LibraryView(QWidget):
             "quote": hit["quote"],
             "source_id": hit["source_id"],
         }
-        self.read_requested.emit(hit["path"], hit["title"], options)
+        self.read_requested.emit(hit["path"], options)
 
     def _context_menu(self, position) -> None:
         index = self.table.indexAt(position)

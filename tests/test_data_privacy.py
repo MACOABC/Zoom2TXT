@@ -1,4 +1,4 @@
-"""T09 · Datos portátiles, aislamiento entre perfiles e importación clásica."""
+"""Datos portátiles, aislamiento entre perfiles e importación clásica."""
 
 import json
 import sqlite3

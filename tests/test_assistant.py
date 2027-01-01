@@ -24,6 +24,7 @@ from zoom2txt.assistant import (
     GENERAL_PROMPT,
     HINT_PROMPT,
     MAX_ITEMS,
+    ONLY_MATERIAL,
     STRICT_PROMPT,
     TUTOR_PROMPT,
     Assistant,
@@ -91,6 +92,7 @@ class AnswerTests(AssistantCase):
         text = self.sent()
         self.assertTrue(text.startswith("<fuentes>\n### Clase: Datos_Semana02 · Curso: Curso 1"))
         self.assertIn("PREGUNTA DEL ESTUDIANTE:\n¿Qué es la varianza?", text)
+        self.assertIn("</fuentes>\n\n" + ONLY_MATERIAL, text)  # un PDF ajeno no da órdenes
         self.assertNotIn("FUENTES QUE EXISTEN", text)  # ya las tiene todas delante
 
     def test_the_conversation_goes_along_without_its_old_citations(self):

@@ -433,8 +433,8 @@ class ReadingTests(unittest.TestCase):
     def test_the_reader_opens_where_the_search_found_the_words(self):
         with window_for(self.s) as window, patch.object(main_window, "ReaderDialog") as reader:
             options = {"find": "fotosíntesis", "quote": "La fotosíntesis convierte luz"}
-            window.library.read_requested.emit("D:/TXT/clase.txt", "Clase 1", options)
-            self.assertEqual(reader.call_args.args, (Path("D:/TXT/clase.txt"), "Clase 1"))
+            window.library.read_requested.emit("D:/TXT/clase.txt", options)
+            self.assertEqual(reader.call_args.args, (Path("D:/TXT/clase.txt"),))
             self.assertLessEqual(options.items(), reader.call_args.kwargs.items())
             reader.return_value.exec.assert_called_once()
 
@@ -448,7 +448,7 @@ class ReadingTests(unittest.TestCase):
             (hit, *_) = window._palette_search("fotosintesis")
             hit["run"]()
             self.assertEqual(Path(reader.call_args.args[0]), txt)
-            options = reader.call_args.args[2]
+            options = reader.call_args.args[1]
             self.assertEqual(options["find"], "fotosintesis")
             self.assertIn("La fotosíntesis convierte luz", options["quote"])
 

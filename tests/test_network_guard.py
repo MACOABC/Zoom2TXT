@@ -1,4 +1,4 @@
-"""T01 · Guardia de red de las pruebas: DNS, sockets y clientes HTTP bloqueados y
+"""Guardia de red de las pruebas: DNS, sockets y clientes HTTP bloqueados y
 registrados. Todo con transportes simulados: ninguna prueba abre un socket ni un puerto."""
 
 from __future__ import annotations

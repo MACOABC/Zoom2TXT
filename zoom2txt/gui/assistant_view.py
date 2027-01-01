@@ -91,7 +91,7 @@ class _Question:
 class AssistantView(QWidget):
     """Fuentes a la izquierda, conversación a la derecha y herramientas de estudio."""
 
-    read_requested = Signal(str, str, object)  # (ruta, título, opciones del lector)
+    read_requested = Signal(str, object)  # (ruta, opciones del lector)
     settings_requested = Signal(str)  # sección de Ajustes
 
     def __init__(
@@ -389,8 +389,7 @@ class AssistantView(QWidget):
         )
 
     def _read_source(self, source: dict) -> None:
-        title = source_label(source["title"], source["source_type"])
-        self.read_requested.emit(source["file_path"], title, {"source_id": source["id"]})
+        self.read_requested.emit(source["file_path"], {"source_id": source["id"]})
 
     def _remove_source(self, source: dict) -> None:
         knowledge.remove_source(self.store, source["id"], source["file_path"])
@@ -905,9 +904,8 @@ class AssistantView(QWidget):
         """Abre la fuente citada en el lector, en la frase que respalda la respuesta."""
         # Las versiones anteriores solo guardaban el comienzo del pasaje.
         quote = citation.get("quote") or " ".join(citation["snippet"].split()[:40])
-        title = source_label(citation["source_title"], citation["source_type"])
         options = {"quote": quote, "source_id": citation["source_id"]}
-        self.read_requested.emit(citation["path"], title, options)
+        self.read_requested.emit(citation["path"], options)
 
     def _export_chat(self) -> None:
         messages = self.messages()

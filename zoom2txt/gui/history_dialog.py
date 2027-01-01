@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from datetime import datetime
-from pathlib import Path
 
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
@@ -46,7 +45,7 @@ def _problem(job: dict) -> str:
 class HistoryDialog(QDialog):
     resume = Signal(list)  # entradas para la cola
     copies_requested = Signal()
-    read_requested = Signal(str, str)  # (ruta, título)
+    read_requested = Signal(str)  # ruta del TXT
 
     def __init__(self, settings, parent=None):
         super().__init__(parent)
@@ -161,8 +160,7 @@ class HistoryDialog(QDialog):
     def _read(self) -> None:
         if self.read_btn.isEnabled():
             (job,) = self._selected(self.jobs, self._jobs)
-            name = job.get("display_name") or job.get("name") or Path(job["txt"]).stem
-            self.read_requested.emit(job["txt"], friendly_title(name, with_course=True))
+            self.read_requested.emit(job["txt"])
 
     def _resume(self) -> None:
         items = [item_from_job(job) for job in self._unfinished()]

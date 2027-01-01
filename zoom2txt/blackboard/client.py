@@ -929,7 +929,7 @@ class BlackboardClient:
         return out
 
     def recording_detail(self, origin: str, scid: str, headers: dict, rec: Recording) -> Recording:
-        """Choose the largest actual video; distinguish denied access from no video."""
+        """Elige el video más grande y distingue «sin permiso» de «sin video»."""
         r = self.session.get(
             f"{origin}/api/v1/lti/rich/recording/file",
             params={"meetingId": rec.meeting_id, "lti_scid": scid},
@@ -1189,8 +1189,7 @@ class BlackboardClient:
                 elif handler in ATTACH_HANDLERS:
                     attachments = self._content_attachments(course_id, it)
                 else:
-                    # Learning modules contain children already returned by
-                    # the recursive contents query; they are not missing files.
+                    # Lo que hay dentro de un módulo ya vino en la misma consulta: no falta.
                     if "folder" not in handler and handler != "resource/x-bb-lesson":
                         self.coverage.append(str(title))
                     continue
@@ -1201,8 +1200,7 @@ class BlackboardClient:
                 )
                 continue
             except (BlackboardError, ValueError, TypeError, KeyError) as exc:
-                # Preserve the successfully inspected resources of this course.
-                # Signed URLs are never included in these diagnostics.
+                # Lo ya revisado del curso se conserva. El aviso nunca lleva enlaces firmados.
                 message = (
                     str(exc)
                     if isinstance(exc, BlackboardError)

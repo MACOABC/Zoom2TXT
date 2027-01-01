@@ -33,6 +33,7 @@ from zoom2txt.gui.activity_dock import ActivityDock, summarize
 from zoom2txt.gui.assistant_view import AssistantView
 from zoom2txt.gui.backlog_view import BacklogView
 from zoom2txt.gui.blackboard_login import connect_blackboard
+from zoom2txt.gui.chat import source_label
 from zoom2txt.gui.classes_view import ClassesView
 from zoom2txt.gui.command_palette import CommandPalette
 from zoom2txt.gui.health_view import HealthView
@@ -369,12 +370,11 @@ class MainWindow(QMainWindow):
         self.navigate(PAGE_ASSISTANT)
         self.assistant.focus_on_path(path)
 
-    def open_reader(self, path: str, title: str = "", options: dict | None = None) -> None:
+    def open_reader(self, path: str, options: dict | None = None) -> None:
         """``options``: qué resaltar (``quote``), qué buscar (``find``) y de qué fuente es
         (``source_id``)."""
         dialog = ReaderDialog(
             Path(path),
-            title,
             store=self.assistant.store,
             ai=self.assistant.ai,
             parent=self,
@@ -623,12 +623,11 @@ class MainWindow(QMainWindow):
         return [
             {
                 "icon": "captions" if hit["source_type"] == "transcript" else "file-text",
-                "title": hit["title"],
+                "title": source_label(hit["title"], hit["source_type"]),
                 "hint": " · ".join(filter(None, (hit["course_name"], hit["locator"]))),
                 "snippet": hit["snippet"],
                 "run": lambda hit=hit: self.open_reader(
                     hit["path"],
-                    hit["title"],
                     {"find": query, "quote": hit["quote"], "source_id": hit["source_id"]},
                 ),
             }

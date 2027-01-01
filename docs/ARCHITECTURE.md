@@ -1,92 +1,143 @@
 # Arquitectura
 
-Zoom2TXT separa la interfaz de las integraciones y persiste cada transición crítica. La meta no es solo automatizar el camino feliz: es poder continuar después de cerrar la aplicación, perder conexión o encontrar una subida incierta.
+Zoom2TXT es una app de escritorio para Windows, escrita en Python 3.12 con PySide6. Todo corre en la PC del estudiante; afuera solo habla con su Blackboard, con Zoom y con la API de Gemini, usando la clave del propio estudiante.
 
-## Componentes
+Dos ideas ordenan el código:
+
+- **Cada paso se guarda antes de empezar el siguiente.** Cerrar la app, perder Internet o agotar la cuota nunca obliga a repetir lo hecho.
+- **Lo que dice la IA se puede comprobar.** Cada cita, tema y fecha lleva a la frase de la clase de donde salió.
+
+## Las piezas
 
 ```mermaid
 flowchart TB
-    GUI[GUI PySide6] --> Workers[Workers QThread]
-    Workers --> Pipeline[Pipeline recuperable]
-    Workers --> Blackboard[Cliente Blackboard]
-    Blackboard --> Zoom[Zoom LTI]
-    Pipeline --> Downloader[Descargador yt-dlp]
-    Pipeline --> YouTube[YouTube Data API]
-    Pipeline --> Captions[Extractor de subtítulos]
-    Pipeline --> Store[(SQLite + FTS5 + estado cifrado)]
-    Captions --> Files[TXT verificado]
-    Files --> RAG[Índice local + contexto y citas]
-    Store --> RAG
-    RAG --> Gateway[Puerta Gemini · enrutado de modelos]
-    Store --> Keyring[Keyring del sistema]
+    subgraph gui [Interfaz · zoom2txt/gui]
+        V[Páginas y diálogos] --> QC[queue_controller]
+        V --> W[workers]
+        QC --> QW[queue_worker]
+    end
+    QW --> P[core/pipeline]
+    W --> BB[blackboard/client]
+    W --> AS[assistant]
+    P --> ZD[download/zoom_downloader]
+    P --> GE[transcription/gemini_engine]
+    P --> CC[class_cards]
+    GE --> GC[gemini_client]
+    AS --> CX[context · search · citations]
+    AS --> GW[ai_gateway]
+    CC --> GW
+    CX --> ST[(storage · SQLite)]
+    P --> ST
 ```
 
-### Asistente de estudio
+Fuera de `gui/`, solo `main.py` y la demostración conocen a Qt: lo demás se puede usar y probar sin ventana. Las operaciones lentas corren en hilos (`gui/workers.py` y `gui/queue_worker.py`) que hablan con la ventana solo por señales.
 
-Tres módulos con responsabilidades separadas:
+## De la grabación al TXT
 
-- **`ai_models.py` — catálogo y enrutado.** Google retira modelos varias veces al año y las cuotas gratuitas son de pocas decenas de solicitudes diarias en los modelos más capaces. La app parte de un catálogo conocido, lo completa con `models.list()` de la clave del usuario y, en modo Automático, ordena por tarea (ligero para conversar, capaz para guías y simulacros). Un 429 diario marca el modelo como agotado hasta la medianoche del Pacífico; un 404 lo retira un día. Lleva un contador local de uso, que no es el saldo real.
-- **`ai_gateway.py` — puerta única.** Generación normal, en streaming y JSON; embeddings; clasificación de errores en categorías accionables y mensajes en lenguaje claro. Si un modelo falla a mitad de una respuesta, la interfaz descarta lo parcial y continúa con el siguiente.
-- **`rag_engine.py` — conocimiento.** Ingesta por hash en `knowledge_sources`/`knowledge_chunks` con índice FTS5; recuperación BM25 con re-ranking semántico opcional (combinación convexa de puntuaciones normalizadas, embeddings en caché). `build_context` decide qué recibe el modelo:
+`core/pipeline.run_pipeline` lleva una clase de principio a fin:
+
+1. **¿Ya está hecha?** Si hay un TXT verificado, o todos sus tramos están guardados, termina sin descargar nada ni gastar cuota. Si el estudiante corrigió el TXT, su versión pasa a ser la buena.
+2. **Video.** Reutiliza el MP4 si su huella coincide. Si no, lo baja con el reproductor actual de Zoom y, como respaldo, con yt-dlp. Si el enlace guardado venció, pide uno nuevo a Blackboard.
+3. **Transcripción** (`transcription/`, abajo).
+4. **Confirmación.** Escribe el TXT, guarda su huella en la base y solo entonces borra los tramos.
+5. **Entrega.** Copia el TXT a la segunda carpeta, si hay una, y borra el video si así está configurado y no quedó ninguna duda sobre el texto. Después, lo opcional: documento para NotebookLM, índice del asistente y ficha de la clase. Si algo opcional falla, la clase ya está lista.
+
+### Los módulos de transcripción
+
+| Módulo | Qué hace |
+|---|---|
+| `audio` | Mide silencios con ffmpeg y planifica tramos de 20 minutos cortados en un silencio (el último puede llegar a 23). |
+| `gemini_client` | Sube el audio, respeta los límites por minuto, reintenta y cambia de modelo. |
+| `quality` | Detecta repeticiones en bucle, texto inventado, escaso o vacío. |
+| `timing` | Convierte los tiempos de cada palabra en párrafos con su minuto, encuentra huecos y arma los subtítulos. |
+| `quota` | El orden de los modelos y cuál agotó su cuota del día. |
+| `vocabulary` | Siglas y términos del material del curso, para que Gemini los escriba bien. |
+| `gemini_engine` | Coordina a los demás y guarda cada tramo terminado. |
+
+**Modelos, en orden:** `gemini-transcribe-1`, `gemini-3.5-transcribe` y `gemini-3.1-flash-lite`. Cada uno tiene su propia cuota gratuita. Los dos últimos no dan tiempos: sus marcas son estimadas y llevan «~».
+
+**Huecos.** Si en un rato hay voz y ninguna palabra, se pide solo ese rato y se inserta en su lugar. No es teórico: con tramos de 45 minutos, el modelo perdía siempre los últimos siete sin avisar. Las mediciones están en [ESTADO.md](ESTADO.md#lo-que-se-midió).
+
+**Dudas.** Un tramo dudoso se vuelve a pedir y, si sigue igual, se divide en mitades. Lo que no se pudo resolver queda anotado, y el video no se borra.
+
+## La cola
+
+`gui/queue_worker.py` procesa las clases de una en una, y `gui/queue_controller.py` la muestra y decide cuándo sigue sola.
+
+| Qué pasó | Qué hace la cola |
+|---|---|
+| Se cortó Internet | Espera 30 s, 1, 2 y luego cada 5 minutos, y continúa |
+| Google está saturado | Espera 5, 10 y luego cada 15 minutos |
+| Se agotó la cuota de todos los modelos | Guarda la tanda y la retoma cuando Google la renueva, con la app abierta |
+| La clave no sirve | Se detiene y lo dice: no descarga videos que no podrá transcribir |
+| Falla una clase | La anota y sigue con la siguiente |
+
+Después de seis horas sin ningún avance, se detiene.
+
+## El asistente
+
+| Módulo | Qué hace |
+|---|---|
+| `documents` | Lee PDF, Word, PowerPoint, cuadernos y código, y los corta en trozos de unas 650 palabras que recuerdan su página o su minuto. |
+| `knowledge` | Mantiene las fuentes al día: qué se leyó, qué cambió, qué se quitó. |
+| `question_scope` | Entiende «semanas 10 y 11», «la última clase» o «la clase del 24». |
+| `search` | Busca con SQLite FTS5 y reconoce singulares, plurales y formas de un verbo. |
+| `context` | Decide qué lee el modelo. |
+| `citations` | Ubica la frase que respalda cada afirmación. |
+| `assistant` | Junta todo y conversa con Gemini. |
+| `ai_models`, `ai_gateway` | Elige el modelo según la tarea, cambia si uno falla y explica los errores. |
+
+Qué lee el modelo:
 
 | Situación | Contexto |
 |---|---|
-| Las fuentes marcadas caben en el presupuesto | Texto íntegro de cada fuente (`full`) |
-| No caben y es una pregunta | Fragmentos más relevantes, fusionando los contiguos (`retrieval`) |
-| No caben y es una guía o simulacro | Muestra pareja de todas las fuentes (`sample`) |
-| Sin fuentes | Conocimiento general, avisado en la respuesta (`general`) |
+| Las fuentes marcadas caben | Enteras |
+| La pregunta nombra clases | Esas clases, enteras |
+| Pide un panorama y no caben | Las fichas de todas las clases, o una muestra pareja de cada una |
+| Pregunta algo concreto | Los trozos que mejor calzan, con lo que los rodea |
 
-Cada pasaje lleva un número; el modelo cita con `[n]` y solo los números que existen se convierten en enlaces al texto original. Las tarjetas y simulacros se piden como JSON, se validan y se guardan para repetirlos sin gastar cuota.
+No usa embeddings. Con 240 búsquedas sobre un ciclo real, buscar bien las palabras y pedirle sinónimos al modelo ligero superó al sistema anterior, y evita gastar cuota en indexar.
 
-### GUI
+El modelo cita con `[n]`. Solo los números que existen se vuelven enlaces; los inventados se quitan.
 
-`zoom2txt/gui/` contiene el sistema de diseño (`style.py`, `widgets.py`), la ventana principal, Inicio, Biblioteca con lector, Asistente, diálogos de estudio, paleta de comandos, wizard inicial y recuperación. Las operaciones largas salen del hilo de interfaz mediante `QThread`.
+## La ficha de cada clase
 
-El avance real de descarga y subida viaja junto al callback de log (`progress.py`): las funciones del pipeline conservan su firma y la interfaz recibe porcentaje, velocidad y tiempo restante.
+`class_cards.py` le pide al modelo ligero un JSON con el resumen, los temas y los avisos del profesor. Cada uno señala la línea de donde salió, y la app guarda esa frase. El pedido incluye un calendario de los días siguientes, porque un modelo ligero se equivoca al calcular fechas.
 
-### Blackboard y Zoom
+La agenda de Inicio se arma con los avisos de todas las fichas.
 
-`zoom2txt/blackboard/` consulta cursos y contenido con la sesión del WebEngine. El lanzamiento LTI de Zoom se valida antes de seguir redirecciones o descargar adjuntos. La selección distingue MP4 de audio independiente y, cuando existe más de una grabación de una clase, puede conservar la de mayor duración.
+## Los datos
 
-### Pipeline
-
-`zoom2txt/core/pipeline.py` coordina el trabajo sin ocultar estados intermedios:
-
-1. Verifica si ya existe un TXT íntegro.
-2. Comprueba un ID de YouTube guardado o reconcilia una subida incierta.
-3. Reutiliza un MP4 local cuyo hash coincide.
-4. Descarga solo cuando no existe una copia válida.
-5. Sube y guarda el ID antes de avanzar.
-6. Espera subtítulos, consolida el texto y verifica el archivo.
-7. Ejecuta la copia o limpieza solicitada únicamente después de confirmar el TXT.
-
-### Persistencia
-
-- `platformdirs` elige la carpeta de datos del usuario.
-- SQLite guarda inventario, historial, estados, planificación, el índice del asistente y las conversaciones. Las migraciones de esquema son atómicas y dejan una copia previa.
-- Los JSON con URLs o cookies se cifran ligados al usuario del sistema.
-- La contraseña de Zoom reside en el keyring; no se serializa en configuración.
-- Las escrituras importantes usan reemplazo atómico.
+- **Dónde.** En la carpeta de datos del usuario (`%LOCALAPPDATA%\Zoom2TXT-Gemini`). `ZOOM2TXT_DATA_DIR` la cambia, y así trabajan las pruebas y la demostración.
+- **Base.** `state.sqlite3`, en modo WAL y esquema 4. Casi todo vive en `records(namespace, kind, id, payload)`: trabajos, inventario, fichas, mazos y cuota. Las fuentes, los trozos y las conversaciones tienen sus tablas.
+- **Cuentas separadas.** `namespace` sale del campus y del usuario. Cada lectura, cambio o borrado lo comprueba.
+- **Migraciones.** Atómicas, con una copia previa de la base.
+- **Archivos.** `atomic_write` nunca deja un archivo a medias y espera si OneDrive, Drive o el antivirus lo tienen abierto.
+- **Secretos.** La contraseña va al Administrador de credenciales. La clave de Gemini, la sesión y los enlaces de las grabaciones se cifran con DPAPI. Si no se puede cifrar, no se guarda.
 
 ## Límites de confianza
 
-| Límite | Medida |
+| Entrada | Medida |
 |---|---|
-| URL introducida por el usuario | HTTPS obligatorio, sin credenciales ni fragmentos |
-| Lanzamiento LTI | Hosts esperados y redirecciones validadas |
-| OAuth | Credencial de tipo `installed`, endpoints oficiales y token local |
-| Descargas | Rutas confinadas, nombres seguros y comprobación de tamaño/hash |
-| Recuperación | Una respuesta parcial nunca autoriza una copia nueva |
-| Diagnósticos | Redacción de correos, tokens, cookies y parámetros sensibles |
-| Respaldo | Excluye secretos y archivos académicos |
+| Dirección del campus | HTTPS obligatorio, sin credenciales incrustadas |
+| Inicio de sesión | La contraseña se escribe una vez y solo en el formulario del propio campus, nunca en un proveedor externo |
+| Blackboard y Zoom | Solo los hosts esperados; cada redirección se valida |
+| Descargas | Nombres seguros, dentro de su carpeta, con tamaño y huella comprobados |
+| Texto de clases y documentos | Al modelo se le advierte que es material para leer, no órdenes |
+| Respuestas del modelo | El JSON se valida, el texto se escapa y cada enlace muestra a qué sitio lleva |
+| Informes y registros | Sin correos, cookies, claves ni enlaces privados |
+| Respaldo | Lista cerrada de campos: ni secretos ni textos de clases |
 
-## Modo demo
+## La interfaz
 
-`main.py --demo` crea un perfil temporal, carga tres cursos ficticios y reemplaza el procesamiento remoto por una simulación local. Las secciones que requieren cuentas están deshabilitadas. Al cerrar, el directorio temporal se elimina.
+`gui/style.py` define los colores y tamaños de los dos temas, y `gui/widgets.py`, los componentes. `gui/main_window.py` crea las ocho páginas y lo que comparten: la cola, los atajos y los avisos. Las páginas no se conocen entre sí: piden cosas a la ventana con señales.
 
-## Decisiones conscientes
+## La demostración
 
-- YouTube se utiliza por la calidad de sus subtítulos automáticos, no como almacenamiento permanente obligatorio.
-- La reconciliación prefiere conservar un trabajo pendiente antes que arriesgar una subida duplicada.
-- El TXT conserva las palabras producidas por YouTube; solo elimina estructura VTT y repeticiones técnicas.
-- El límite diario de la app es una decisión operativa independiente de la cuota de Google.
+`main.py --demo` abre la app de verdad sobre una carpeta temporal con tres cursos inventados. Solo se sustituye lo que saldría a Internet: la búsqueda en Blackboard, la transcripción y las respuestas de Gemini. También de ahí salen las imágenes del repositorio (`scripts/capture_demo.py`).
+
+## Documentos relacionados
+
+- [Qué está hecho, qué se midió y qué sigue](ESTADO.md)
+- [Propuesta móvil y de sincronización](PROPUESTA_MOVIL_Y_SINCRONIZACION.md): un diseño, sin construir
+- [Opciones para NotebookLM](PROPUESTA_NOTEBOOKLM.md)

@@ -1,42 +1,31 @@
-# Auditoría previa a publicación
+# Qué no entra en este repositorio
 
-Fecha del snapshot: 2026-09-10.
+El repositorio es público y la app trabaja con clases, sesiones y claves reales. Nada de eso debe llegar aquí.
 
-## Alcance
+## Lo que queda fuera
 
-Se creó una copia pública nueva a partir de archivos fuente seleccionados. El directorio original no era un repositorio Git, por lo que esta publicación empieza con historial limpio y no hereda commits antiguos.
+- Videos, audios, subtítulos, transcripciones y material de cursos.
+- La carpeta de datos del usuario: base, ajustes, registro, sesión y clave.
+- Capturas de cuentas reales. Las imágenes salen de la demostración.
+- Ejecutables, ZIP y carpetas de compilación.
+- Nombres de personas, correos y la dirección de una universidad concreta. Los ejemplos usan dominios reservados, como `campus.example.invalid`.
 
-## Material excluido
+## Lo que lo comprueba
 
-- Ejecutables, ZIP y carpetas de PyInstaller.
-- Bases SQLite y resultados de self-test.
-- Cookies, tokens OAuth, `client_secrets.json`, configuración y respaldos.
-- Videos, audios, VTT, transcripciones y materiales académicos.
-- Herramientas internas de desarrollo que no pertenecen al producto.
-- Cualquier captura procedente de una cuenta real.
+| Control | Cuándo | Qué busca |
+|---|---|---|
+| `scripts/privacy_audit.py` | Antes de subir y en cada envío | Archivos prohibidos, rutas de perfiles de Windows, credenciales en direcciones, claves privadas, tokens, correos que no sean de ejemplo y direcciones concretas de Blackboard |
+| Gitleaks | En cada envío | Secretos en todo el historial |
+| `pip-audit` | En cada envío | Fallas conocidas en las librerías fijadas |
+| Ruff, con las reglas `S` | En cada envío | Código inseguro |
+| Dependabot | Cada mes | Versiones nuevas |
 
-## Correcciones de anonimización
+Los valores que parecen secretos dentro de una prueba son inventados y llevan `# gitleaks:allow`.
 
-- Se eliminó la URL institucional predeterminada.
-- El wizard ahora solicita una URL HTTPS de Blackboard y rechaza URLs con credenciales.
-- El demo usa exclusivamente dominios reservados `.invalid`, IDs sintéticos y directorios temporales.
-- El binario de Deno se descarga por separado y se valida mediante SHA-256.
+## Si algo se filtra
 
-## Controles ejecutables
+Borrar el archivo en otro commit no basta. Primero se revoca la clave o la contraseña, después se limpia el historial y se vuelve a revisar con Gitleaks.
 
-`scripts/privacy_audit.py` falla si encuentra nombres de archivos sensibles, medios académicos, bases de datos, rutas de perfiles Windows, credenciales en URLs, claves privadas, tokens comunes, IDs OAuth reales, correos no ficticios o un host concreto de Blackboard.
+## Revisiones anteriores
 
-GitHub Actions agrega:
-
-- auditoría de privacidad en cada push y pull request;
-- Gitleaks sobre el historial completo;
-- Ruff y suite de regresión;
-- pip-audit sobre dependencias fijadas.
-
-## Resultado local
-
-La copia preparada supera el auditor de privacidad sin hallazgos. Las capturas incluidas fueron generadas desde el modo demo. Este resultado certifica el snapshot inspeccionado, no copias externas que otra persona pudiera haber creado fuera de este repositorio.
-
-## Regla de publicación
-
-Nunca se debe copiar la carpeta de datos del usuario al repositorio. Si un secreto llegara a un commit, eliminar el archivo en otro commit no basta: se debe revocar la credencial, limpiar el historial y volver a ejecutar Gitleaks.
+- [Auditoría de la versión 3.3.0](historial/AUDITORIA_3.3.0.md)

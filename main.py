@@ -208,6 +208,17 @@ def run_demo(app) -> int:
         return app.exec()
 
 
+def speak_spanish(app) -> None:
+    """Pone en español lo que escribe Qt: «Cancelar», «Sí» o el menú del clic derecho."""
+    from PySide6.QtCore import QLibraryInfo, QTranslator
+
+    folder = QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)
+    for name in ("qtbase_es", "qtwebengine_es"):
+        translator = QTranslator(app)
+        if translator.load(name, folder):
+            app.installTranslator(translator)
+
+
 # ── Comprobación del ejecutable ───────────────────────────────────
 def self_test(target: Path) -> int:
     """Crea la app sin mostrarla y comprueba que no falte ninguna pieza en el ejecutable."""
@@ -242,6 +253,7 @@ def self_test(target: Path) -> int:
     store.put("test", "one", ok=True)
     checks = {
         "font": "Inter" in QFontDatabase.families(),
+        "spanish": QApplication.translate("QPlatformTheme", "Cancel") == "Cancelar",
         "icons": len(lucide.names()) > 100 and not lucide.pixmap("search").isNull(),
         "theme_assets": all(Path(getattr(style, name)).is_file() for name in style.ICON_FILES),
         "ai_stack": _ai_stack_ready(settings),
@@ -249,8 +261,8 @@ def self_test(target: Path) -> int:
         "encrypted_storage": read_private_json(secret) == {"test": "dummy"},
         "database": bool(store.get("test", "one").get("ok")),
         "timezone": str(ZoneInfo("America/Lima")) == "America/Lima",
-        "gui_created": window.stack.count() == 8,
-        "weeks_created": window.stack.currentWidget().isAncestorOf(window.weeks.table),
+        "gui_created": len(window.nav) == 8,
+        "weeks_created": window.stack.page().isAncestorOf(window.weeks.table),
         "health_created": window.health.table.columnCount() == 3,
         "assistant_created": window.assistant is not None,
         "settings_created": dialog.tabs.count() == 6,
@@ -264,12 +276,17 @@ def self_test(target: Path) -> int:
 
 
 def _login_browser_ready() -> bool:
-    try:
-        from PySide6.QtWebEngineCore import QWebEngineProfile
-        from PySide6.QtWebEngineWidgets import QWebEngineView
-    except ImportError:
-        return False
-    return bool(QWebEngineProfile and QWebEngineView)
+    """Abre una página en el navegador interno: si le falta una pieza, no llega a cargarla."""
+    from PySide6.QtCore import QEventLoop, QTimer
+    from PySide6.QtWebEngineWidgets import QWebEngineView
+
+    view, loop = QWebEngineView(), QEventLoop()
+    view.loadFinished.connect(lambda ok: loop.exit(int(ok)))
+    QTimer.singleShot(30_000, loop.quit)
+    view.setHtml("<h1>Prueba</h1>")
+    opened = bool(loop.exec())
+    view.deleteLater()
+    return opened
 
 
 def _ai_stack_ready(settings) -> bool:
@@ -310,6 +327,7 @@ def main() -> int:
     QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
     app = QApplication(sys.argv)
     app.setApplicationName("Zoom2TXT Gemini")
+    speak_spanish(app)
     if "--demo" in sys.argv:
         return run_demo(app)
     if "--self-test" in sys.argv:

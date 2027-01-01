@@ -1,4 +1,5 @@
-"""User-bound encryption and sanitized diagnostics. No plaintext fallback."""
+"""Cifrado ligado al usuario del sistema y textos sin datos sensibles. Si no se puede cifrar,
+no se guarda: nunca se recurre al texto plano."""
 
 from __future__ import annotations
 

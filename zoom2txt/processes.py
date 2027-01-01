@@ -1,10 +1,20 @@
-"""Bounded child processes with cooperative cancellation."""
+"""Programas externos con límite de tiempo y que se pueden cancelar."""
 
+import shutil
 import subprocess
+import sys
 import threading
 import time
+from pathlib import Path
 
 from zoom2txt.security import redact
+
+
+def find_tool(name: str) -> str | None:
+    """Dónde está un programa externo (ffmpeg, yt-dlp): junto a la app o, si no, en el sistema.
+    Al desarrollar, «junto a la app» es la carpeta del entorno de Python."""
+    beside = Path(sys.executable).parent / (f"{name}.exe" if sys.platform == "win32" else name)
+    return str(beside) if beside.is_file() else shutil.which(name)
 
 
 class ProcessTimeout(RuntimeError):

@@ -1,4 +1,4 @@
-"""T11 · La paginación y la sesión restaurada se limitan al campus."""
+"""La paginación y la sesión restaurada se limitan al campus."""
 
 import unittest
 from unittest.mock import Mock, patch

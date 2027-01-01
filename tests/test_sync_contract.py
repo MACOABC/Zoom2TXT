@@ -1,4 +1,4 @@
-"""T19. Identidad y estructura pública de las clases que se podrán sincronizar."""
+"""Identidad y estructura pública de las clases que se podrán sincronizar."""
 
 import hashlib
 import json

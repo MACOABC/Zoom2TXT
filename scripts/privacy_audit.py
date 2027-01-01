@@ -43,6 +43,7 @@ TEXT_SUFFIXES = {
     ".json",
     ".md",
     ".mjs",
+    ".ps1",
     ".py",
     ".spec",
     ".toml",

@@ -1,6 +1,4 @@
-"""Ícono de Zoom2TXT dibujado en tiempo de ejecución: cuadrado
-redondeado con degradado violeta y una «Z» con líneas de texto —
-de video a texto. Sin archivos externos que empaquetar."""
+"""El ícono de la app, dibujado al abrirla: un cuadrado verde con una «Z» y líneas de texto."""
 
 from __future__ import annotations
 

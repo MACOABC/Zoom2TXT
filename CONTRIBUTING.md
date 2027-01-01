@@ -1,19 +1,25 @@
 # Contribuir
 
-## Preparación
+Gracias por ayudar. [AGENTS.md](AGENTS.md) explica cómo está hecho el proyecto y cómo se trabaja en él; vale igual para personas y para IAs.
 
-1. Crea un entorno virtual con Python 3.12.
-2. Instala `requirements-dev.txt`.
-3. Trabaja siempre con el modo demo o fixtures sintéticos.
+## Empezar
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\preparar.ps1
+```
+
+Trabaja con la demostración (`main.py --demo`) o con datos inventados.
 
 ## Antes de enviar un cambio
 
 ```powershell
-python scripts/privacy_audit.py
-python -m ruff check .
-python -m unittest discover -s tests -q
+.\.venv\Scripts\python.exe tests\run_parallel.py
+.\.venv\Scripts\python.exe -m ruff check .
+.\.venv\Scripts\python.exe scripts\privacy_audit.py
 ```
 
-No adjuntes logs sin revisar, capturas de cuentas reales, videos, transcripciones, cookies, tokens ni archivos OAuth. Un cambio de integración debe incluir una prueba que bloquee tráfico real y reproduzca el caso con respuestas simuladas.
+- Un cambio de comportamiento lleva una prueba que falle sin él.
+- Ninguna prueba usa la red: las respuestas de Blackboard, Zoom y Google se simulan.
+- No adjuntes registros sin revisar, capturas de cuentas reales, videos, transcripciones, cookies ni claves.
 
-Los pull requests deben explicar el problema, la decisión técnica, cómo se verificó y qué limitación permanece.
+En el pull request cuenta qué problema resuelve, qué decidiste, cómo lo comprobaste y qué queda pendiente.

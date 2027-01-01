@@ -24,7 +24,6 @@ from zoom2txt.gui import widgets
 from zoom2txt.gui.activity_dock import summarize
 from zoom2txt.gui.class_card import AgendaRow
 from zoom2txt.gui.queue_controller import QueueController, entry_status
-from zoom2txt.library import friendly_title
 from zoom2txt.storage import StateStore
 from zoom2txt.work_items import job_status, setup_notice
 from zoom2txt.workflow import WorkLedger, local_now
@@ -65,7 +64,7 @@ class HomeView(QWidget):
     continue_requested = Signal(list)
     navigate_requested = Signal(int)
     setup_requested = Signal()
-    read_requested = Signal(str, str, object)  # (ruta, título, opciones del lector)
+    read_requested = Signal(str, object)  # (ruta, opciones del lector)
 
     def __init__(self, settings: Settings, queue: QueueController, parent=None):
         super().__init__(parent)
@@ -242,8 +241,7 @@ class HomeView(QWidget):
         )
 
     def _open_notice(self, item: class_cards.Upcoming) -> None:
-        title = friendly_title(item.source["title"], with_course=True)
-        self.read_requested.emit(item.source["file_path"], title, {"quote": item.notice["quote"]})
+        self.read_requested.emit(item.source["file_path"], {"quote": item.notice["quote"]})
 
     def _finish_notice(self, item: class_cards.Upcoming) -> None:
         class_cards.set_done(StateStore(self._settings), item)

@@ -2,7 +2,7 @@
 # necesita está en requirements.txt.
 [project]
 name = "zoom2txt"
-version = "3.4.0"
+version = "3.5.0"
 description = "De las grabaciones de tus clases a texto verificado, con un asistente que las cita."
 readme = "README.md"
 requires-python = ">=3.12,<3.15"
@@ -34,6 +34,6 @@ ignore = [
 [tool.ruff.lint.per-file-ignores]
 "tests/*.py" = ["E402", "S108", "S311"]
 "scripts/*.py" = ["S310"]
-"scripts/capture_portfolio.py" = ["E402"]
+"scripts/capture_demo.py" = ["E402"]
 # «token» en widgets.py es el nombre de un color del tema, no una credencial.
 "zoom2txt/gui/widgets.py" = ["S107"]

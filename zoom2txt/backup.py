@@ -1,4 +1,4 @@
-"""Portable, credential-free history backups for a Zoom2TXT profile."""
+"""Respaldos del historial que sirven en otra PC, sin credenciales."""
 
 from __future__ import annotations
 
@@ -259,7 +259,7 @@ def portable_payload(kind: str, key: str, payload: dict) -> dict | None:
 
 
 def export_history(settings, destination: Path) -> Path:
-    """Export current profile state; credentials and cookies are never included."""
+    """Guarda en un ZIP el historial del perfil. Nunca incluye credenciales ni cookies."""
 
     destination = Path(destination)
     if destination.suffix.lower() != ".zip":

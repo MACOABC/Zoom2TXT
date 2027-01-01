@@ -24,7 +24,7 @@ from zoom2txt.gui.class_card import PANEL_WIDTH, ClassCardPanel
 from zoom2txt.gui.highlight import ScreenText, Span, mark, reveal
 from zoom2txt.gui.workers import CardsWorker
 from zoom2txt.knowledge import belongs_to_another, class_source, source_text, source_title
-from zoom2txt.library import TXT_SUFFIX
+from zoom2txt.library import TXT_SUFFIX, friendly_title
 from zoom2txt.security import redact
 from zoom2txt.storage import StateStore, digest_cached
 from zoom2txt.transcription.timing import spoken_words
@@ -51,7 +51,6 @@ class ReaderDialog(widgets.WaitForWorkers, QDialog):
     def __init__(
         self,
         path: Path,
-        title: str = "",
         *,
         find: str = "",
         quote: str = "",
@@ -68,7 +67,7 @@ class ReaderDialog(widgets.WaitForWorkers, QDialog):
         self._font_px = 15
         self._matches: list[Span] = []
         self._current = 0
-        self._build(title or source_title(path))
+        self._build(friendly_title(source_title(path), with_course=True))
         foreign = source_id is not None and belongs_to_another(store, source_id)
         self.open_file.setVisible(path.suffix.lower() != ".py")  # abrirlo lo ejecutaría
         self.open_file.setEnabled(not foreign and path.is_file())

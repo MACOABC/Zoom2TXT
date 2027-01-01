@@ -61,10 +61,10 @@ MAX_RATE_RETRIES = 12
 REQUEST_TIMEOUT_MS = 300_000
 PROCESSING_SECONDS = 300
 PAUSED = "Transcripción pausada. Se conserva lo ya transcrito."
-AUTH_MESSAGE = "Gemini rechazó la clave. Revísala en Ajustes → Asistente IA."
+AUTH_MESSAGE = "Gemini rechazó la clave. Revísala en Ajustes → Cuentas."
 DENIED_MESSAGE = (
     "Google no permite usar la API de Gemini con el proyecto de tu clave. Crea una clave nueva "
-    "en Google AI Studio y pégala en Ajustes → Asistente IA."
+    "en Google AI Studio y pégala en Ajustes → Cuentas."
 )
 GENERIC_PROMPT = (
     "Transcribe de forma literal y completa, en español, todo lo que se habla en este audio de una "
@@ -168,7 +168,7 @@ class GeminiTranscriber:
         if client is None:
             if not api_key:
                 raise GeminiAuthError(
-                    "Falta tu clave de Gemini. Agrégala en Ajustes → Asistente IA y vuelve a intentar."
+                    "Falta tu clave de Gemini. Agrégala en Ajustes → Cuentas y vuelve a intentar."
                 )
             from google import genai
 

@@ -1,4 +1,4 @@
-"""T02 · redact oculta tokens de Zoom, cookies, Authorization y firmas de URL;
+"""redact oculta tokens de Zoom, cookies, Authorization y firmas de URL;
 la auditoría de privacidad bloquea los archivos locales con secretos."""
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def load_privacy_audit():
     spec = importlib.util.spec_from_file_location(
-        "privacy_audit_v33", ROOT / "scripts" / "privacy_audit.py"
+        "privacy_audit", ROOT / "scripts" / "privacy_audit.py"
     )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)

@@ -6,7 +6,7 @@
 
 - [ ] `python scripts/privacy_audit.py`
 - [ ] `python -m ruff check .`
-- [ ] `python -m unittest discover -s tests -q`
+- [ ] `python tests/run_parallel.py`
 - [ ] No incluí datos, credenciales ni capturas reales
 
 ## Limitaciones conocidas

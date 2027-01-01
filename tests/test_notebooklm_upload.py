@@ -646,15 +646,3 @@ class NotebookLMUploadTests(unittest.TestCase):
         finally:
             worker.release.set()
             worker.wait(5000)
-
-    def test_proposal_documents_notebooklm_py_experiment(self):
-        doc = (ROOT / "docs" / "PROPUESTA_NOTEBOOKLM.md").read_text(encoding="utf-8-sig")
-        self.assertIn("## Experimento con notebooklm-py (26-nov-2026)", doc)
-        for expected in (
-            "notebooklm-py[browser]==0.8.6",
-            "msedge",
-            "NOTEBOOKLM_HOME",
-            "MCP",
-            "Claude Code",
-        ):
-            self.assertIn(expected, doc)

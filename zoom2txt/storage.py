@@ -1,4 +1,4 @@
-"""Atomic files and transactional, account-scoped local work journal."""
+"""Archivos que nunca quedan a medias y la base local, separada por cuenta."""
 
 from __future__ import annotations
 
@@ -101,7 +101,7 @@ _MIGRATION_LOCK = threading.Lock()
 
 
 class StateStore:
-    """Short-lived SQLite connections; merge updates inside BEGIN IMMEDIATE."""
+    """Conexiones cortas a SQLite. Cada cambio se mezcla con lo guardado en una transacción."""
 
     def __init__(self, settings=None, path=None):
         from zoom2txt.config import DATA_DIR, Settings

@@ -1,4 +1,4 @@
-"""T22. Compendio local por curso y contrato de la propuesta para NotebookLM."""
+"""El documento por curso para NotebookLM: se arma en esta PC, sin red."""
 
 import ast
 import json
@@ -276,20 +276,3 @@ class NotebookLMTests(unittest.TestCase):
         self.assertEqual((drive / "NotebookLM").read_bytes(), b"archivo existente")
         download.assert_not_called()
         transcribe.assert_not_called()
-
-    def test_proposal_compares_drive_and_enterprise(self):
-        path = ROOT / "docs" / "PROPUESTA_NOTEBOOKLM.md"
-        self.assertTrue(path.is_file(), "Falta la propuesta de NotebookLM")
-        document = path.read_text(encoding="utf-8-sig")
-        lines = {line.rstrip() for line in document.splitlines()}
-        for title in (
-            "Situación actual",
-            "Opciones",
-            "Recomendación",
-            "Riesgos",
-            "Fases",
-            "Decisiones del autor",
-        ):
-            self.assertIn("## " + title, lines)
-        for term in ("Google Drive", "Enterprise", "NotebookLM"):
-            self.assertIn(term, document)

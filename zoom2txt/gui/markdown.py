@@ -9,6 +9,14 @@ from zoom2txt.gui import style
 
 _CITE_INLINE = re.compile(r"\[(\d{1,3}(?:\s*[,\-–y]\s*\d{1,3})*)\]")
 _LEGACY_CITE = re.compile(r"\[([^\[\]|]+?\|[^\[\]]+?)\]")
+_LINK = re.compile(r'\[([^\]]+)\]\((https?://([^\s/)"]+)[^\s)"]*)\)')
+
+
+def _link(match: re.Match) -> str:
+    """Un enlace que dice a qué sitio lleva, porque su texto lo escribió el modelo."""
+    label, url, site = match.groups()
+    shown = label if site in label else f"{label} ({site})"
+    return f'<a href="{url}" style="color:{style.LINK};">{shown}</a>'
 
 
 def _inline(text: str, valid: set[int] | None) -> str:
@@ -27,11 +35,7 @@ def _inline(text: str, valid: set[int] | None) -> str:
         ),
         escaped,
     )
-    escaped = re.sub(
-        r"\[([^\]]+)\]\((https?://[^\s)]+)\)",
-        lambda m: keep(f'<a href="{m.group(2)}" style="color:{style.LINK};">{m.group(1)}</a>'),
-        escaped,
-    )
+    escaped = _LINK.sub(lambda m: keep(_link(m)), escaped)
 
     def cite(match: re.Match) -> str:
         numbers = [int(n) for n in re.findall(r"\d+", match.group(1))]

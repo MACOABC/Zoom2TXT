@@ -1,10 +1,8 @@
-"""Conversión fiel de subtítulos WebVTT de YouTube a texto legible.
+"""De subtítulos WebVTT a texto corrido, sin cambiar ninguna palabra.
 
-YouTube publica subtítulos automáticos como una secuencia progresiva: cada
-cue suele repetir la línea anterior y añadir la siguiente. Copiar ese VTT a
-un archivo ``.txt`` multiplica artificialmente el contenido. Este módulo
-reproduce el texto consolidado que entrega YouTube Studio sin corregir,
-resumir ni reescribir las palabras reconocidas.
+Lo usa el asistente cuando agregas un ``.vtt`` como fuente. Los subtítulos automáticos son
+progresivos: cada aviso suele repetir la línea anterior y añadir la siguiente. Copiarlos tal
+cual multiplicaría el texto, así que aquí se queda una sola vez cada línea.
 """
 
 from __future__ import annotations

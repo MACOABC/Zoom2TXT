@@ -1,6 +1,7 @@
 """Ajustes, la cuenta del campus y el asistente inicial."""
 
 import json
+import re
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -18,6 +19,22 @@ YES, NO = QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No
 
 def all_text(widget):
     return "\n".join(label.text() for label in widget.findChildren(QLabel))
+
+
+class DirectionsTests(unittest.TestCase):
+    def test_every_message_names_a_tab_that_exists(self):
+        """Un aviso que dice «Ajustes → …» tiene que llevar a donde se arregla el problema."""
+        package = Path(config.__file__).parent
+        tabs = re.findall(r'\("\w+", "([^"]+)", ', (package / "gui/settings_dialog.py").read_text("utf-8"))
+        self.assertGreaterEqual(len(tabs), 5)
+        for file in package.rglob("*.py"):
+            text = re.sub(r'"\s*\n\s*f?"', "", file.read_text("utf-8-sig"))  # une lo partido
+            for place in re.findall(r"Ajustes → ([^.;,\n]{3,14})", text):
+                with self.subTest(file=file.name, place=place):
+                    self.assertTrue(place.startswith(tuple(tabs)))
+            for place in re.findall(r"clave[^\"]{0,120}Ajustes → (\w+)", text):
+                with self.subTest(file=file.name, key=place):
+                    self.assertEqual(place, "Cuentas")
 
 
 class SettingsTestCase(unittest.TestCase):
